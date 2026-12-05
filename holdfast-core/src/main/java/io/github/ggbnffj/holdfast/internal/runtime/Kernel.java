@@ -37,8 +37,9 @@ import java.util.concurrent.Executor;
  *
  * 职责说明：
  * 打开会话与发起一次性运行直接走存储。发消息是受理：算出配置快照哈希，让存储登记一个排队中的运行，
- * 为它建好信号，再把一次运行尝试交给执行器去跑，立即返回句柄。内核自己不建线程，执行器由宿主注入。
- * 某次运行让出执行权之后，内核接力，去找这个会话下一个排队中的运行并调度它。
+ * 为它建好信号，再交给实例级执行器去跑，立即返回句柄。执行器用信号量限制本实例的并发运行数，
+ * 取不到许可时运行保持排队中，不在这里等待。某次运行让出执行权、归还许可之后，内核接力，
+ * 去找这个会话下一个排队中的运行并调度它。
  *
  * 约束说明：
  * 只在内存里为还没结束的运行保留信号，运行状态本身只存在于持有执行权的运行尝试里，不跨尝试保留。
@@ -61,9 +62,6 @@ final class Kernel implements AgentClient {
 
     /** 构造内核时缺少执行存储。 */
     private static final String STORE_REQUIRED = "必须提供执行存储";
-
-    /** 构造内核时缺少执行。 */
-    private static final String EXECUTOR_REQUIRED = "必须提供执行";
 
     /** 构造内核时一个智能体都没有注册。 */
     private static final String AGENT_REQUIRED = "至少要注册一个智能体";
@@ -98,8 +96,8 @@ final class Kernel implements AgentClient {
     /** 受理时间与结束时间的来源。 */
     private final Clock clock;
 
-    /** 运行尝试与接力任务交给它执行。 */
-    private final Executor executor;
+    /** 实例级运行执行器，限制本实例同时执行的运行数。 */
+    private final RunExecutor runs;
 
     /** 持有者每次提交顺带续租的时长。 */
     private final Duration lease;
@@ -122,18 +120,18 @@ final class Kernel implements AgentClient {
     /**
      * 用装配好的部件构造，由构建器调用。
      *
-     * @param store    执行存储
-     * @param clock    时钟
-     * @param executor 执行
-     * @param lease    租约时长
+     * @param store 执行存储
+     * @param clock 时钟
+     * @param runs  实例级运行执行器
+     * @param lease 租约时长
      * @param channels 模型渠道到模型端口的映射
      * @param agents   智能体键到定义的映射
      */
-    private Kernel(ExecutionStore store, Clock clock, Executor executor, Duration lease,
+    private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
             Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
-        this.executor = executor;
+        this.runs = runs;
         this.lease = lease;
         this.channels = channels;
         this.agents = agents;
@@ -216,29 +214,43 @@ final class Kernel implements AgentClient {
     }
 
     /**
-     * 跑一次运行尝试：运行已经不在排队中就什么都不做，跑完后清理已经结束的信号。
+     * 跑一次运行尝试：运行已经不在排队中就什么都不做，跑完后清理已经结束的信号并归还并发许可。
      *
      * @param runId 运行标识
      */
     private void attempt(RunId runId) {
-        RunRecord record = store.run(runId).orElse(null);
-        if (record == null || record.status() != RunStatus.QUEUED) {
-            return;
-        }
-        RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
-        new RunAttempt(this, record, signals).execute();
-        if (signals.terminal()) {
-            pending.remove(runId, signals);
+        try {
+            RunRecord record = store.run(runId).orElse(null);
+            if (record == null || record.status() != RunStatus.QUEUED) {
+                return;
+            }
+            RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
+            new RunAttempt(this, record, signals).execute();
+            if (signals.terminal()) {
+                pending.remove(runId, signals);
+            }
+        } finally {
+            // 收尾在运行尝试内同步完成，许可一直占到那时；收尾改成异步时，这里的归还点要跟着后移。
+            runs.release(runId);
         }
     }
 
     /**
-     * 把一次运行尝试交给执行器。
+     * 把一次运行尝试交给实例级执行器。取不到并发许可时任务不执行，运行留在排队中。
      *
      * @param runId 运行标识
      */
     private void schedule(RunId runId) {
-        executor.execute(() -> attempt(runId));
+        runs.execute(runId, () -> attempt(runId));
+    }
+
+    /**
+     * 归还运行占用的并发许可，重复归还无副作用。
+     *
+     * @param runId 运行标识
+     */
+    void releaseRun(RunId runId) {
+        runs.release(runId);
     }
 
     /**
@@ -325,6 +337,15 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 实例级运行执行器。
+     *
+     * @return 运行执行器
+     */
+    RunExecutor runs() {
+        return runs;
+    }
+
+    /**
      * 租约时长。
      *
      * @return 持有者每次提交顺带续租的时长
@@ -350,8 +371,14 @@ final class Kernel implements AgentClient {
         /** 时钟，默认读系统时钟。 */
         private Clock clock = new SystemClock();
 
-        /** 执行。 */
+        /** 真实的执行者，为空时按线程模式创建。 */
         private Executor executor;
+
+        /** 线程模式，默认平台线程。 */
+        private ThreadMode executorMode = ThreadMode.PLATFORM;
+
+        /** 每实例并发运行上限，默认 500。 */
+        private int maxConcurrentRuns = RunExecutor.DEFAULT_CAPACITY;
 
         /** 租约时长。 */
         private Duration leaseTtl = DEFAULT_LEASE;
@@ -385,13 +412,35 @@ final class Kernel implements AgentClient {
         }
 
         /**
-         * 指定执行，内核自己不建线程。
+         * 指定真实的执行者，不指定时按线程模式创建。测试可注入手动执行器掌握执行时机。
          *
-         * @param executor 执行
+         * @param executor 执行者
          * @return 自身，便于链式调用
          */
         public Builder executor(Executor executor) {
-            this.executor = Objects.requireNonNull(executor, EXECUTOR_REQUIRED);
+            this.executor = Objects.requireNonNull(executor, "执行者不能为空");
+            return this;
+        }
+
+        /**
+         * 指定线程模式，不指定就用平台线程。
+         *
+         * @param mode 线程模式
+         * @return 自身，便于链式调用
+         */
+        public Builder executorMode(ThreadMode mode) {
+            this.executorMode = Objects.requireNonNull(mode, "线程模式不能为空");
+            return this;
+        }
+
+        /**
+         * 指定每实例并发运行上限，不指定就用 500。不是正数时在构建时拒绝。
+         *
+         * @param maxConcurrentRuns 并发上限
+         * @return 自身，便于链式调用
+         */
+        public Builder maxConcurrentRuns(int maxConcurrentRuns) {
+            this.maxConcurrentRuns = maxConcurrentRuns;
             return this;
         }
 
@@ -453,9 +502,6 @@ final class Kernel implements AgentClient {
             if (executionStore == null) {
                 throw new IllegalStateException(STORE_REQUIRED);
             }
-            if (executor == null) {
-                throw new IllegalStateException(EXECUTOR_REQUIRED);
-            }
             if (agents.isEmpty()) {
                 throw new IllegalStateException(AGENT_REQUIRED);
             }
@@ -465,7 +511,8 @@ final class Kernel implements AgentClient {
                             + definition.modelChannel());
                 }
             }
-            return new Kernel(executionStore, clock, executor, leaseTtl, Map.copyOf(channels), Map.copyOf(agents));
+            RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
+            return new Kernel(executionStore, clock, runs, leaseTtl, Map.copyOf(channels), Map.copyOf(agents));
         }
     }
 }

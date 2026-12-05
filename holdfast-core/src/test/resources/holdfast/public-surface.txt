@@ -47,6 +47,11 @@ class io.github.ggbnffj.holdfast.port.SessionId
 class io.github.ggbnffj.holdfast.port.SessionRecord
 class io.github.ggbnffj.holdfast.port.Usage
 
+# 执行器配置：由 spring-boot-starter 绑定。线程模式默认 platform，虚拟线程需要 JDK 21 及以上；
+# 每实例并发运行上限默认 500。
+property holdfast.executor.mode
+property holdfast.executor.max-concurrent-runs
+
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created
 entry run.started

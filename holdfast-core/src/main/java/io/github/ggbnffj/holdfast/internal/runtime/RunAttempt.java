@@ -31,7 +31,7 @@ import java.util.Objects;
  * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后一问一答是三次过闸提交：
  * 第一次写会话创建、运行开始与用户条目，并把运行流转到运行中；第二次写助手条目并累计回合；
  * 第三次写结束条目、把运行流转到终态并让出执行权。每次提交成功之后才发布对应的事件、确认内存视图。
- * 让出执行权之后由内核接力，去找这个会话下一个排队中的运行。
+ * 让出执行权、归还并发许可之后由内核接力，去找这个会话下一个排队中的运行。
  *
  * 约束说明：
  * 过闸被拒意味着本实例已经失去执行权，立刻停在安全点：不再提交，也不释放别人的执行权。
@@ -230,17 +230,19 @@ final class RunAttempt {
             signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
         }
         signals.complete(outcome);
+        kernel.releaseRun(runId);
         kernel.relay(sessionId);
     }
 
     /**
-     * 让出执行权，成功之后交给内核接力。
+     * 让出执行权，成功之后归还并发许可并交给内核接力。
      *
      * @param token 获取执行权时写入的令牌
      */
     private void release(HolderToken token) {
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease());
         if (holder.commit(List.of(new ExecutionStore.ReleaseExecutionRight()))) {
+            kernel.releaseRun(runId);
             kernel.relay(sessionId);
         }
     }
