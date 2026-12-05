@@ -26,6 +26,7 @@ import io.github.ggbnffj.holdfast.port.ModelRequest;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
@@ -143,7 +144,7 @@ public abstract class AbstractToolLoopContract {
                 .key(AGENT_KEY)
                 .systemPrompt(SYSTEM_PROMPT)
                 .modelChannel(CHANNEL)
-                .tools("context", "echo", "fail", "slow", "longResult", "write")
+                .tools("context", "echo", "fail", "slow", "longResult", "write", "writeFree")
                 .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
                 .build();
         kernel = kernel(Duration.ofSeconds(30), DEFAULT_RESULT_BYTES);
@@ -177,11 +178,18 @@ public abstract class AbstractToolLoopContract {
         assertThat(entries.get(6).payload()).isEqualTo(new EntryPayload.AssistantMessage(ANSWER, SECOND_USAGE));
         assertThat(fakeTools.calls()).isEqualTo(1);
         assertThat(recording.commits()).hasSize(ONE_CALL_COMMITS);
+        assertThat(store.toolCalls(handle.runId())).singleElement().satisfies(ledger -> {
+            assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.FINISHED);
+            assertThat(ledger.riskLevel()).isEqualTo(RiskLevel.READ_ONLY);
+            assertThat(ledger.replaySafe()).isTrue();
+            assertThat(ledger.idempotencyKey().value()).isEqualTo(handle.runId().value() + ":c1");
+            assertThat(ledger.durationMillis()).isNotNegative();
+        });
 
         assertThat(model.requests()).hasSize(2);
         ModelRequest second = model.requests().get(1);
         assertThat(second.tools()).extracting(ToolSpec::name)
-                .containsExactly("context", "echo", "fail", "longResult", "slow", "write");
+                .containsExactly("context", "echo", "fail", "longResult", "slow", "write", "writeFree");
         assertThat(second.tools()).filteredOn(spec -> spec.name().equals("echo")).singleElement()
                 .satisfies(spec -> assertThat(spec.parametersJson()).isEqualTo(
                         "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"文本\"}},"
@@ -310,11 +318,57 @@ public abstract class AbstractToolLoopContract {
 
         RunOutcome outcome = finished(handle);
 
-        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.REJECTED);
         EntryPayload.ToolResult result = toolResult(session, 0);
         assertThat(result.status()).isEqualTo(ToolStatus.FAILED);
-        assertThat(result.content()).contains("一期默认拒绝");
+        assertThat(result.content()).contains("需要人工确认");
         assertThat(fakeTools.calls()).isZero();
+        assertThat(store.toolCalls(handle.runId())).singleElement().satisfies(ledger -> {
+            assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.FINISHED);
+            assertThat(ledger.riskLevel()).isEqualTo(RiskLevel.WRITE);
+            assertThat(ledger.replaySafe()).isFalse();
+            assertThat(ledger.idempotencyKey().value()).isEqualTo(handle.runId().value() + ":c1");
+            assertThat(ledger.durationMillis()).isZero();
+        });
+        assertThat(recording.commits()).hasSize(ONE_CALL_COMMITS);
+    }
+
+    @Test
+    void shouldExecuteAnApprovalFreeWriteToolWithAPermitCommit() {
+        model.willCallTools(List.of(call("c1", "writeFree", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.GOAL_REACHED);
+        assertThat(toolResult(session, 0).status()).isEqualTo(ToolStatus.SUCCEEDED);
+        assertThat(fakeTools.calls()).isEqualTo(1);
+        assertThat(recording.commits()).hasSize(ONE_CALL_COMMITS + 1);
+        assertThat(store.toolCalls(handle.runId())).singleElement().satisfies(ledger -> {
+            assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.FINISHED);
+            assertThat(ledger.riskLevel()).isEqualTo(RiskLevel.WRITE);
+            assertThat(ledger.replaySafe()).isFalse();
+            assertThat(ledger.durationMillis()).isNotNegative();
+        });
+    }
+
+    @Test
+    void shouldClearRejectedFinishWhenALaterToolTurnHasNoRejectedWrite() {
+        model.willCallTools(List.of(call("c1", "write", ARGUMENTS)), FIRST_USAGE);
+        model.willCallTools(List.of(call("c2", "echo", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.GOAL_REACHED);
+        assertThat(fakeTools.calls()).isEqualTo(1);
     }
 
     @Test

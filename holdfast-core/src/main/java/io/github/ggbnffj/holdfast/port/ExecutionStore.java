@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * 执行存储端口：会话、运行与条目的追加与读取，以及执行权的获取、过闸、续租与释放。
+ * 执行存储端口：会话、运行、条目与工具台账的追加与读取，以及执行权的获取、过闸、续租与释放。
  *
  * 职责说明：
  * 内存适配器只用于测试，JDBC 适配器在 store-jdbc 制品里。执行权没有独立的端口：过闸必须和条目写入
@@ -107,6 +107,14 @@ public interface ExecutionStore {
     List<Entry> entries(SessionId sessionId, long afterSeq);
 
     /**
+     * 读一个运行的全部工具台账行，按落库顺序。
+     *
+     * @param runId 运行标识
+     * @return 台账行列表，没有时为空列表
+     */
+    List<ToolLedgerRecord> toolCalls(RunId runId);
+
+    /**
      * 受理内容：写入运行记录之前的字段。
      *
      * @param callerRef  调用者标识
@@ -132,7 +140,8 @@ public interface ExecutionStore {
     /**
      * 一次提交里的一条写入。
      */
-    sealed interface Write permits AppendEntry, UpdateRun, ReleaseExecutionRight, UpdateProgress {
+    sealed interface Write permits AppendEntry, AppendToolLedger, PermitToolLedger, FinishToolLedger, UpdateRun,
+            ReleaseExecutionRight, UpdateProgress {
     }
 
     /**
@@ -141,6 +150,58 @@ public interface ExecutionStore {
      * @param entry 条目
      */
     record AppendEntry(Entry entry) implements Write {
+    }
+
+    /**
+     * 追加一条待派发的工具台账行。幂等键在台账里唯一，重复追加违反约束，整批写入作废。
+     *
+     * @param record 台账行，状态必须是待派发
+     */
+    record AppendToolLedger(ToolLedgerRecord record) implements Write {
+
+        /**
+         * 校验台账行存在且处于待派发状态。
+         */
+        public AppendToolLedger {
+            Objects.requireNonNull(record, "台账行不能为空");
+            if (record.status() != ToolLedgerStatus.PENDING) {
+                throw new IllegalArgumentException("追加的台账行必须是待派发状态");
+            }
+        }
+    }
+
+    /**
+     * 放行一次写调用：把台账行从待派发改为派发中。行不存在或已经不在待派发时整批写入作废。
+     *
+     * @param idempotencyKey 工具幂等键
+     */
+    record PermitToolLedger(ToolIdempotencyKey idempotencyKey) implements Write {
+
+        /**
+         * 校验幂等键存在。
+         */
+        public PermitToolLedger {
+            Objects.requireNonNull(idempotencyKey, "工具幂等键不能为空");
+        }
+    }
+
+    /**
+     * 结束一次工具调用：把台账行改为已结束并记下耗时。行不存在或已经结束时整批写入作废。
+     *
+     * @param idempotencyKey 工具幂等键
+     * @param durationMillis 调用耗时毫秒数
+     */
+    record FinishToolLedger(ToolIdempotencyKey idempotencyKey, long durationMillis) implements Write {
+
+        /**
+         * 校验幂等键存在、耗时非负。
+         */
+        public FinishToolLedger {
+            Objects.requireNonNull(idempotencyKey, "工具幂等键不能为空");
+            if (durationMillis < 0L) {
+                throw new IllegalArgumentException("调用耗时不能为负数，实际是 " + durationMillis);
+            }
+        }
     }
 
     /**

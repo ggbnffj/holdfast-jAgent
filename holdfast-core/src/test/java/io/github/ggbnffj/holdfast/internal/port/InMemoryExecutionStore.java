@@ -9,6 +9,9 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
+import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
+import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.time.Duration;
@@ -102,6 +105,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         private final Map<RunId, String> progress = new HashMap<>(MAP_CAPACITY);
         private final Map<SessionId, List<Entry>> entries = new HashMap<>(MAP_CAPACITY);
         private final Map<IdempotencyKey, RunId> idempotency = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<ToolIdempotencyKey, ToolLedgerRecord> toolCalls = new LinkedHashMap<>(MAP_CAPACITY);
 
         State copy() {
             State next = new State();
@@ -109,6 +113,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             next.runs.putAll(runs);
             next.progress.putAll(progress);
             next.idempotency.putAll(idempotency);
+            next.toolCalls.putAll(toolCalls);
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
             }
@@ -196,6 +201,12 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         for (Write write : writes) {
             if (write instanceof AppendEntry append) {
                 appendEntry(next, sessionId, runId, append.entry());
+            } else if (write instanceof AppendToolLedger append) {
+                appendToolLedger(next, runId, append.record());
+            } else if (write instanceof PermitToolLedger permit) {
+                permitToolLedger(next, runId, permit.idempotencyKey());
+            } else if (write instanceof FinishToolLedger finish) {
+                finishToolLedger(next, runId, finish.idempotencyKey(), finish.durationMillis());
             } else if (write instanceof UpdateRun update) {
                 updateRun(next, runId, update.run());
             } else if (write instanceof ReleaseExecutionRight) {
@@ -204,6 +215,40 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                 updateProgress(next, sessionId, runId, update.text());
             }
         }
+    }
+
+    private void appendToolLedger(State next, RunId runId, ToolLedgerRecord record) {
+        if (!record.runId().equals(runId)) {
+            throw new IllegalArgumentException("台账行不属于本次提交的运行");
+        }
+        if (next.toolCalls.putIfAbsent(record.idempotencyKey(), record) != null) {
+            throw new IllegalArgumentException("工具幂等键已经存在：" + record.idempotencyKey());
+        }
+    }
+
+    private void permitToolLedger(State next, RunId runId, ToolIdempotencyKey key) {
+        ToolLedgerRecord current = next.toolCalls.get(key);
+        if (current == null || !current.runId().equals(runId)) {
+            throw new IllegalArgumentException("台账行不存在，或不属于本次提交的运行");
+        }
+        if (current.status() != ToolLedgerStatus.PENDING) {
+            throw new IllegalArgumentException("只有待派发的台账行可以放行：" + key);
+        }
+        next.toolCalls.put(key, new ToolLedgerRecord(current.runId(), current.callId(), current.toolName(),
+                current.riskLevel(), current.replaySafe(), ToolLedgerStatus.DISPATCHING, key,
+                current.durationMillis()));
+    }
+
+    private void finishToolLedger(State next, RunId runId, ToolIdempotencyKey key, long durationMillis) {
+        ToolLedgerRecord current = next.toolCalls.get(key);
+        if (current == null || !current.runId().equals(runId)) {
+            throw new IllegalArgumentException("台账行不存在，或不属于本次提交的运行");
+        }
+        if (current.status() == ToolLedgerStatus.FINISHED) {
+            throw new IllegalArgumentException("台账行已经结束：" + key);
+        }
+        next.toolCalls.put(key, new ToolLedgerRecord(current.runId(), current.callId(), current.toolName(),
+                current.riskLevel(), current.replaySafe(), ToolLedgerStatus.FINISHED, key, durationMillis));
     }
 
     private void appendEntry(State next, SessionId sessionId, RunId runId, Entry entry) {
@@ -292,6 +337,18 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         synchronized (lock) {
             return state.entries.getOrDefault(sessionId, List.of()).stream()
                     .filter(entry -> entry.seq() > afterSeq)
+                    .toList();
+        }
+    }
+
+    /**
+     * 读一个运行的全部工具台账行。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ToolLedgerRecord> toolCalls(RunId runId) {
+        synchronized (lock) {
+            return state.toolCalls.values().stream()
+                    .filter(record -> record.runId().equals(runId))
                     .toList();
         }
     }

@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.testing;
 
 import io.github.ggbnffj.holdfast.AgentTool;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolOption;
 import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 
@@ -103,6 +104,19 @@ public final class FakeTools {
      */
     @AgentTool(name = "write", description = "写工具", riskLevel = RiskLevel.WRITE)
     public String write(@ToolParam(value = "文本", name = "text") String text) {
+        calls.incrementAndGet();
+        return "written:" + text;
+    }
+
+    /**
+     * 一个显式声明免确认的写工具，用来验证放行提交。
+     *
+     * @param text 文本
+     * @return 带前缀的文本
+     */
+    @AgentTool(name = "writeFree", description = "免确认写工具", riskLevel = RiskLevel.WRITE,
+            requiresApproval = ToolOption.DISABLED)
+    public String writeFree(@ToolParam(value = "文本", name = "text") String text) {
         calls.incrementAndGet();
         return "written:" + text;
     }

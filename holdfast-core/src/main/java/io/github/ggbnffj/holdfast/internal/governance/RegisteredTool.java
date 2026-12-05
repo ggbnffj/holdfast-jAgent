@@ -2,7 +2,9 @@ package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.AgentTool;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolOption;
 import io.github.ggbnffj.holdfast.ToolParam;
+import io.github.ggbnffj.holdfast.UnknownOutcome;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 
@@ -20,8 +22,9 @@ import java.util.Set;
  * 一个注册好的工具：注解元数据、反射方法、参数绑定与模型可见的参数结构。
  *
  * 职责说明：
- * 由工具注解扫描得到。注册时检查名称、说明与参数类型，生成模型可见的参数结构 JSON；
- * 调用时把参数 JSON 解出来的键值对按名称绑定到方法参数，并把标量值转换成声明的类型。
+ * 由工具注解扫描得到。注册时检查名称、说明与参数类型，解析随风险等级取默认值的工具属性，
+ * 生成模型可见的参数结构 JSON；调用时把参数 JSON 解出来的键值对按名称绑定到方法参数，
+ * 并把标量值转换成声明的类型。
  *
  * 约束说明：
  * 参数只支持字符串、整数、小数与布尔这类标量；其他类型在注册时被拒绝。参数名取注解里的名字，
@@ -87,8 +90,20 @@ final class RegisteredTool {
     /** 风险等级。 */
     private final RiskLevel riskLevel;
 
+    /** 相同幂等键重复调用是否安全，已按风险等级解析默认值。 */
+    private final boolean idempotent;
+
+    /** 结果未知时能否重放，已按风险等级解析默认值。 */
+    private final boolean replaySafe;
+
+    /** 是否需要人工确认，已按风险等级解析默认值。 */
+    private final boolean requiresApproval;
+
+    /** 不可重放的写调用结果未知时的处理方式。 */
+    private final UnknownOutcome onUnknownOutcome;
+
     /** 单次调用超时，毫秒；不大于零表示取全局配置。 */
-    private final long timeoutMillis;
+    private final long timeoutMs;
 
     /** 参数绑定，按方法参数顺序；不含内核注入的上下文参数。 */
     private final List<ParameterBinding> parameters;
@@ -116,7 +131,12 @@ final class RegisteredTool {
         this.name = annotation.name();
         this.description = annotation.description();
         this.riskLevel = annotation.riskLevel();
-        this.timeoutMillis = annotation.timeoutMillis();
+        boolean readOnly = riskLevel == RiskLevel.READ_ONLY;
+        this.idempotent = effective(annotation.idempotent(), readOnly);
+        this.replaySafe = effective(annotation.replaySafe(), readOnly);
+        this.requiresApproval = effective(annotation.requiresApproval(), !readOnly);
+        this.onUnknownOutcome = annotation.onUnknownOutcome();
+        this.timeoutMs = annotation.timeoutMs();
         if (name.isBlank() || description.isBlank()) {
             throw new IllegalArgumentException(NAME_AND_DESCRIPTION + method);
         }
@@ -177,12 +197,64 @@ final class RegisteredTool {
     }
 
     /**
+     * 相同幂等键重复调用是否安全。
+     *
+     * @return 可幂等时为 true
+     */
+    boolean idempotent() {
+        return idempotent;
+    }
+
+    /**
+     * 结果未知时能否重放。
+     *
+     * @return 可重放时为 true
+     */
+    boolean replaySafe() {
+        return replaySafe;
+    }
+
+    /**
+     * 是否需要人工确认。
+     *
+     * @return 需要确认时为 true
+     */
+    boolean requiresApproval() {
+        return requiresApproval;
+    }
+
+    /**
+     * 不可重放的写调用结果未知时的处理方式。
+     *
+     * @return 结果未知处理方式
+     */
+    UnknownOutcome onUnknownOutcome() {
+        return onUnknownOutcome;
+    }
+
+    /**
      * 单次调用超时，毫秒；不大于零表示取全局配置。
      *
      * @return 超时毫秒数
      */
-    long timeoutMillis() {
-        return timeoutMillis;
+    long timeoutMs() {
+        return timeoutMs;
+    }
+
+    /**
+     * 解析三态开关：没有声明时取按风险等级算出的默认值。
+     *
+     * @param option   注解里的三态开关
+     * @param fallback 风险等级对应的默认值
+     * @return 解析后的布尔值
+     */
+    private static boolean effective(ToolOption option, boolean fallback) {
+        return switch (option) {
+            case DEFAULT -> fallback;
+            case ENABLED -> true;
+            case DISABLED -> false;
+            default -> throw new IllegalArgumentException("未知的三态开关：" + option);
+        };
     }
 
     /**

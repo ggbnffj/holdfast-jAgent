@@ -8,11 +8,15 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
+import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
+import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig;
 
@@ -56,6 +60,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 条目列表的初始容量。 */
     private static final int ENTRY_CAPACITY = 16;
 
+    /** 台账列表的初始容量。 */
+    private static final int TOOL_CALL_CAPACITY = 8;
+
     /** 微秒换算。 */
     private static final long NANOS_PER_MICRO = 1_000L;
 
@@ -95,6 +102,18 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 读条目失败。 */
     private static final String READ_ENTRIES_FAILED = "读取条目失败";
 
+    /** 追加台账行失败。 */
+    private static final String APPEND_TOOL_CALL_FAILED = "追加工具台账行失败";
+
+    /** 放行台账行失败。 */
+    private static final String PERMIT_TOOL_CALL_FAILED = "放行工具台账行失败，整批回滚";
+
+    /** 结束台账行失败。 */
+    private static final String FINISH_TOOL_CALL_FAILED = "结束工具台账行失败，整批回滚";
+
+    /** 读台账失败。 */
+    private static final String READ_TOOL_CALLS_FAILED = "读取工具台账失败";
+
     /** 回滚失败。 */
     private static final String ROLLBACK_FAILED = "回滚失败";
 
@@ -116,6 +135,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 条目表名。 */
     private final String entryTable;
 
+    /** 工具台账表名。 */
+    private final String toolCallTable;
+
     /**
      * 用数据源、JSON 编解码器与配置构造，构造时校验模式版本。
      *
@@ -130,6 +152,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         this.sessionTable = config.tablePrefix() + "_session";
         this.runTable = config.tablePrefix() + "_run";
         this.entryTable = config.tablePrefix() + "_entry";
+        this.toolCallTable = config.tablePrefix() + "_tool_call";
         this.dialect = detectDialect(dataSource);
         new JdbcSchema(dataSource, config, dialect).verify();
     }
@@ -394,6 +417,31 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 读一个运行的全部工具台账行，按落库顺序。
+     *
+     * @param runId 运行标识
+     * @return 台账行列表
+     */
+    @Override
+    public List<ToolLedgerRecord> toolCalls(RunId runId) {
+        String sql = "SELECT call_id, tool_name, risk_level, replay_safe, status, duration_ms FROM " + toolCallTable
+                + " WHERE run_id = ? ORDER BY id";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            try (ResultSet result = statement.executeQuery()) {
+                List<ToolLedgerRecord> records = new ArrayList<>(TOOL_CALL_CAPACITY);
+                while (result.next()) {
+                    records.add(toolLedger(runId, result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_TOOL_CALLS_FAILED, exception);
+        }
+    }
+
+    /**
      * 过闸：带令牌条件的更新并顺带续租，影响行数为 1 才算通过。
      *
      * @param connection 提交用的连接
@@ -435,6 +483,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 throw new IllegalArgumentException("条目不属于本次提交的会话或运行");
             }
             append(connection, entry);
+        } else if (write instanceof AppendToolLedger append) {
+            appendToolLedger(connection, runId, append.record());
+        } else if (write instanceof PermitToolLedger permit) {
+            permitToolLedger(connection, runId, permit.idempotencyKey());
+        } else if (write instanceof FinishToolLedger finish) {
+            finishToolLedger(connection, runId, finish.idempotencyKey(), finish.durationMillis());
         } else if (write instanceof UpdateRun update) {
             RunRecord run = update.run();
             if (!run.runId().equals(runId) || !run.sessionId().equals(sessionId)) {
@@ -488,6 +542,109 @@ public final class JdbcExecutionStore implements ExecutionStore {
             return result.callId();
         }
         return null;
+    }
+
+    /**
+     * 追加一条待派发的工具台账行。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param record     台账行
+     */
+    private void appendToolLedger(Connection connection, RunId runId, ToolLedgerRecord record) {
+        if (!record.runId().equals(runId)) {
+            throw new IllegalArgumentException("台账行不属于本次提交的运行");
+        }
+        String sql = "INSERT INTO " + toolCallTable
+                + " (run_id, call_id, tool_name, risk_level, replay_safe, status, idempotency_key, duration_ms)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setString(2, record.callId());
+            statement.setString(3, record.toolName());
+            statement.setString(4, record.riskLevel().name());
+            statement.setBoolean(5, record.replaySafe());
+            statement.setString(6, record.status().name());
+            statement.setString(7, record.idempotencyKey().value());
+            statement.setInt(8, duration(record.durationMillis()));
+            statement.executeUpdate();
+        } catch (SQLException exception) {
+            throw new IllegalStateException(APPEND_TOOL_CALL_FAILED, exception);
+        }
+    }
+
+    /**
+     * 放行一条待派发的台账行：改成派发中。
+     *
+     * @param connection      提交用的连接
+     * @param runId           提交者的运行
+     * @param idempotencyKey  工具幂等键
+     * @throws SQLException 执行失败
+     */
+    private void permitToolLedger(Connection connection, RunId runId, ToolIdempotencyKey idempotencyKey)
+            throws SQLException {
+        String sql = "UPDATE " + toolCallTable + " SET status = ? WHERE idempotency_key = ? AND run_id = ?"
+                + " AND status = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, ToolLedgerStatus.DISPATCHING.name());
+            statement.setString(2, idempotencyKey.value());
+            statement.setLong(3, requiredId(runId));
+            statement.setString(4, ToolLedgerStatus.PENDING.name());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException(PERMIT_TOOL_CALL_FAILED);
+            }
+        }
+    }
+
+    /**
+     * 结束一条台账行：改成已结束并记下耗时。
+     *
+     * @param connection     提交用的连接
+     * @param runId          提交者的运行
+     * @param idempotencyKey 工具幂等键
+     * @param durationMillis 调用耗时毫秒数
+     * @throws SQLException 执行失败
+     */
+    private void finishToolLedger(Connection connection, RunId runId, ToolIdempotencyKey idempotencyKey,
+            long durationMillis) throws SQLException {
+        String sql = "UPDATE " + toolCallTable + " SET status = ?, duration_ms = ? WHERE idempotency_key = ?"
+                + " AND run_id = ? AND status <> ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, ToolLedgerStatus.FINISHED.name());
+            statement.setInt(2, duration(durationMillis));
+            statement.setString(3, idempotencyKey.value());
+            statement.setLong(4, requiredId(runId));
+            statement.setString(5, ToolLedgerStatus.FINISHED.name());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException(FINISH_TOOL_CALL_FAILED);
+            }
+        }
+    }
+
+    /**
+     * 从结果集读一条台账行。
+     *
+     * @param runId  运行标识
+     * @param result 结果集，当前行是台账
+     * @return 台账行
+     * @throws SQLException 读取失败
+     */
+    private static ToolLedgerRecord toolLedger(RunId runId, ResultSet result) throws SQLException {
+        String callId = result.getString("call_id");
+        return new ToolLedgerRecord(runId, callId, result.getString("tool_name"),
+                RiskLevel.valueOf(result.getString("risk_level")), result.getBoolean("replay_safe"),
+                ToolLedgerStatus.valueOf(result.getString("status")), new ToolIdempotencyKey(runId, callId),
+                result.getLong("duration_ms"));
+    }
+
+    /**
+     * 耗时转数据库的毫秒列，超出整数范围时取上限。
+     *
+     * @param durationMillis 耗时毫秒数
+     * @return 毫秒列的值
+     */
+    private static int duration(long durationMillis) {
+        return (int) Math.min(durationMillis, Integer.MAX_VALUE);
     }
 
     /**

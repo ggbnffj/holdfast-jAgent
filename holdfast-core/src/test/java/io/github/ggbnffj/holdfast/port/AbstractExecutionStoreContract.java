@@ -1,6 +1,9 @@
 package io.github.ggbnffj.holdfast.port;
 
 import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendEntry;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendToolLedger;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.FinishToolLedger;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.PermitToolLedger;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.ReleaseExecutionRight;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.RunDraft;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateProgress;
@@ -55,6 +58,10 @@ public abstract class AbstractExecutionStoreContract {
     private static final Duration TEN_SECONDS = Duration.ofSeconds(10);
     private static final Duration JUST_PAST_LEASE = LEASE.plusSeconds(1);
     private static final long JOIN_TIMEOUT_SECONDS = 5L;
+    private static final String CALL_ONE = "c1";
+    private static final String CALL_TWO = "c2";
+    private static final String TOOL_NAME = "lookup";
+    private static final long DURATION_MILLIS = 42L;
 
     /**
      * 提供一个空的存储。
@@ -108,6 +115,20 @@ public abstract class AbstractExecutionStoreContract {
      */
     protected final Entry entry(SessionId sessionId, RunId runId, long seq) {
         return new Entry(sessionId, runId, seq, TURN_ZERO, new EntryPayload.SessionCreated(AGENT_KEY));
+    }
+
+    /**
+     * 造一条待派发的台账行。
+     *
+     * @param run      所属运行
+     * @param callId   调用标识
+     * @param risk     风险等级
+     * @param replaySafe 是否可重放
+     * @return 台账行
+     */
+    protected final ToolLedgerRecord ledger(RunRecord run, String callId, RiskLevel risk, boolean replaySafe) {
+        return new ToolLedgerRecord(run.runId(), callId, TOOL_NAME, risk, replaySafe, ToolLedgerStatus.PENDING,
+                new ToolIdempotencyKey(run.runId(), callId), 0L);
     }
 
     @Test
@@ -325,6 +346,133 @@ public abstract class AbstractExecutionStoreContract {
 
         assertThat(store().entries(session.sessionId(), 0)).hasSize(3);
         assertThat(store().entries(session.sessionId(), SECOND_SEQ)).extracting(Entry::seq).containsExactly(THIRD_SEQ);
+    }
+
+    @Test
+    void shouldAppendALedgerRowWithTheToolCallAndReadItByRun() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.WRITE, false);
+
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ)),
+                        new AppendToolLedger(record)))).isTrue();
+
+        assertThat(store().toolCalls(run.runId())).containsExactly(record);
+    }
+
+    @Test
+    void shouldEnforceTheToolIdempotencyKeyUniqueness() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.READ_ONLY, true);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
+
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new AppendToolLedger(record)))).isInstanceOf(IllegalStateException.class);
+        assertThat(store().toolCalls(run.runId())).containsExactly(record);
+    }
+
+    @Test
+    void shouldPermitOnlyAPendingLedgerRow() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.WRITE, false);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
+
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new PermitToolLedger(record.idempotencyKey())))).isTrue();
+        assertThat(store().toolCalls(run.runId())).extracting(ToolLedgerRecord::status)
+                .containsExactly(ToolLedgerStatus.DISPATCHING);
+
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new PermitToolLedger(record.idempotencyKey())))).isInstanceOf(IllegalStateException.class);
+        assertThat(store().toolCalls(run.runId())).extracting(ToolLedgerRecord::status)
+                .containsExactly(ToolLedgerStatus.DISPATCHING);
+    }
+
+    @Test
+    void shouldFinishAPermittedLedgerRowWithItsDuration() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.WRITE, true);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
+        store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new PermitToolLedger(record.idempotencyKey())));
+
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new FinishToolLedger(record.idempotencyKey(), DURATION_MILLIS)))).isTrue();
+        assertThat(store().toolCalls(run.runId())).singleElement().satisfies(finished -> {
+            assertThat(finished.status()).isEqualTo(ToolLedgerStatus.FINISHED);
+            assertThat(finished.durationMillis()).isEqualTo(DURATION_MILLIS);
+            assertThat(finished.replaySafe()).isTrue();
+        });
+
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new FinishToolLedger(record.idempotencyKey(), 1L))))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void shouldFinishAPendingLedgerRowWithoutPermit() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.READ_ONLY, true);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
+
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new FinishToolLedger(record.idempotencyKey(), 0L)))).isTrue();
+        assertThat(store().toolCalls(run.runId())).extracting(ToolLedgerRecord::status)
+                .containsExactly(ToolLedgerStatus.FINISHED);
+    }
+
+    @Test
+    void shouldRejectALedgerPermitFromAStaleHolder() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        HolderToken theirs = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        ToolLedgerRecord record = ledger(run, CALL_ONE, RiskLevel.WRITE, false);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
+
+        elapse(JUST_PAST_LEASE);
+        assertThat(store().acquire(session.sessionId(), run.runId(), theirs, LEASE)).isTrue();
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new PermitToolLedger(record.idempotencyKey())))).isFalse();
+        assertThat(store().toolCalls(run.runId())).extracting(ToolLedgerRecord::status)
+                .containsExactly(ToolLedgerStatus.PENDING);
+    }
+
+    @Test
+    void shouldKeepLedgerRowsScopedToTheirRun() {
+        SessionRecord session = newSession();
+        RunRecord first = admit(session.sessionId());
+        RunRecord second = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), first.runId(), mine, LEASE);
+        ToolLedgerRecord firstLedger = ledger(first, CALL_ONE, RiskLevel.READ_ONLY, true);
+        store().commit(session.sessionId(), first.runId(), mine, LEASE,
+                List.of(new AppendToolLedger(firstLedger)));
+        store().commit(session.sessionId(), first.runId(), mine, LEASE, List.of(new ReleaseExecutionRight()));
+
+        store().acquire(session.sessionId(), second.runId(), mine, LEASE);
+        ToolLedgerRecord secondLedger = ledger(second, CALL_TWO, RiskLevel.WRITE, false);
+        store().commit(session.sessionId(), second.runId(), mine, LEASE,
+                List.of(new AppendToolLedger(secondLedger)));
+
+        assertThat(store().toolCalls(first.runId())).containsExactly(firstLedger);
+        assertThat(store().toolCalls(second.runId())).containsExactly(secondLedger);
     }
 
     /**

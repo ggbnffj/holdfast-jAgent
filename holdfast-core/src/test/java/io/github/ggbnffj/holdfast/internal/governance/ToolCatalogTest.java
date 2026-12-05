@@ -2,8 +2,11 @@ package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.AgentTool;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolOption;
 import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.UnknownOutcome;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
@@ -117,8 +120,8 @@ class ToolCatalogTest {
         catalog.register(tools);
         ToolContext context = new ToolContext("alice", "assistant", new RunId("run-1"), "c1");
 
-        ToolInvocation invocation = catalog.invoke(context, "context", "{\"text\":\"你好\"}",
-                Set.of("context"), false);
+        ToolInvocation invocation = invoke(catalog, context, "context", "{\"text\":\"你好\"}",
+                Set.of("context"));
 
         assertThat(invocation.status()).isEqualTo(ToolStatus.SUCCEEDED);
         assertThat(tools.contexts()).containsExactly(context);
@@ -135,6 +138,67 @@ class ToolCatalogTest {
     }
 
     @Test
+    void shouldApplyRiskDependentDefaultsToToolAttributes() {
+        RegisteredTool echo = tool("echo");
+        assertThat(echo.idempotent()).isTrue();
+        assertThat(echo.replaySafe()).isTrue();
+        assertThat(echo.requiresApproval()).isFalse();
+        assertThat(echo.onUnknownOutcome()).isEqualTo(UnknownOutcome.STOP_FOR_MANUAL);
+
+        RegisteredTool write = tool("write");
+        assertThat(write.idempotent()).isFalse();
+        assertThat(write.replaySafe()).isFalse();
+        assertThat(write.requiresApproval()).isTrue();
+    }
+
+    @Test
+    void shouldResolveExplicitToolAttributes() {
+        RegisteredTool tool = RegisteredTool.scan(new OverrideAttributes()).get(0);
+
+        assertThat(tool.idempotent()).isTrue();
+        assertThat(tool.replaySafe()).isTrue();
+        assertThat(tool.requiresApproval()).isFalse();
+        assertThat(tool.onUnknownOutcome()).isEqualTo(UnknownOutcome.HAND_BACK_TO_MODEL);
+        assertThat(tool.timeoutMs()).isEqualTo(5L);
+    }
+
+    @Test
+    void shouldRejectWriteToolsThatNeedApproval() {
+        FakeTools tools = new FakeTools();
+        ToolCatalog catalog = catalog();
+        catalog.register(tools);
+
+        ToolCatalog.ToolCallPlan plan = catalog.prepare(context(), "write", "{\"text\":\"你好\"}",
+                Set.of("write"), false);
+
+        assertThat(plan.rejectedByApproval()).isTrue();
+        assertThat(plan.requiresPermit()).isFalse();
+        assertThat(plan.rejection()).hasValueSatisfying(invocation -> {
+            assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
+            assertThat(invocation.content()).contains("需要人工确认");
+        });
+        assertThat(tools.calls()).isZero();
+    }
+
+    @Test
+    void shouldRequireAPermitForApprovalFreeWriteTools() {
+        FakeTools tools = new FakeTools();
+        ToolCatalog catalog = catalog();
+        catalog.register(tools);
+        Set<String> allowed = Set.of("writeFree");
+        String arguments = "{\"text\":\"你好\"}";
+
+        ToolCatalog.ToolCallPlan plan = catalog.prepare(context(), "writeFree", arguments, allowed, false);
+        assertThat(plan.rejection()).isEmpty();
+        assertThat(plan.requiresPermit()).isTrue();
+        assertThat(tools.calls()).as("准备阶段不执行工具").isZero();
+
+        ToolInvocation executed = catalog.execute(plan);
+        assertThat(executed.status()).isEqualTo(ToolStatus.SUCCEEDED);
+        assertThat(tools.calls()).isEqualTo(1);
+    }
+
+    @Test
     void shouldValidateArgumentsBeforeAskingThePermissionPolicy() {
         AtomicBoolean consulted = new AtomicBoolean();
         ToolCatalog catalog = catalog((context, tool, arguments) -> {
@@ -143,8 +207,8 @@ class ToolCatalogTest {
         });
         catalog.register(new FakeTools());
 
-        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"unknown\":\"x\"}",
-                Set.of("echo"), false);
+        ToolInvocation invocation = invoke(catalog, context(), "echo", "{\"unknown\":\"x\"}",
+                Set.of("echo"));
 
         assertThat(invocation.status()).isEqualTo(ToolStatus.INVALID_ARGUMENTS);
         assertThat(consulted).isFalse();
@@ -156,8 +220,8 @@ class ToolCatalogTest {
         ToolCatalog catalog = catalog((context, tool, arguments) -> false);
         catalog.register(tools);
 
-        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"text\":\"你好\"}",
-                Set.of("echo"), false);
+        ToolInvocation invocation = invoke(catalog, context(), "echo", "{\"text\":\"你好\"}",
+                Set.of("echo"));
 
         assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
         assertThat(invocation.content()).contains("权限策略");
@@ -172,8 +236,8 @@ class ToolCatalogTest {
         });
         catalog.register(tools);
 
-        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"text\":\"你好\"}",
-                Set.of("echo"), false);
+        ToolInvocation invocation = invoke(catalog, context(), "echo", "{\"text\":\"你好\"}",
+                Set.of("echo"));
 
         assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
         assertThat(invocation.content()).contains("策略坏了");
@@ -182,6 +246,19 @@ class ToolCatalogTest {
 
     private static ToolContext context() {
         return new ToolContext("alice", "assistant", new RunId("run-1"), "c1");
+    }
+
+    private static ToolInvocation invoke(ToolCatalog catalog, ToolContext context, String toolName,
+            String arguments, Set<String> allowed) {
+        ToolCatalog.ToolCallPlan plan = catalog.prepare(context, toolName, arguments, allowed, false);
+        return plan.rejection().orElseGet(() -> catalog.execute(plan));
+    }
+
+    private static RegisteredTool tool(String name) {
+        return RegisteredTool.scan(new FakeTools()).stream()
+                .filter(candidate -> candidate.name().equals(name))
+                .findFirst()
+                .orElseThrow();
     }
 
     private static ToolCatalog catalog() {
@@ -223,6 +300,26 @@ class ToolCatalogTest {
         @AgentTool(name = "unsupported", description = "参数类型不支持")
         public String unsupported(@ToolParam(value = "列表", name = "values") List<String> values) {
             return String.join(",", values);
+        }
+    }
+
+    /**
+     * 显式声明全部工具属性的工具。
+     */
+    static final class OverrideAttributes {
+
+        /**
+         * 显式开启幂等与重放、关闭确认、回传中断，并指定超时。
+         *
+         * @param text 文本
+         * @return 文本
+         */
+        @AgentTool(name = "override", description = "显式属性", riskLevel = RiskLevel.WRITE,
+                idempotent = ToolOption.ENABLED, replaySafe = ToolOption.ENABLED,
+                requiresApproval = ToolOption.DISABLED, onUnknownOutcome = UnknownOutcome.HAND_BACK_TO_MODEL,
+                timeoutMs = 5)
+        public String override(@ToolParam(value = "文本", name = "text") String text) {
+            return text;
         }
     }
 

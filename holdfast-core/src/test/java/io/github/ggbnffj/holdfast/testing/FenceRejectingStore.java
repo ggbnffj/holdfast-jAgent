@@ -7,6 +7,7 @@ import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -123,6 +124,14 @@ public final class FenceRejectingStore implements ExecutionStore {
     @Override
     public List<Entry> entries(SessionId sessionId, long afterSeq) {
         return delegate.entries(sessionId, afterSeq);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ToolLedgerRecord> toolCalls(RunId runId) {
+        return delegate.toolCalls(runId);
     }
 
     /**

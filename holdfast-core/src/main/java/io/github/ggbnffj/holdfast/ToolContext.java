@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast;
 
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 
 import java.util.Objects;
 

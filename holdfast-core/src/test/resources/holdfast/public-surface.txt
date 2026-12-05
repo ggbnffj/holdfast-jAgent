@@ -26,9 +26,10 @@ class io.github.ggbnffj.holdfast.RunOutcome
 class io.github.ggbnffj.holdfast.RunSpec
 class io.github.ggbnffj.holdfast.SessionSpec
 class io.github.ggbnffj.holdfast.ToolContext
-class io.github.ggbnffj.holdfast.ToolIdempotencyKey
+class io.github.ggbnffj.holdfast.ToolOption
 class io.github.ggbnffj.holdfast.ToolParam
 class io.github.ggbnffj.holdfast.ToolPermissionPolicy
+class io.github.ggbnffj.holdfast.UnknownOutcome
 
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
@@ -54,6 +55,9 @@ class io.github.ggbnffj.holdfast.port.RunStatus
 class io.github.ggbnffj.holdfast.port.SessionId
 class io.github.ggbnffj.holdfast.port.SessionRecord
 class io.github.ggbnffj.holdfast.port.ToolCall
+class io.github.ggbnffj.holdfast.port.ToolIdempotencyKey
+class io.github.ggbnffj.holdfast.port.ToolLedgerRecord
+class io.github.ggbnffj.holdfast.port.ToolLedgerStatus
 class io.github.ggbnffj.holdfast.port.ToolSpec
 class io.github.ggbnffj.holdfast.port.ToolStatus
 class io.github.ggbnffj.holdfast.port.Usage

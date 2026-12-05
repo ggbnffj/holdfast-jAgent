@@ -29,8 +29,9 @@ import java.util.concurrent.TimeoutException;
  *
  * 职责说明：
  * 注册时扫描 @AgentTool 方法并生成参数结构；调用时解析参数 JSON、校验结构、按白名单与宿主权限策略裁定，
- * 在带超时的工具线程上执行，最后把结果截断成落库上限之内的文本。参数不合法、权限拒绝、超时、工具抛异常
- * 与序列化失败都变成失败的调用结论，由运行层写成工具结果条目回传模型，运行本身继续。
+ * 再按确认策略决定拒绝还是执行。写工具通过检查后只标记为需要放行，由运行层先做放行提交；
+ * 执行在带超时的工具线程上完成，最后把结果截断成落库上限之内的文本。参数不合法、权限拒绝、需要确认、
+ * 超时、工具抛异常与序列化失败都变成失败的调用结论，由运行层写成工具结果条目回传模型，运行本身继续。
  *
  * 约束说明：
  * 名称在注册表里唯一；白名单里的工具必须在注册表里。工具线程数上限由每实例并发运行上限决定。
@@ -74,8 +75,8 @@ public final class ToolCatalog {
     /** 模型调用了不在智能体白名单里的工具。 */
     private static final String OUTSIDE_ALLOWED = "工具不在智能体的白名单里：";
 
-    /** 一期默认拒绝写与敏感工具。 */
-    private static final String RISK_REJECTED = "一期默认拒绝写与敏感工具：";
+    /** 写与敏感工具需要人工确认，一期没有确认机制。 */
+    private static final String APPROVAL_REQUIRED = "写与敏感工具需要人工确认，一期没有确认机制，已拒绝：";
 
     /** 宿主权限策略拒绝了一次调用。 */
     private static final String POLICY_REJECTED = "权限策略拒绝了这个工具调用：";
@@ -163,6 +164,17 @@ public final class ToolCatalog {
     }
 
     /**
+     * 按名取重放安全属性。
+     *
+     * @param name 工具名
+     * @return 是否可重放，没有登记时为空
+     */
+    public Optional<Boolean> replaySafeOf(String name) {
+        RegisteredTool tool = tools.get(name);
+        return tool == null ? Optional.empty() : Optional.of(tool.replaySafe());
+    }
+
+    /**
      * 按智能体白名单给出模型可见的工具描述，按工具名排序。
      *
      * @param allowedNames 智能体的工具白名单
@@ -182,52 +194,79 @@ public final class ToolCatalog {
     }
 
     /**
-     * 按名执行一次工具调用：先过截断、白名单与参数结构校验，再问宿主权限策略与风险等级，最后执行。
+     * 准备一次工具调用：过截断、白名单、参数结构、宿主权限策略与确认策略，给出可以执行或已被拒绝的计划。
      *
-     * 权限是交集：白名单由内核检查，宿主策略由本类询问，任何一边拒绝都不执行工具，
-     * 拒绝原因作为这次调用的结果回传模型。
+     * 准备阶段不碰工具线程，也不写存储。写工具通过全部检查后只标记为「需要放行」，由调用方先做放行提交，
+     * 再调用 execute(ToolCallPlan)。权限是交集：白名单由内核检查，宿主策略由本类询问，
+     * 任何一边拒绝都不执行工具，拒绝原因作为这次调用的结果回传模型。
      *
      * @param context       这次调用的上下文，携带调用者身份与幂等键
      * @param toolName      工具名
      * @param argumentsJson 参数 JSON 文本
      * @param allowedNames  智能体的工具白名单
      * @param truncated     模型输出是否被长度截断，截断时整批调用不执行
-     * @return 调用结论，失败时也是正常返回
+     * @return 调用计划
      */
-    public ToolInvocation invoke(ToolContext context, String toolName, String argumentsJson,
+    public ToolCallPlan prepare(ToolContext context, String toolName, String argumentsJson,
             Set<String> allowedNames, boolean truncated) {
         Objects.requireNonNull(context, "工具上下文不能为空");
         RegisteredTool tool = tools.get(toolName);
         if (tool == null) {
-            return ToolInvocation.failed("没有注册这个工具：" + toolName);
+            return rejected(toolName, ToolInvocation.failed("没有注册这个工具：" + toolName));
         }
         if (truncated) {
-            return ToolInvocation.failed(TRUNCATED_CALLS);
+            return rejected(toolName, ToolInvocation.failed(TRUNCATED_CALLS));
         }
         if (!allowedNames.contains(toolName)) {
-            return ToolInvocation.failed(OUTSIDE_ALLOWED + toolName);
+            return rejected(toolName, ToolInvocation.failed(OUTSIDE_ALLOWED + toolName));
         }
         if (codec == null) {
-            return ToolInvocation.invalid(NO_CODEC);
+            return rejected(toolName, ToolInvocation.invalid(NO_CODEC));
         }
         Optional<Map<String, Object>> arguments = arguments(argumentsJson);
         if (arguments.isEmpty()) {
-            return ToolInvocation.invalid(ARGUMENTS_OBJECT + argumentsJson);
+            return rejected(toolName, ToolInvocation.invalid(ARGUMENTS_OBJECT + argumentsJson));
         }
         Object[] bound;
         try {
             bound = tool.bind(arguments.get(), context);
         } catch (RegisteredTool.ToolArgumentException exception) {
-            return ToolInvocation.invalid(exception.getMessage());
+            return rejected(toolName, ToolInvocation.invalid(exception.getMessage()));
         }
         Optional<ToolInvocation> denial = denyIfNotPermitted(context, tool, argumentsJson);
         if (denial.isPresent()) {
-            return denial.get();
+            return rejected(toolName, denial.get());
         }
-        if (tool.riskLevel() != RiskLevel.READ_ONLY) {
-            return ToolInvocation.failed(RISK_REJECTED + toolName);
+        if (tool.requiresApproval()) {
+            return ToolCallPlan.rejected(toolName, ToolInvocation.failed(APPROVAL_REQUIRED + toolName), true);
         }
-        return execute(tool, bound);
+        return ToolCallPlan.ready(tool, bound, tool.riskLevel() != RiskLevel.READ_ONLY);
+    }
+
+    /**
+     * 构造一个不是因确认策略而拒绝的计划。
+     *
+     * @param toolName  工具名
+     * @param rejection 拒绝结论
+     * @return 被拒绝的计划
+     */
+    private static ToolCallPlan rejected(String toolName, ToolInvocation rejection) {
+        return ToolCallPlan.rejected(toolName, rejection, false);
+    }
+
+    /**
+     * 执行一个已经准备好的调用。被拒绝的计划不能执行。
+     *
+     * @param plan 准备好且没有被拒绝的计划
+     * @return 调用结论
+     * @throws IllegalStateException 计划已经被拒绝
+     */
+    public ToolInvocation execute(ToolCallPlan plan) {
+        Objects.requireNonNull(plan, "工具调用计划不能为空");
+        if (plan.rejection().isPresent()) {
+            throw new IllegalStateException("被拒绝的调用不能执行：" + plan.toolName());
+        }
+        return execute(plan.tool, plan.bound);
     }
 
     /**
@@ -291,13 +330,13 @@ public final class ToolCatalog {
         } catch (RejectedExecutionException exception) {
             return ToolInvocation.failed(EXECUTOR_BUSY);
         }
-        long timeoutMillis = tool.timeoutMillis() > 0
-                ? tool.timeoutMillis() : Math.max(1L, defaultTimeout.toMillis());
+        long timeoutMs = tool.timeoutMs() > 0
+                ? tool.timeoutMs() : Math.max(1L, defaultTimeout.toMillis());
         try {
-            return normalize(future.get(timeoutMillis, TimeUnit.MILLISECONDS));
+            return normalize(future.get(timeoutMs, TimeUnit.MILLISECONDS));
         } catch (TimeoutException exception) {
             future.cancel(true);
-            return ToolInvocation.timedOut(TIMEOUT + timeoutMillis + MILLIS);
+            return ToolInvocation.timedOut(TIMEOUT + timeoutMs + MILLIS);
         } catch (ExecutionException exception) {
             LOGGER.warn("工具执行失败：" + tool.name(), exception.getCause());
             return ToolInvocation.failed(RegisteredTool.failureDescription(exception.getCause()));
@@ -332,5 +371,115 @@ public final class ToolCatalog {
         }
         ToolResults.Result truncated = ToolResults.truncate(content, maxResultBytes);
         return ToolInvocation.succeeded(truncated.content(), truncated.truncated());
+    }
+
+    /**
+     * 一次工具调用的准备结果：可以执行并说明是否需要放行，或者已经被拒绝并带上结果。
+     *
+     * 约束说明：
+     * 被拒绝的计划不能执行；需要放行的计划必须先由运行层完成放行提交。属于内核内部，不在公开面上。
+     *
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    public static final class ToolCallPlan {
+
+        /** 工具名。 */
+        private final String toolName;
+
+        /** 可以执行的工具，被拒绝时为空。 */
+        private final RegisteredTool tool;
+
+        /** 绑定好的方法实参，被拒绝时为空。 */
+        private final Object[] bound;
+
+        /** 拒绝结论，可以执行时为空。 */
+        private final ToolInvocation rejection;
+
+        /** 拒绝是否来自确认策略。 */
+        private final boolean approvalRejected;
+
+        /** 执行前是否必须先放行。 */
+        private final boolean requiresPermit;
+
+        /**
+         * 用工具名、可执行的工具或拒绝结论构造一个计划。
+         *
+         * @param toolName         工具名
+         * @param tool             可以执行的工具，被拒绝时为空
+         * @param bound            方法实参，被拒绝时为空
+         * @param rejection        拒绝结论，可以执行时为空
+         * @param approvalRejected 拒绝是否来自确认策略
+         * @param requiresPermit   执行前是否必须先放行
+         */
+        private ToolCallPlan(String toolName, RegisteredTool tool, Object[] bound, ToolInvocation rejection,
+                boolean approvalRejected, boolean requiresPermit) {
+            this.toolName = toolName;
+            this.tool = tool;
+            this.bound = bound;
+            this.rejection = rejection;
+            this.approvalRejected = approvalRejected;
+            this.requiresPermit = requiresPermit;
+        }
+
+        /**
+         * 一个被拒绝的计划。
+         *
+         * @param toolName        工具名
+         * @param rejection       拒绝结论
+         * @param approvalRejected 是否因为需要确认而拒绝
+         * @return 计划
+         */
+        static ToolCallPlan rejected(String toolName, ToolInvocation rejection, boolean approvalRejected) {
+            return new ToolCallPlan(toolName, null, null, rejection, approvalRejected, false);
+        }
+
+        /**
+         * 一个可以执行的计划。
+         *
+         * @param tool           工具
+         * @param bound          方法实参
+         * @param requiresPermit 执行前是否必须先放行
+         * @return 计划
+         */
+        static ToolCallPlan ready(RegisteredTool tool, Object[] bound, boolean requiresPermit) {
+            return new ToolCallPlan(tool.name(), tool, bound, null, false, requiresPermit);
+        }
+
+        /**
+         * 工具名。
+         *
+         * @return 工具名
+         */
+        public String toolName() {
+            return toolName;
+        }
+
+        /**
+         * 拒绝结论。
+         *
+         * @return 被拒绝时为拒绝结论，可以执行时为空
+         */
+        public Optional<ToolInvocation> rejection() {
+            return Optional.ofNullable(rejection);
+        }
+
+        /**
+         * 拒绝是否来自确认策略：写与敏感工具没有显式声明免确认。
+         *
+         * @return 因为需要确认而拒绝时为 true
+         */
+        public boolean rejectedByApproval() {
+            return approvalRejected;
+        }
+
+        /**
+         * 执行前是否必须先完成放行提交。
+         *
+         * @return 需要放行时为 true
+         */
+        public boolean requiresPermit() {
+            return requiresPermit;
+        }
     }
 }

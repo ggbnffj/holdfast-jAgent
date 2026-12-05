@@ -5,6 +5,7 @@ import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
+import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
 import io.github.ggbnffj.holdfast.internal.state.Run;
@@ -22,6 +23,8 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
+import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,8 +62,14 @@ final class RunAttempt {
     /** 第一个回合的序号。 */
     private static final int FIRST_TURN = 1;
 
-    /** 助手回合提交里除工具调用条目之外的写入数：助手条目、运行计数与清除进度。 */
+    /** 助手回合提交里除工具调用之外的写入数：助手条目、运行计数与清除进度。 */
     private static final int ASSISTANT_COMMIT_WRITES = 3;
+
+    /** 每个工具调用在助手回合提交里的写入数：工具调用条目与台账行。 */
+    private static final int TOOL_CALL_WRITES = 2;
+
+    /** 毫秒换算。 */
+    private static final long NANOS_PER_MILLI = 1_000_000L;
 
 
 
@@ -177,6 +186,7 @@ final class RunAttempt {
         signals.publish(new AgentEvent.RunStarted(sessionId, started.seq(), runId));
 
         int turnNo = FIRST_TURN;
+        boolean rejectedWrite = false;
         while (true) {
             ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
@@ -192,18 +202,20 @@ final class RunAttempt {
                 return;
             }
             if (replied.toolCalls().isEmpty()) {
-                reply(run, state, holder, turnNo, replied);
+                reply(run, state, holder, turnNo, replied, rejectedWrite);
                 return;
             }
-            ToolTurn toolTurn = assistantWithCalls(run, state, holder, turnNo, replied);
+            ToolTurn toolTurn = assistantWithCalls(run, state, holder, turnNo, replied, definition);
             if (toolTurn == null) {
                 return;
             }
             run = toolTurn.run();
-            if (!callTools(toolTurn, definition, holder, state, turnNo,
-                    replied.finishReason() == FinishReason.LENGTH)) {
+            ToolRound round = callTools(toolTurn, definition, holder, state, turnNo,
+                    replied.finishReason() == FinishReason.LENGTH);
+            if (!round.completed()) {
                 return;
             }
+            rejectedWrite = round.rejectedWrite();
             turnNo++;
         }
     }
@@ -220,15 +232,20 @@ final class RunAttempt {
     }
 
     /**
-     * 回合有最终回复：写助手条目并累计回合，然后以目标完成收尾。
+     * 回合有最终回复：写助手条目并累计回合，然后收尾。
      *
-     * @param run     运行中的运行
-     * @param state   会话状态
-     * @param holder  持有者
-     * @param turnNo  这个回合的序号
-     * @param replied 这个回合的回复
+     * 如果上一个工具回合里有写调用被确认策略拒绝，说明这次运行是被拒绝终止的，
+     * 结束原因记 REJECTED；否则按目标完成收尾。
+     *
+     * @param run           运行中的运行
+     * @param state         会话状态
+     * @param holder        持有者
+     * @param turnNo        这个回合的序号
+     * @param replied       这个回合的回复
+     * @param rejectedWrite 上一个工具回合是否有写调用被拒绝
      */
-    private void reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied) {
+    private void reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
+            boolean rejectedWrite) {
         Run counted = run.recordTurn(replied.usage());
         Entry assistant = state.propose(runId, turnNo,
                 new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
@@ -239,7 +256,8 @@ final class RunAttempt {
         }
         state.confirm();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
-        settle(counted, state, holder, FinishCause.GOAL_REACHED, replied.text());
+        settle(counted, state, holder,
+                rejectedWrite ? FinishCause.REJECTED : FinishCause.GOAL_REACHED, replied.text());
     }
 
     /**
@@ -247,26 +265,31 @@ final class RunAttempt {
      *
      * @param run     运行中的运行
      * @param state   会话状态
-     * @param holder  持有者
-     * @param turnNo  这个回合的序号
-     * @param replied 这个回合的回复
+     * @param holder     持有者
+     * @param turnNo     这个回合的序号
+     * @param replied    这个回合的回复
+     * @param definition 运行钉住的智能体定义
      * @return 写好的回合，过闸被拒时为空
      */
     private ToolTurn assistantWithCalls(Run run, SessionState state, Holder holder, int turnNo,
-            TurnResult.Replied replied) {
+            TurnResult.Replied replied, AgentDefinition definition) {
         Run counted = run.recordTurn(replied.usage());
         Entry assistant = state.propose(runId, turnNo,
                 new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
         List<ExecutionStore.Write> writes = new ArrayList<>(
-                replied.toolCalls().size() + ASSISTANT_COMMIT_WRITES);
+                replied.toolCalls().size() * TOOL_CALL_WRITES + ASSISTANT_COMMIT_WRITES);
         writes.add(new ExecutionStore.AppendEntry(assistant));
         List<Entry> calls = new ArrayList<>(replied.toolCalls().size());
         for (ToolCall call : replied.toolCalls()) {
             RiskLevel risk = kernel.tools().riskOf(call.toolName()).orElse(RiskLevel.READ_ONLY);
+            boolean replaySafe = kernel.tools().replaySafeOf(call.toolName()).orElse(true);
             Entry entry = state.propose(runId, turnNo, new EntryPayload.ToolCallRequest(call.callId(),
                     call.toolName(), call.arguments(), risk));
             calls.add(entry);
             writes.add(new ExecutionStore.AppendEntry(entry));
+            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId());
+            writes.add(new ExecutionStore.AppendToolLedger(new ToolLedgerRecord(runId, call.callId(),
+                    call.toolName(), risk, replaySafe, ToolLedgerStatus.PENDING, context.idempotencyKey(), 0L)));
         }
         writes.add(new ExecutionStore.UpdateRun(counted.record()));
         writes.add(new ExecutionStore.UpdateProgress(""));
@@ -280,7 +303,8 @@ final class RunAttempt {
     }
 
     /**
-     * 逐个执行这个回合的工具调用：先发开始事件，再把失败的或成功的结论各写成一条结果条目。
+     * 逐个执行这个回合的工具调用：先发开始事件，准备调用；写工具先放行，再执行；
+     * 最后把结果条目与台账结束写进同一个提交。
      *
      * @param toolTurn   写好的回合
      * @param definition 运行钉住的智能体定义
@@ -288,28 +312,57 @@ final class RunAttempt {
      * @param state      会话状态
      * @param turnNo     这个回合的序号
      * @param truncated  模型输出是否被长度截断，截断时整批调用不执行
-     * @return 全部结果写完时为 true，过闸被拒时为 false
+     * @return 这个回合的执行情况，过闸被拒时 completed 为 false
      */
-    private boolean callTools(ToolTurn toolTurn, AgentDefinition definition, Holder holder, SessionState state,
+    private ToolRound callTools(ToolTurn toolTurn, AgentDefinition definition, Holder holder, SessionState state,
             int turnNo, boolean truncated) {
+        boolean rejectedWrite = false;
         for (Entry callEntry : toolTurn.calls()) {
             EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) callEntry.payload();
             signals.publish(new AgentEvent.ToolStarted(sessionId, callEntry.seq(), runId, call.callId(),
                     call.toolName(), ToolStatus.RUNNING));
             ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId());
-            ToolInvocation invocation = kernel.tools().invoke(context, call.toolName(), call.arguments(),
+            ToolCatalog.ToolCallPlan plan = kernel.tools().prepare(context, call.toolName(), call.arguments(),
                     definition.tools(), truncated);
+            ToolInvocation invocation;
+            long durationMillis = 0L;
+            if (plan.rejection().isPresent()) {
+                invocation = plan.rejection().get();
+                rejectedWrite = rejectedWrite || plan.rejectedByApproval();
+            } else {
+                if (plan.requiresPermit() && !holder.commit(List.of(
+                        new ExecutionStore.PermitToolLedger(context.idempotencyKey())))) {
+                    lost();
+                    return new ToolRound(false, rejectedWrite);
+                }
+                long started = kernel.clock().nanoTime();
+                invocation = kernel.tools().execute(plan);
+                durationMillis = elapsedMillis(started);
+            }
             Entry result = state.propose(runId, turnNo, new EntryPayload.ToolResult(call.callId(),
                     invocation.status(), invocation.content(), invocation.truncated()));
-            if (!holder.commit(List.of(new ExecutionStore.AppendEntry(result)))) {
+            List<ExecutionStore.Write> writes = List.of(new ExecutionStore.AppendEntry(result),
+                    new ExecutionStore.FinishToolLedger(context.idempotencyKey(), durationMillis));
+            if (!holder.commit(writes)) {
                 lost();
-                return false;
+                return new ToolRound(false, rejectedWrite);
             }
             state.confirm();
             signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
                     call.toolName(), invocation.status()));
         }
-        return true;
+        return new ToolRound(true, rejectedWrite);
+    }
+
+    /**
+     * 从单调时钟读出的纳秒间隔换算成毫秒，负数按 0 处理。
+     *
+     * @param startedNanos 开始时的纳秒读数
+     * @return 耗时毫秒数
+     */
+    private long elapsedMillis(long startedNanos) {
+        long elapsed = kernel.clock().nanoTime() - startedNanos;
+        return elapsed <= 0L ? 0L : elapsed / NANOS_PER_MILLI;
     }
 
     /**
@@ -372,5 +425,16 @@ final class RunAttempt {
      * @date 2026/12/06
      */
     private record ToolTurn(Run run, List<Entry> calls) {
+    }
+
+    /**
+     * 一个工具回合的执行情况：是否全部写完、是否有写调用被确认策略拒绝。
+     *
+     * @param completed     全部结果写完时为 true
+     * @param rejectedWrite 有写调用因需要确认被拒绝
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    private record ToolRound(boolean completed, boolean rejectedWrite) {
     }
 }

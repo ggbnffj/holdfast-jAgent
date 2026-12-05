@@ -1,6 +1,4 @@
-package io.github.ggbnffj.holdfast;
-
-import io.github.ggbnffj.holdfast.port.RunId;
+package io.github.ggbnffj.holdfast.port;
 
 import java.util.Objects;
 
@@ -8,8 +6,9 @@ import java.util.Objects;
  * 工具幂等键：由运行标识与调用标识组成的不可变值对象。
  *
  * 职责说明：
- * 内核为每次工具调用生成这个键，经 ToolContext 交给工具方法。同一运行的同一次调用重复执行时键不变，
- * 工具据此实现幂等与去重。它与受理幂等键（调用者加请求标识，见 port.IdempotencyKey）不是同一个概念。
+ * 内核为每次工具调用生成这个键，经工具上下文交给工具方法，并作为工具台账的唯一键。
+ * 同一运行的同一次调用重复执行时键不变，工具据此实现幂等与去重。
+ * 它与受理幂等键（调用者加请求标识，见 IdempotencyKey）不是同一个概念。
  *
  * 约束说明：
  * 值对象可以直接作为去重表的键；需要落成文本时用 value()，其形式为「运行标识:调用标识」，对工具不透明。
