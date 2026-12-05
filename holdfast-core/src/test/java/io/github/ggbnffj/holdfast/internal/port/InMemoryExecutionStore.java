@@ -3,6 +3,7 @@ package io.github.ggbnffj.holdfast.internal.port;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
@@ -99,11 +100,13 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         private final Map<SessionId, SessionRow> sessions = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<RunId, RunRecord> runs = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<SessionId, List<Entry>> entries = new HashMap<>(MAP_CAPACITY);
+        private final Map<IdempotencyKey, RunId> idempotency = new LinkedHashMap<>(MAP_CAPACITY);
 
         State copy() {
             State next = new State();
             next.sessions.putAll(sessions);
             next.runs.putAll(runs);
+            next.idempotency.putAll(idempotency);
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
             }
@@ -134,10 +137,18 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             if (!state.sessions.containsKey(sessionId)) {
                 throw new IllegalArgumentException("会话不存在：" + sessionId);
             }
+            IdempotencyKey key = draft.requestId() == null
+                    ? null : IdempotencyKey.of(draft.callerRef(), draft.requestId());
+            if (key != null && state.idempotency.containsKey(key)) {
+                throw new IllegalStateException("同一个幂等键已经受理过：" + key);
+            }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
                     draft.configHash(), draft.input(), null, NO_TURNS, Usage.NONE, draft.createdAt(), null);
             state.runs.put(runId, record);
+            if (key != null) {
+                state.idempotency.put(key, runId);
+            }
             return record;
         }
     }

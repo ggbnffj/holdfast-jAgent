@@ -47,4 +47,20 @@ public enum EntryType {
     public String code() {
         return code;
     }
+
+    /**
+     * 按代码取条目类型。
+     *
+     * @param code 条目类型的代码
+     * @return 条目类型
+     * @throws IllegalArgumentException 没有这个代码
+     */
+    public static EntryType fromCode(String code) {
+        for (EntryType type : values()) {
+            if (type.code.equals(code)) {
+                return type;
+            }
+        }
+        throw new IllegalArgumentException("没有这个条目类型代码：" + code);
+    }
 }

@@ -34,6 +34,7 @@ class io.github.ggbnffj.holdfast.port.ExecutionStore
 class io.github.ggbnffj.holdfast.port.FinishCause
 class io.github.ggbnffj.holdfast.port.HolderToken
 class io.github.ggbnffj.holdfast.port.IdempotencyKey
+class io.github.ggbnffj.holdfast.port.JsonCodec
 class io.github.ggbnffj.holdfast.port.ModelChunk
 class io.github.ggbnffj.holdfast.port.ModelErrorCategory
 class io.github.ggbnffj.holdfast.port.ModelException
@@ -51,6 +52,10 @@ class io.github.ggbnffj.holdfast.port.Usage
 # 每实例并发运行上限默认 500。
 property holdfast.executor.mode
 property holdfast.executor.max-concurrent-runs
+
+# JDBC 存储适配：宿主经装配入口提供数据源与 JSON 编解码器。
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcStores
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
 
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created

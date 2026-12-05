@@ -1,0 +1,685 @@
+package io.github.ggbnffj.holdfast.store.jdbc.internal;
+
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.Entry;
+import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.EntryType;
+import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunRecord;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * 执行存储的 JDBC 适配：会话、运行、条目与执行权落到关系数据库。
+ *
+ * 职责说明：
+ * 每次提交都用一个独立连接、一个事务：第一句是带持有者令牌与租约条件的更新并顺带续租，影响行数为 0 就整批回滚，
+ * 返回 false；随后的写入按顺序执行，任何一句失败也整批回滚。获取执行权、续租、释放都是对会话行的带条件更新，
+ * 租约边界全部由数据库当前时间计算。适配器不加入调用线程上由宿主事务管理器开启的事务。
+ *
+ * 约束说明：
+ * 只支持 MySQL 8 与 PostgreSQL；表前缀来自配置并经过严格校验，直接参与拼 SQL。
+ * 所有 SQLException 都转成 IllegalStateException，调用方只需处理运行时异常。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public final class JdbcExecutionStore implements ExecutionStore {
+
+    /** 条目结构版本，一期只有 1。 */
+    private static final int ENTRY_SCHEMA_VERSION = 1;
+
+    /** 还没跑过回合的运行，回合数为 0。 */
+    private static final int NO_TURNS = 0;
+
+    /** 条目列表的初始容量。 */
+    private static final int ENTRY_CAPACITY = 16;
+
+    /** 微秒换算。 */
+    private static final long NANOS_PER_MICRO = 1_000L;
+
+    /** 建连失败。 */
+    private static final String CONNECTION_FAILED = "打开数据库连接失败";
+
+    /** 创建会话失败。 */
+    private static final String CREATE_SESSION_FAILED = "创建会话失败";
+
+    /** 受理失败。 */
+    private static final String ADMIT_FAILED = "受理运行失败";
+
+    /** 幂等键重复。 */
+    private static final String IDEMPOTENCY_CONFLICT = "同一个幂等键已经受理过，受理内容不同或重复提交被拒绝";
+
+    /** 会话不存在。 */
+    private static final String SESSION_ABSENT = "会话不存在：";
+
+    /** 读会话失败。 */
+    private static final String READ_SESSION_FAILED = "读取会话失败";
+
+    /** 读运行失败。 */
+    private static final String READ_RUN_FAILED = "读取运行失败";
+
+    /** 读排队运行失败。 */
+    private static final String READ_QUEUE_FAILED = "读取排队中的运行失败";
+
+    /** 取执行权失败。 */
+    private static final String ACQUIRE_FAILED = "获取执行权失败";
+
+    /** 提交失败。 */
+    private static final String COMMIT_FAILED = "过闸提交失败，整批写入已经回滚";
+
+    /** 读条目失败。 */
+    private static final String READ_ENTRIES_FAILED = "读取条目失败";
+
+    /** 回滚失败。 */
+    private static final String ROLLBACK_FAILED = "回滚失败";
+
+    /** 数据源。 */
+    private final DataSource dataSource;
+
+    /** JSON 编解码端口。 */
+    private final JsonCodec codec;
+
+    /** SQL 方言。 */
+    private final SqlDialect dialect;
+
+    /** 会话表名。 */
+    private final String sessionTable;
+
+    /** 运行表名。 */
+    private final String runTable;
+
+    /** 条目表名。 */
+    private final String entryTable;
+
+    /**
+     * 用数据源、JSON 编解码器与配置构造，构造时校验模式版本。
+     *
+     * @param dataSource 数据源
+     * @param codec      JSON 编解码器
+     * @param config     存储配置
+     * @throws IllegalStateException 连不上数据库，或模式版本不可用
+     */
+    public JdbcExecutionStore(DataSource dataSource, JsonCodec codec, JdbcStoreConfig config) {
+        this.dataSource = dataSource;
+        this.codec = codec;
+        this.sessionTable = config.tablePrefix() + "_session";
+        this.runTable = config.tablePrefix() + "_run";
+        this.entryTable = config.tablePrefix() + "_entry";
+        this.dialect = detectDialect(dataSource);
+        new JdbcSchema(dataSource, config, dialect).verify();
+    }
+
+    /**
+     * 创建一个会话。
+     *
+     * @param agentKey  会话归属的智能体
+     * @param ownerRef  归属引用
+     * @param createdAt 创建时间
+     * @return 带标识的会话记录
+     */
+    @Override
+    public SessionRecord createSession(String agentKey, String ownerRef, Instant createdAt) {
+        String sql = "INSERT INTO " + sessionTable + " (agent_key, owner_ref, created_at) VALUES (?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setString(1, agentKey);
+            statement.setString(2, ownerRef);
+            statement.setObject(3, local(createdAt));
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+                if (!keys.next()) {
+                    throw new IllegalStateException(CREATE_SESSION_FAILED + "：数据库没有返回标识");
+                }
+                return new SessionRecord(new SessionId(Long.toString(keys.getLong(1))), agentKey, ownerRef,
+                        createdAt);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(CREATE_SESSION_FAILED, exception);
+        }
+    }
+
+    /**
+     * 受理一个运行：写入一条排队中的运行记录。
+     *
+     * @param sessionId 所属会话
+     * @param draft     受理内容
+     * @return 带标识的运行记录
+     */
+    @Override
+    public RunRecord admitRun(SessionId sessionId, RunDraft draft) {
+        if (session(sessionId).isEmpty()) {
+            throw new IllegalArgumentException(SESSION_ABSENT + sessionId.value());
+        }
+        String sql = "INSERT INTO " + runTable
+                + " (session_id, status, caller_ref, request_id, config_hash, input_text, turn_count, token_in,"
+                + " token_out, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setString(2, RunStatus.QUEUED.name());
+            statement.setString(3, draft.callerRef());
+            statement.setString(4, draft.requestId());
+            statement.setString(5, draft.configHash().value());
+            statement.setString(6, draft.input());
+            statement.setInt(7, NO_TURNS);
+            statement.setInt(8, NO_TURNS);
+            statement.setInt(9, NO_TURNS);
+            statement.setObject(10, local(draft.createdAt()));
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+                if (!keys.next()) {
+                    throw new IllegalStateException(ADMIT_FAILED + "：数据库没有返回标识");
+                }
+                return new RunRecord(new RunId(Long.toString(keys.getLong(1))), sessionId, RunStatus.QUEUED,
+                        draft.callerRef(), draft.requestId(), draft.configHash(), draft.input(), null, NO_TURNS,
+                        Usage.NONE, draft.createdAt(), null);
+            }
+        } catch (SQLException exception) {
+            if (exception.getSQLState() != null && exception.getSQLState().startsWith("23")) {
+                throw new IllegalStateException(IDEMPOTENCY_CONFLICT, exception);
+            }
+            throw new IllegalStateException(ADMIT_FAILED, exception);
+        }
+    }
+
+    /**
+     * 获取执行权：一条带条件的更新，条件是会话行上没有未过期的租约。
+     *
+     * @param sessionId 会话标识
+     * @param runId     要取得执行权的运行
+     * @param token     持有者令牌
+     * @param lease     租约时长
+     * @return 获得执行权时为 true
+     */
+    @Override
+    public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        String sql = "UPDATE " + sessionTable + " SET active_run_id = ?, owner_token = ?, lease_until = "
+                + dialect.addMicros() + " WHERE id = ? AND (lease_until IS NULL OR lease_until < " + dialect.now()
+                + ")";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setString(2, token.value());
+            statement.setLong(3, micros(lease));
+            statement.setLong(4, requiredId(sessionId));
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(ACQUIRE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 过闸提交：一个连接、一个事务，第一句是过闸并续租，然后按顺序应用写入。
+     *
+     * @param sessionId 会话标识
+     * @param runId     提交者的运行
+     * @param token     持有者令牌
+     * @param lease     续租的时长
+     * @param writes    按顺序应用的写入
+     * @return 过闸通过并全部写入时为 true
+     */
+    @Override
+    public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                if (!renew(connection, sessionId, runId, token, lease)) {
+                    connection.rollback();
+                    return false;
+                }
+                for (Write write : writes) {
+                    apply(connection, sessionId, runId, token, write);
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                throw new IllegalStateException(COMMIT_FAILED, exception);
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(COMMIT_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按标识读会话。
+     *
+     * @param sessionId 会话标识
+     * @return 会话记录，不存在时为空
+     */
+    @Override
+    public Optional<SessionRecord> session(SessionId sessionId) {
+        String sql = "SELECT id, agent_key, owner_ref, created_at FROM " + sessionTable + " WHERE id = ?";
+        Long id = numeric(sessionId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(session(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_SESSION_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按标识读运行。
+     *
+     * @param runId 运行标识
+     * @return 运行记录，不存在时为空
+     */
+    @Override
+    public Optional<RunRecord> run(RunId runId) {
+        String sql = "SELECT " + runColumns() + " FROM " + runTable + " WHERE id = ?";
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(run(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * 取会话里最早受理的、仍在排队中的运行。
+     *
+     * @param sessionId 会话标识
+     * @return 运行记录，没有排队中的运行时为空
+     */
+    @Override
+    public Optional<RunRecord> nextQueuedRun(SessionId sessionId) {
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE session_id = ? AND status = ? ORDER BY created_at, id LIMIT 1";
+        Long id = numeric(sessionId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            statement.setString(2, RunStatus.QUEUED.name());
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(run(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 增量读取条目：顺序号大于 afterSeq 的全部条目，按顺序号升序。
+     *
+     * @param sessionId 会话标识
+     * @param afterSeq  已读到的顺序号，从头读时传 0
+     * @return 条目列表
+     */
+    @Override
+    public List<Entry> entries(SessionId sessionId, long afterSeq) {
+        String sql = "SELECT session_id, run_id, seq, turn_no, type, payload FROM " + entryTable
+                + " WHERE session_id = ? AND seq > ? ORDER BY seq";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setLong(2, afterSeq);
+            try (ResultSet result = statement.executeQuery()) {
+                List<Entry> entries = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    entries.add(entry(result));
+                }
+                return entries;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_ENTRIES_FAILED, exception);
+        }
+    }
+
+    /**
+     * 过闸：带令牌条件的更新并顺带续租，影响行数为 1 才算通过。
+     *
+     * @param connection 提交用的连接
+     * @param sessionId  会话标识
+     * @param runId      提交者的运行
+     * @param token      持有者令牌
+     * @param lease      续租时长
+     * @return 通过时为 true
+     * @throws SQLException 执行失败
+     */
+    private boolean renew(Connection connection, SessionId sessionId, RunId runId, HolderToken token, Duration lease)
+            throws SQLException {
+        String sql = "UPDATE " + sessionTable + " SET lease_until = " + dialect.addMicros()
+                + " WHERE id = ? AND active_run_id = ? AND owner_token = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, micros(lease));
+            statement.setLong(2, requiredId(sessionId));
+            statement.setLong(3, requiredId(runId));
+            statement.setString(4, token.value());
+            return statement.executeUpdate() == 1;
+        }
+    }
+
+    /**
+     * 应用一条写入。
+     *
+     * @param connection 提交用的连接
+     * @param sessionId  会话标识
+     * @param runId      提交者的运行
+     * @param token      持有者令牌
+     * @param write      写入
+     * @throws SQLException 执行失败
+     */
+    private void apply(Connection connection, SessionId sessionId, RunId runId, HolderToken token, Write write)
+            throws SQLException {
+        if (write instanceof AppendEntry append) {
+            Entry entry = append.entry();
+            if (!entry.sessionId().equals(sessionId) || !entry.runId().equals(runId)) {
+                throw new IllegalArgumentException("条目不属于本次提交的会话或运行");
+            }
+            append(connection, entry);
+        } else if (write instanceof UpdateRun update) {
+            RunRecord run = update.run();
+            if (!run.runId().equals(runId) || !run.sessionId().equals(sessionId)) {
+                throw new IllegalArgumentException("运行记录不属于本次提交的会话或运行");
+            }
+            update(connection, run);
+        } else if (write instanceof ReleaseExecutionRight) {
+            release(connection, sessionId, runId, token);
+        } else {
+            throw new IllegalArgumentException("不认识的写入类型：" + write.getClass().getName());
+        }
+    }
+
+    /**
+     * 追加一条条目。
+     *
+     * @param connection 提交用的连接
+     * @param entry      条目
+     * @throws SQLException 执行失败
+     */
+    private void append(Connection connection, Entry entry) throws SQLException {
+        String sql = "INSERT INTO " + entryTable
+                + " (session_id, run_id, seq, turn_no, schema_version, type, payload, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, " + dialect.now() + ")";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(entry.sessionId()));
+            statement.setLong(2, requiredId(entry.runId()));
+            statement.setLong(3, entry.seq());
+            statement.setInt(4, entry.turnNo());
+            statement.setInt(5, ENTRY_SCHEMA_VERSION);
+            statement.setString(6, entry.type().code());
+            statement.setString(7, codec.encode(entry.payload()));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 更新运行记录。
+     *
+     * @param connection 提交用的连接
+     * @param run        新的运行记录
+     * @throws SQLException 执行失败
+     */
+    private void update(Connection connection, RunRecord run) throws SQLException {
+        String sql = "UPDATE " + runTable + " SET status = ?, finish_cause = ?, turn_count = ?, token_in = ?,"
+                + " token_out = ?, finished_at = ? WHERE id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, run.status().name());
+            statement.setString(2, run.finishCause() == null ? null : run.finishCause().name());
+            statement.setInt(3, run.turnCount());
+            statement.setInt(4, run.usage().inputTokens());
+            statement.setInt(5, run.usage().outputTokens());
+            statement.setObject(6, run.finishedAt() == null ? null : local(run.finishedAt()));
+            statement.setLong(7, requiredId(run.runId()));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 释放执行权：清掉会话行上的当前运行、持有者令牌与租约。
+     *
+     * @param connection 提交用的连接
+     * @param sessionId  会话标识
+     * @param runId      提交者的运行
+     * @param token      持有者令牌
+     * @throws SQLException 执行失败
+     */
+    private void release(Connection connection, SessionId sessionId, RunId runId, HolderToken token)
+            throws SQLException {
+        String sql = "UPDATE " + sessionTable + " SET active_run_id = NULL, owner_token = NULL, lease_until = NULL"
+                + " WHERE id = ? AND active_run_id = ? AND owner_token = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setLong(2, requiredId(runId));
+            statement.setString(3, token.value());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("释放执行权失败：持有者条件不匹配，整批回滚");
+            }
+        }
+    }
+
+    /**
+     * 从结果集读会话。
+     *
+     * @param result 结果集，当前行是会话
+     * @return 会话记录
+     * @throws SQLException 读取失败
+     */
+    private static SessionRecord session(ResultSet result) throws SQLException {
+        return new SessionRecord(new SessionId(Long.toString(result.getLong("id"))), result.getString("agent_key"),
+                result.getString("owner_ref"), instant(result, "created_at"));
+    }
+
+    /**
+     * 从结果集读运行。
+     *
+     * @param result 结果集，当前行是运行
+     * @return 运行记录
+     * @throws SQLException 读取失败
+     */
+    private static RunRecord run(ResultSet result) throws SQLException {
+        String cause = result.getString("finish_cause");
+        return new RunRecord(new RunId(Long.toString(result.getLong("id"))),
+                new SessionId(Long.toString(result.getLong("session_id"))),
+                RunStatus.valueOf(result.getString("status")), result.getString("caller_ref"),
+                result.getString("request_id"), new ConfigSnapshotHash(result.getString("config_hash")),
+                result.getString("input_text"), cause == null ? null : FinishCause.valueOf(cause),
+                result.getInt("turn_count"), new Usage(result.getInt("token_in"), result.getInt("token_out")),
+                instant(result, "created_at"), instant(result, "finished_at"));
+    }
+
+    /**
+     * 从结果集读条目，内容经 JSON 端口还原。
+     *
+     * @param result 结果集，当前行是条目
+     * @return 条目
+     * @throws SQLException 读取失败
+     */
+    private Entry entry(ResultSet result) throws SQLException {
+        EntryType type = EntryType.fromCode(result.getString("type"));
+        EntryPayload payload = codec.decode(result.getString("payload"), payloadType(type));
+        return new Entry(new SessionId(Long.toString(result.getLong("session_id"))),
+                new RunId(Long.toString(result.getLong("run_id"))), result.getLong("seq"), result.getInt("turn_no"),
+                payload);
+    }
+
+    /**
+     * 运行记录的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String runColumns() {
+        return "id, session_id, status, caller_ref, request_id, config_hash, input_text, finish_cause, turn_count,"
+                + " token_in, token_out, created_at, finished_at";
+    }
+
+    /**
+     * 条目类型对应的内容类型。
+     *
+     * @param type 条目类型
+     * @return 内容类型
+     */
+    private static Class<? extends EntryPayload> payloadType(EntryType type) {
+        return switch (type) {
+            case SESSION_CREATED -> EntryPayload.SessionCreated.class;
+            case RUN_STARTED -> EntryPayload.RunStarted.class;
+            case MESSAGE_USER -> EntryPayload.UserMessage.class;
+            case MESSAGE_ASSISTANT -> EntryPayload.AssistantMessage.class;
+            case RUN_FINISHED -> EntryPayload.RunFinished.class;
+            default -> throw new IllegalArgumentException("没有这个条目类型：" + type);
+        };
+    }
+
+    /**
+     * 取一条自己管理事务的连接，并显式打开自动提交。宿主数据源即使默认关闭自动提交，单条写入也会立即提交。
+     *
+     * @return 连接
+     * @throws SQLException 建连或设置失败
+     */
+    private Connection openForWrite() throws SQLException {
+        Connection connection = dataSource.getConnection();
+        connection.setAutoCommit(true);
+        return connection;
+    }
+
+    /**
+     * 提交完成后恢复自动提交。连接随后关闭，恢复失败不改变已经提交的结果。
+     *
+     * @param connection 提交用的连接
+     */
+    private static void restoreAutoCommit(Connection connection) {
+        try {
+            connection.setAutoCommit(true);
+        } catch (SQLException exception) {
+            // 连接随后关闭，恢复失败不改变已经提交的结果。
+        }
+    }
+
+    /**
+     * 回滚并保留原始异常。
+     *
+     * @param connection 提交用的连接
+     * @param original   原始异常
+     */
+    private static void rollback(Connection connection, Exception original) {
+        try {
+            connection.rollback();
+        } catch (SQLException exception) {
+            original.addSuppressed(new IllegalStateException(ROLLBACK_FAILED, exception));
+        }
+    }
+
+    /**
+     * 识别数据库方言。
+     *
+     * @param dataSource 数据源
+     * @return 方言
+     */
+    private static SqlDialect detectDialect(DataSource dataSource) {
+        try (Connection connection = dataSource.getConnection()) {
+            return SqlDialect.detect(connection.getMetaData().getDatabaseProductName());
+        } catch (SQLException exception) {
+            throw new IllegalStateException(CONNECTION_FAILED, exception);
+        }
+    }
+
+    /**
+     * 把标识文本转成数字，不是数字时返回空。
+     *
+     * @param value 标识文本
+     * @return 数字，不是数字时为空
+     */
+    private static Long numeric(String value) {
+        try {
+            return Long.valueOf(value);
+        } catch (NumberFormatException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * 标识转数据库主键。
+     *
+     * @param id 标识
+     * @return 主键数字
+     */
+    private static long requiredId(Object id) {
+        String value;
+        if (id instanceof SessionId sessionId) {
+            value = sessionId.value();
+        } else if (id instanceof RunId runId) {
+            value = runId.value();
+        } else {
+            throw new IllegalArgumentException("不认识的标识类型：" + id.getClass().getName());
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException("标识不是数据库分配的数字：" + value, exception);
+        }
+    }
+
+    /**
+     * 从结果集读时间列并转成瞬时。
+     *
+     * @param result 结果集
+     * @param column 列名
+     * @return 瞬时，为空时为空
+     * @throws SQLException 读取失败
+     */
+    private static Instant instant(ResultSet result, String column) throws SQLException {
+        LocalDateTime value = result.getObject(column, LocalDateTime.class);
+        return value == null ? null : value.atZone(ZoneId.systemDefault()).toInstant();
+    }
+
+    /**
+     * 瞬时转数据库时间。
+     *
+     * @param instant 瞬时
+     * @return 数据库时间
+     */
+    private static LocalDateTime local(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+    }
+
+    /**
+     * 时长转微秒。
+     *
+     * @param duration 时长
+     * @return 微秒数
+     */
+    private static long micros(Duration duration) {
+        return duration.toNanos() / NANOS_PER_MICRO;
+    }
+}

@@ -9,6 +9,9 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -42,6 +45,7 @@ public abstract class AbstractExecutionStoreContract {
     protected static final String CALLER = "alice";
 
     private static final String INPUT = "你好";
+    private static final String REQUEST_ID = "req-1";
     private static final ConfigSnapshotHash CONFIG = new ConfigSnapshotHash("abc123");
     private static final int TURN_ZERO = 0;
     private static final long FIRST_SEQ = 1L;
@@ -49,6 +53,7 @@ public abstract class AbstractExecutionStoreContract {
     private static final long THIRD_SEQ = 3L;
     private static final Duration TEN_SECONDS = Duration.ofSeconds(10);
     private static final Duration JUST_PAST_LEASE = LEASE.plusSeconds(1);
+    private static final long JOIN_TIMEOUT_SECONDS = 5L;
 
     /**
      * 提供一个空的存储。
@@ -129,6 +134,22 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
+    void shouldEnforceTheIdempotencyKeyUniqueness() {
+        SessionRecord session = newSession();
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        store().admitRun(session.sessionId(), keyed);
+
+        assertThatThrownBy(() -> store().admitRun(session.sessionId(), keyed))
+                .isInstanceOf(IllegalStateException.class);
+
+        RunDraft otherCaller = new RunDraft("bob", REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        RunDraft noKey = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+        assertThat(store().admitRun(session.sessionId(), otherCaller)).isNotNull();
+        assertThat(store().admitRun(session.sessionId(), noKey)).isNotNull();
+        assertThat(store().admitRun(session.sessionId(), noKey)).as("不带请求标识等于不去重").isNotNull();
+    }
+
+    @Test
     void shouldGrantExecutionRightToExactlyOneClaimant() {
         SessionRecord session = newSession();
         RunRecord run = admit(session.sessionId());
@@ -138,6 +159,35 @@ public abstract class AbstractExecutionStoreContract {
         assertThat(store().acquire(session.sessionId(), run.runId(), mine, LEASE)).isTrue();
         assertThat(store().acquire(session.sessionId(), run.runId(), theirs, LEASE)).isFalse();
         assertThat(executionRightHeld(session.sessionId())).isTrue();
+    }
+
+    @Test
+    void shouldLetExactlyOneOfTwoConcurrentClaimantsAcquire() throws InterruptedException {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        AtomicBoolean firstWon = new AtomicBoolean(false);
+        AtomicBoolean secondWon = new AtomicBoolean(false);
+        CountDownLatch gate = new CountDownLatch(1);
+        Thread first = new Thread(() -> {
+            if (await(gate)) {
+                firstWon.set(store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE));
+            }
+        });
+        Thread second = new Thread(() -> {
+            if (await(gate)) {
+                secondWon.set(store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE));
+            }
+        });
+
+        first.start();
+        second.start();
+        gate.countDown();
+        first.join(TimeUnit.SECONDS.toMillis(JOIN_TIMEOUT_SECONDS));
+        second.join(TimeUnit.SECONDS.toMillis(JOIN_TIMEOUT_SECONDS));
+
+        assertThat(first.isAlive()).as("第一个争用者已经结束").isFalse();
+        assertThat(second.isAlive()).as("第二个争用者已经结束").isFalse();
+        assertThat(firstWon.get()).as("恰好一方获得执行权").isNotEqualTo(secondWon.get());
     }
 
     @Test
@@ -214,6 +264,20 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
+    void shouldRejectADuplicateSequenceAcrossCommits() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        Entry first = entry(session.sessionId(), run.runId(), FIRST_SEQ);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendEntry(first)));
+
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new AppendEntry(first)))).isInstanceOf(IllegalStateException.class);
+        assertThat(store().entries(session.sessionId(), 0)).extracting(Entry::seq).containsExactly(FIRST_SEQ);
+    }
+
+    @Test
     void shouldReadEntriesAfterAGivenSequenceNumber() {
         SessionRecord session = newSession();
         RunRecord run = admit(session.sessionId());
@@ -227,5 +291,20 @@ public abstract class AbstractExecutionStoreContract {
 
         assertThat(store().entries(session.sessionId(), 0)).hasSize(3);
         assertThat(store().entries(session.sessionId(), SECOND_SEQ)).extracting(Entry::seq).containsExactly(THIRD_SEQ);
+    }
+
+    /**
+     * 在并发用例里等一个起跑门闩。
+     *
+     * @param gate 门闩
+     * @return 等到时为 true，等待被中断或超时时为 false
+     */
+    private static boolean await(CountDownLatch gate) {
+        try {
+            return gate.await(JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 }
