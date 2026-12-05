@@ -9,6 +9,7 @@ import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
@@ -205,7 +206,8 @@ public abstract class AbstractOneTurnRunContract {
         assertThat(model.requests()).hasSize(1);
         ModelRequest request = model.requests().get(0);
         assertThat(request.systemPrompt()).isEqualTo(SYSTEM_PROMPT);
-        assertThat(request.messages()).containsExactly(ModelMessage.user(QUESTION));
+        assertThat(request.messages()).containsExactly(
+                ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)));
     }
 
     @Test

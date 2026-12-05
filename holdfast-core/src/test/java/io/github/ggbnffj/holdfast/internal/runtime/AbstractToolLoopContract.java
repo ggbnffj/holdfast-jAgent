@@ -7,7 +7,11 @@ import io.github.ggbnffj.holdfast.Budget;
 import io.github.ggbnffj.holdfast.Message;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
@@ -37,6 +41,7 @@ import org.junit.jupiter.api.Timeout;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.ggbnffj.holdfast.port.EntryType.MESSAGE_ASSISTANT;
 import static io.github.ggbnffj.holdfast.port.EntryType.MESSAGE_USER;
@@ -138,7 +143,7 @@ public abstract class AbstractToolLoopContract {
                 .key(AGENT_KEY)
                 .systemPrompt(SYSTEM_PROMPT)
                 .modelChannel(CHANNEL)
-                .tools("echo", "fail", "slow", "longResult", "write")
+                .tools("context", "echo", "fail", "slow", "longResult", "write")
                 .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
                 .build();
         kernel = kernel(Duration.ofSeconds(30), DEFAULT_RESULT_BYTES);
@@ -176,15 +181,18 @@ public abstract class AbstractToolLoopContract {
         assertThat(model.requests()).hasSize(2);
         ModelRequest second = model.requests().get(1);
         assertThat(second.tools()).extracting(ToolSpec::name)
-                .containsExactly("echo", "fail", "longResult", "slow", "write");
+                .containsExactly("context", "echo", "fail", "longResult", "slow", "write");
         assertThat(second.tools()).filteredOn(spec -> spec.name().equals("echo")).singleElement()
                 .satisfies(spec -> assertThat(spec.parametersJson()).isEqualTo(
                         "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"文本\"}},"
                                 + "\"required\":[\"text\"]}"));
         assertThat(second.messages()).containsExactly(
-                ModelMessage.user(QUESTION),
+                ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)),
                 ModelMessage.assistant("", List.of(call("c1", "echo", ARGUMENTS))),
-                ModelMessage.toolResult("c1", "echo:你好"));
+                ModelMessage.toolResult("c1", ModelInputAssembler.withToolSource("echo", "c1", "echo:你好")));
+        assertThat(second.messages().get(0).content()).isEqualTo("【外部内容：用户输入】\n" + QUESTION);
+        assertThat(second.messages().get(2).content())
+                .isEqualTo("【外部内容：工具 echo 的返回，调用 c1】\necho:你好");
 
         assertThat(events.awaitTerminated(WAIT)).isTrue();
         assertThat(events.typeNames()).contains("ToolStarted", "ToolCompleted");
@@ -269,7 +277,8 @@ public abstract class AbstractToolLoopContract {
         assertThat(result.content()).contains("已截断");
         assertThat(result.content().getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(SMALL_RESULT_BYTES);
         ModelRequest second = model.requests().get(1);
-        assertThat(second.messages()).contains(ModelMessage.toolResult("c1", result.content()));
+        assertThat(second.messages()).contains(ModelMessage.toolResult("c1",
+                ModelInputAssembler.withToolSource("longResult", "c1", result.content())));
         assertThat(fakeTools.calls()).isEqualTo(1);
     }
 
@@ -332,10 +341,10 @@ public abstract class AbstractToolLoopContract {
         assertThat(fakeTools.calls()).isEqualTo(2);
         assertThat(recording.commits()).hasSize(TWO_CALL_COMMITS);
         assertThat(model.requests().get(1).messages()).containsExactly(
-                ModelMessage.user(QUESTION),
+                ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)),
                 ModelMessage.assistant("", List.of(call("c1", "echo", ARGUMENTS), call("c2", "echo", ARGUMENTS))),
-                ModelMessage.toolResult("c1", "echo:你好"),
-                ModelMessage.toolResult("c2", "echo:你好"));
+                ModelMessage.toolResult("c1", ModelInputAssembler.withToolSource("echo", "c1", "echo:你好")),
+                ModelMessage.toolResult("c2", ModelInputAssembler.withToolSource("echo", "c2", "echo:你好")));
     }
 
     @Test
@@ -365,11 +374,11 @@ public abstract class AbstractToolLoopContract {
         assertThat(fakeTools.calls()).isEqualTo(2);
         assertThat(model.requests()).hasSize(3);
         assertThat(model.requests().get(2).messages()).containsExactly(
-                ModelMessage.user(QUESTION),
+                ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)),
                 ModelMessage.assistant("", List.of(call("c1", "echo", ARGUMENTS))),
-                ModelMessage.toolResult("c1", "echo:你好"),
+                ModelMessage.toolResult("c1", ModelInputAssembler.withToolSource("echo", "c1", "echo:你好")),
                 ModelMessage.assistant("", List.of(call("c2", "echo", ARGUMENTS))),
-                ModelMessage.toolResult("c2", "echo:你好"));
+                ModelMessage.toolResult("c2", ModelInputAssembler.withToolSource("echo", "c2", "echo:你好")));
         assertThat(recording.commits()).hasSize(7);
     }
 
@@ -395,12 +404,100 @@ public abstract class AbstractToolLoopContract {
                 .containsExactly(call("c2", "echo", ARGUMENTS));
     }
 
+    @Test
+    void shouldPassCallerIdentityAndIdempotencyKeyToTheTool() {
+        model.willCallTools(List.of(call("c1", "context", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(store.run(handle.runId()).orElseThrow().callerRef()).isEqualTo(CALLER);
+        assertThat(fakeTools.contexts()).hasSize(1);
+        ToolContext context = fakeTools.contexts().get(0);
+        assertThat(context.callerRef()).isEqualTo(CALLER);
+        assertThat(context.agentKey()).isEqualTo(AGENT_KEY);
+        assertThat(context.runId()).isEqualTo(handle.runId());
+        assertThat(context.callId()).isEqualTo("c1");
+        assertThat(context.idempotencyKey().value()).isEqualTo(handle.runId().value() + ":c1");
+        assertThat(context.idempotencyKey().runId()).isEqualTo(handle.runId());
+        assertThat(context.idempotencyKey().callId()).isEqualTo("c1");
+        assertThat(toolResult(session, 0).content()).isEqualTo("context:你好");
+    }
+
+    @Test
+    void shouldPassTheCallerFromARunSpecToTheTool() {
+        model.willCallTools(List.of(call("c1", "context", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        RunHandle handle = kernel.start(RunSpec.builder().agent(AGENT_KEY).caller("bob").input(QUESTION).build());
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(fakeTools.contexts()).hasSize(1);
+        assertThat(fakeTools.contexts().get(0).callerRef()).isEqualTo("bob");
+        assertThat(store.run(handle.runId()).orElseThrow().callerRef()).isEqualTo("bob");
+    }
+
+    @Test
+    void shouldRejectAToolOutsideTheAgentAllowlistWithoutExecutingIt() {
+        model.willCallTools(List.of(call("c1", "hidden", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        EntryPayload.ToolResult result = toolResult(session, 0);
+        assertThat(result.status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(result.content()).contains("白名单");
+        assertThat(fakeTools.calls()).isZero();
+        assertThat(model.requests().get(1).messages().stream().map(ModelMessage::content))
+                .anyMatch(content -> content.contains("白名单"));
+    }
+
+    @Test
+    void shouldRejectWhenTheHostPermissionPolicyDeniesAndTellTheModelWhy() {
+        AtomicReference<ToolContext> seen = new AtomicReference<>();
+        AtomicReference<String> seenArguments = new AtomicReference<>();
+        Kernel restricted = kernel(Duration.ofSeconds(30), DEFAULT_RESULT_BYTES, (context, tool, arguments) -> {
+            seen.set(context);
+            seenArguments.set(arguments);
+            return !tool.name().equals("echo");
+        });
+        model.willCallTools(List.of(call("c1", "echo", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = restricted.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        EntryPayload.ToolResult result = toolResult(session, 0);
+        assertThat(result.status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(result.content()).contains("权限策略");
+        assertThat(fakeTools.calls()).isZero();
+        assertThat(seen.get().callerRef()).isEqualTo(CALLER);
+        assertThat(seen.get().agentKey()).isEqualTo(AGENT_KEY);
+        assertThat(seen.get().callId()).isEqualTo("c1");
+        assertThat(seenArguments.get()).isEqualTo(ARGUMENTS);
+        assertThat(model.requests().get(1).messages().stream().map(ModelMessage::content))
+                .anyMatch(content -> content.contains("权限策略"));
+    }
+
     private RunOutcome finished(RunHandle handle) {
         executor.runAll();
         return handle.outcome().toCompletableFuture().join();
     }
 
     private Kernel kernel(Duration toolTimeout, int resultBytes) {
+        return kernel(toolTimeout, resultBytes, ToolPermissionPolicy.allowAll());
+    }
+
+    private Kernel kernel(Duration toolTimeout, int resultBytes, ToolPermissionPolicy policy) {
         return Kernel.builder()
                 .executionStore(recording)
                 .clock(clock)
@@ -409,6 +506,7 @@ public abstract class AbstractToolLoopContract {
                 .tools(fakeTools)
                 .toolTimeout(toolTimeout)
                 .toolResultMaxBytes(resultBytes)
+                .toolPermissionPolicy(policy)
                 .model(CHANNEL, model)
                 .agent(definition)
                 .build();

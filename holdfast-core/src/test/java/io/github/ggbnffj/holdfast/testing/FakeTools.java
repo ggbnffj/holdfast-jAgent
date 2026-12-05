@@ -1,11 +1,14 @@
 package io.github.ggbnffj.holdfast.testing;
 
 import io.github.ggbnffj.holdfast.AgentTool;
+import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -14,8 +17,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 可编排的假工具：回显、失败、阻塞、长结果与写工具各一个。
  *
  * 职责说明：
- * 用来验证工具注解扫描、参数绑定、超时、异常、结果截断与写工具默认拒绝。每次调用都计数，
- * 测试据此确认该执行的执行了、不该执行的没有执行。阻塞工具由测试放开，不依赖真实时延。
+ * 用来验证工具注解扫描、参数绑定、调用者身份、幂等键、超时、异常、结果截断与拒绝行为。每次调用都计数，
+ * 测试据此确认该执行的执行了、不该执行的没有执行。上下文工具记下内核给的调用上下文，供测试核对；
+ * 阻塞工具由测试放开，不依赖真实时延。
  *
  * 约束说明：
  * 只用于测试。每个用例用新实例，避免计数与闩在用例之间串。
@@ -26,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class FakeTools {
 
     private final AtomicInteger calls = new AtomicInteger();
+    private final List<ToolContext> contexts = new CopyOnWriteArrayList<>();
     private final CountDownLatch slowEntered = new CountDownLatch(1);
     private final CountDownLatch slowRelease = new CountDownLatch(1);
 
@@ -103,12 +108,47 @@ public final class FakeTools {
     }
 
     /**
+     * 记下内核给的调用上下文，用来验证调用者身份与幂等键。
+     *
+     * @param text    文本
+     * @param context 内核注入的调用上下文
+     * @return 带前缀的文本
+     */
+    @AgentTool(name = "context", description = "记录调用者与幂等键")
+    public String context(@ToolParam(value = "文本", name = "text") String text, ToolContext context) {
+        calls.incrementAndGet();
+        contexts.add(context);
+        return "context:" + text;
+    }
+
+    /**
+     * 一个不在智能体白名单里的工具，用来验证白名单拒绝。
+     *
+     * @param text 文本
+     * @return 不会执行
+     */
+    @AgentTool(name = "hidden", description = "不在白名单里的工具")
+    public String hidden(@ToolParam(value = "文本", name = "text") String text) {
+        calls.incrementAndGet();
+        return "hidden:" + text;
+    }
+
+    /**
      * 工具被调用的次数。
      *
      * @return 次数
      */
     public int calls() {
         return calls.get();
+    }
+
+    /**
+     * 上下文工具收到的调用上下文，按调用顺序。
+     *
+     * @return 调用上下文列表
+     */
+    public List<ToolContext> contexts() {
+        return List.copyOf(contexts);
     }
 
     /**

@@ -7,6 +7,7 @@ import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
 import io.github.ggbnffj.holdfast.internal.orchestration.RunStrategy;
@@ -471,6 +472,9 @@ final class Kernel implements AgentClient {
         /** 工具结果落库的字节上限。 */
         private int toolResultMaxBytes = DEFAULT_TOOL_RESULT_MAX_BYTES;
 
+        /** 宿主权限策略，默认白名单内允许。 */
+        private ToolPermissionPolicy toolPermissionPolicy = ToolPermissionPolicy.allowAll();
+
         /**
          * 由内核创建构建器。
          */
@@ -652,6 +656,17 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定宿主权限策略，不指定就在白名单内允许。
+         *
+         * @param policy 权限策略
+         * @return 自身，便于链式调用
+         */
+        public Builder toolPermissionPolicy(ToolPermissionPolicy policy) {
+            this.toolPermissionPolicy = Objects.requireNonNull(policy, "权限策略不能为空");
+            return this;
+        }
+
+        /**
          * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
          *
          * @return 内核
@@ -672,7 +687,7 @@ final class Kernel implements AgentClient {
             }
             RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
             ToolCatalog tools = new ToolCatalog(jsonCodec, new ToolExecutor(maxConcurrentRuns), toolTimeout,
-                    toolResultMaxBytes);
+                    toolResultMaxBytes, toolPermissionPolicy);
             for (Object bean : toolBeans) {
                 tools.register(bean);
             }

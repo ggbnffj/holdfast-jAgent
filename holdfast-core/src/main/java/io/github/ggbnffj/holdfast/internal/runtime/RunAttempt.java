@@ -3,6 +3,7 @@ package io.github.ggbnffj.holdfast.internal.runtime;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
@@ -96,6 +97,9 @@ final class RunAttempt {
     /** 执行权所属的会话。 */
     private final SessionId sessionId;
 
+    /** 受理时记在运行上的调用者标识，随每次工具调用显式传给工具。 */
+    private final String callerRef;
+
     /** 运行句柄持有的信号。 */
     private final RunSignals signals;
 
@@ -110,6 +114,7 @@ final class RunAttempt {
         this.kernel = Objects.requireNonNull(kernel, "内核不能为空");
         this.runId = Objects.requireNonNull(record, "运行记录不能为空").runId();
         this.sessionId = record.sessionId();
+        this.callerRef = record.callerRef();
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
     }
 
@@ -291,7 +296,8 @@ final class RunAttempt {
             EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) callEntry.payload();
             signals.publish(new AgentEvent.ToolStarted(sessionId, callEntry.seq(), runId, call.callId(),
                     call.toolName(), ToolStatus.RUNNING));
-            ToolInvocation invocation = kernel.tools().invoke(call.toolName(), call.arguments(),
+            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId());
+            ToolInvocation invocation = kernel.tools().invoke(context, call.toolName(), call.arguments(),
                     definition.tools(), truncated);
             Entry result = state.propose(runId, turnNo, new EntryPayload.ToolResult(call.callId(),
                     invocation.status(), invocation.content(), invocation.truncated()));

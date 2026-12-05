@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.AgentTool;
+import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
@@ -24,7 +25,8 @@ import java.util.Set;
  *
  * 约束说明：
  * 参数只支持字符串、整数、小数与布尔这类标量；其他类型在注册时被拒绝。参数名取注解里的名字，
- * 注解没写时取 Java 参数名（编译时保留参数名）。属于内核内部，不在公开面上。
+ * 注解没写时取 Java 参数名（编译时保留参数名）。类型为 ToolContext 的参数由内核注入调用者身份与
+ * 幂等键，不进入模型可见的参数结构，一个方法至多一个。属于内核内部，不在公开面上。
  *
  * @author liushuo
  * @date 2026/12/06
@@ -51,6 +53,12 @@ final class RegisteredTool {
 
     /** 参数名重复时报告的原因。 */
     private static final String PARAMETER_DUPLICATED = "工具参数名重复：";
+
+    /** 工具上下文参数不能同时当作模型参数。 */
+    private static final String CONTEXT_ANNOTATED = "工具上下文参数不能加 @ToolParam：";
+
+    /** 工具方法声明了多个上下文参数。 */
+    private static final String CONTEXT_DUPLICATED = "工具方法至多声明一个上下文参数：";
 
     /** 未知参数时报告的原因。 */
     private static final String UNKNOWN_PARAMETER = "未知参数：";
@@ -82,8 +90,11 @@ final class RegisteredTool {
     /** 单次调用超时，毫秒；不大于零表示取全局配置。 */
     private final long timeoutMillis;
 
-    /** 参数绑定，按方法参数顺序。 */
+    /** 参数绑定，按方法参数顺序；不含内核注入的上下文参数。 */
     private final List<ParameterBinding> parameters;
+
+    /** 上下文参数在方法参数里的位置，没有时是 -1。 */
+    private final int contextIndex;
 
     /** 参数名集合，用来拒绝未知参数。 */
     private final Set<String> parameterNames;
@@ -115,7 +126,9 @@ final class RegisteredTool {
         if (method.getReturnType() == void.class) {
             throw new IllegalArgumentException(RETURN_VOID + method);
         }
-        this.parameters = bindings(method);
+        Bindings bindings = bindings(method);
+        this.parameters = bindings.parameters();
+        this.contextIndex = bindings.contextIndex();
         this.parameterNames = names(parameters);
         this.parametersJson = schema(parameters);
     }
@@ -182,19 +195,20 @@ final class RegisteredTool {
     }
 
     /**
-     * 把参数 JSON 解出来的键值对绑定成方法实参。
+     * 把参数 JSON 解出来的键值对绑定成方法实参，并在上下文参数的位置注入内核给的上下文。
      *
      * @param arguments 参数键值对
-     * @return 方法实参，按参数顺序
+     * @param context   内核给的调用上下文
+     * @return 方法实参，按方法参数的顺序
      * @throws ToolArgumentException 有未知参数、缺少必填参数或类型不匹配
      */
-    Object[] bind(Map<String, Object> arguments) {
+    Object[] bind(Map<String, Object> arguments, ToolContext context) {
         for (String key : arguments.keySet()) {
             if (!parameterNames.contains(key)) {
                 throw new ToolArgumentException(UNKNOWN_PARAMETER + key);
             }
         }
-        Object[] values = new Object[parameters.size()];
+        Object[] values = new Object[method.getParameterCount()];
         for (ParameterBinding parameter : parameters) {
             Object value = arguments.get(parameter.name());
             if (value == null) {
@@ -205,6 +219,9 @@ final class RegisteredTool {
             } else {
                 values[parameter.index()] = convert(parameter, value);
             }
+        }
+        if (contextIndex >= 0) {
+            values[contextIndex] = Objects.requireNonNull(context, "工具上下文不能为空");
         }
         return values;
     }
@@ -222,19 +239,30 @@ final class RegisteredTool {
     }
 
     /**
-     * 读出参数绑定。
+     * 读出参数绑定与上下文参数的位置。
      *
      * @param method 工具方法
-     * @return 参数绑定
-     * @throws IllegalArgumentException 参数类型不支持或参数名重复
+     * @return 模型参数绑定与上下文参数位置
+     * @throws IllegalArgumentException 参数类型不支持、参数名重复或上下文参数声明不合法
      */
-    private static List<ParameterBinding> bindings(Method method) {
+    private static Bindings bindings(Method method) {
         Parameter[] reflected = method.getParameters();
         List<ParameterBinding> bindings = new ArrayList<>(reflected.length);
         Set<String> names = new HashSet<>(reflected.length);
+        int contextIndex = -1;
         for (int index = 0; index < reflected.length; index++) {
             Parameter parameter = reflected[index];
             ToolParam annotation = parameter.getAnnotation(ToolParam.class);
+            if (parameter.getType() == ToolContext.class) {
+                if (annotation != null) {
+                    throw new IllegalArgumentException(CONTEXT_ANNOTATED + method);
+                }
+                if (contextIndex >= 0) {
+                    throw new IllegalArgumentException(CONTEXT_DUPLICATED + method);
+                }
+                contextIndex = index;
+                continue;
+            }
             String parameterName = annotation != null && !annotation.name().isBlank()
                     ? annotation.name() : parameter.getName();
             String parameterDescription = annotation == null ? "" : annotation.value();
@@ -249,7 +277,7 @@ final class RegisteredTool {
             bindings.add(new ParameterBinding(parameterName, parameterDescription, required,
                     parameter.getType(), index));
         }
-        return bindings;
+        return new Bindings(bindings, contextIndex);
     }
 
     /**
@@ -470,6 +498,15 @@ final class RegisteredTool {
      * @param index       在方法参数里的位置
      */
     private record ParameterBinding(String name, String description, boolean required, Class<?> type, int index) {
+    }
+
+    /**
+     * 一个工具方法的参数绑定结果：进入模型参数结构的参数，以及内核注入的上下文参数位置。
+     *
+     * @param parameters   模型参数绑定
+     * @param contextIndex 上下文参数位置，没有时是 -1
+     */
+    private record Bindings(List<ParameterBinding> parameters, int contextIndex) {
     }
 
     /**

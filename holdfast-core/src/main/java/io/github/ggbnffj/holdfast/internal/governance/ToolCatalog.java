@@ -1,5 +1,7 @@
 package io.github.ggbnffj.holdfast.internal.governance;
 
+import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
@@ -26,9 +28,9 @@ import java.util.concurrent.TimeoutException;
  * 工具注册表与执行入口：按注解登记工具，按白名单给出模型描述，按名调用并把结果规范化。
  *
  * 职责说明：
- * 注册时扫描 @AgentTool 方法并生成参数结构；调用时解析参数 JSON、校验结构、在带超时的工具线程上执行，
- * 最后把结果截断成落库上限之内的文本。参数不合法、超时、工具抛异常与序列化失败都变成失败的调用结论，
- * 由运行层写成工具结果条目回传模型，运行本身继续。
+ * 注册时扫描 @AgentTool 方法并生成参数结构；调用时解析参数 JSON、校验结构、按白名单与宿主权限策略裁定，
+ * 在带超时的工具线程上执行，最后把结果截断成落库上限之内的文本。参数不合法、权限拒绝、超时、工具抛异常
+ * 与序列化失败都变成失败的调用结论，由运行层写成工具结果条目回传模型，运行本身继续。
  *
  * 约束说明：
  * 名称在注册表里唯一；白名单里的工具必须在注册表里。工具线程数上限由每实例并发运行上限决定。
@@ -75,6 +77,12 @@ public final class ToolCatalog {
     /** 一期默认拒绝写与敏感工具。 */
     private static final String RISK_REJECTED = "一期默认拒绝写与敏感工具：";
 
+    /** 宿主权限策略拒绝了一次调用。 */
+    private static final String POLICY_REJECTED = "权限策略拒绝了这个工具调用：";
+
+    /** 宿主权限策略执行失败，失败关闭。 */
+    private static final String POLICY_FAILED = "权限策略执行失败，按拒绝处理：";
+
     /** 等待工具结果时线程被中断。 */
     private static final String INTERRUPTED = "等待工具结果时线程被中断";
 
@@ -93,18 +101,24 @@ public final class ToolCatalog {
     /** 工具结果落库的字节上限。 */
     private final int maxResultBytes;
 
+    /** 宿主权限策略，默认白名单内允许。 */
+    private final ToolPermissionPolicy policy;
+
     /**
-     * 用 JSON 编解码端口、执行器、全局超时与结果上限构造。
+     * 用 JSON 编解码端口、执行器、全局超时、结果上限与权限策略构造。
      *
      * @param codec           JSON 编解码端口
      * @param executor        工具执行器
      * @param defaultTimeout  全局单次调用超时
      * @param maxResultBytes  工具结果落库的字节上限
+     * @param policy          宿主权限策略
      */
-    public ToolCatalog(JsonCodec codec, ToolExecutor executor, Duration defaultTimeout, int maxResultBytes) {
+    public ToolCatalog(JsonCodec codec, ToolExecutor executor, Duration defaultTimeout, int maxResultBytes,
+            ToolPermissionPolicy policy) {
         this.codec = codec;
         this.executor = Objects.requireNonNull(executor, "工具执行器不能为空");
         this.defaultTimeout = Objects.requireNonNull(defaultTimeout, "工具超时不能为空");
+        this.policy = Objects.requireNonNull(policy, "权限策略不能为空");
         if (defaultTimeout.isZero() || defaultTimeout.isNegative()) {
             throw new IllegalArgumentException("工具超时不能为空");
         }
@@ -168,15 +182,21 @@ public final class ToolCatalog {
     }
 
     /**
-     * 按名执行一次工具调用：先过截断、白名单与风险等级，再解析参数并执行。
+     * 按名执行一次工具调用：先过截断、白名单与参数结构校验，再问宿主权限策略与风险等级，最后执行。
      *
+     * 权限是交集：白名单由内核检查，宿主策略由本类询问，任何一边拒绝都不执行工具，
+     * 拒绝原因作为这次调用的结果回传模型。
+     *
+     * @param context       这次调用的上下文，携带调用者身份与幂等键
      * @param toolName      工具名
      * @param argumentsJson 参数 JSON 文本
      * @param allowedNames  智能体的工具白名单
      * @param truncated     模型输出是否被长度截断，截断时整批调用不执行
      * @return 调用结论，失败时也是正常返回
      */
-    public ToolInvocation invoke(String toolName, String argumentsJson, Set<String> allowedNames, boolean truncated) {
+    public ToolInvocation invoke(ToolContext context, String toolName, String argumentsJson,
+            Set<String> allowedNames, boolean truncated) {
+        Objects.requireNonNull(context, "工具上下文不能为空");
         RegisteredTool tool = tools.get(toolName);
         if (tool == null) {
             return ToolInvocation.failed("没有注册这个工具：" + toolName);
@@ -187,9 +207,6 @@ public final class ToolCatalog {
         if (!allowedNames.contains(toolName)) {
             return ToolInvocation.failed(OUTSIDE_ALLOWED + toolName);
         }
-        if (tool.riskLevel() != RiskLevel.READ_ONLY) {
-            return ToolInvocation.failed(RISK_REJECTED + toolName);
-        }
         if (codec == null) {
             return ToolInvocation.invalid(NO_CODEC);
         }
@@ -199,11 +216,39 @@ public final class ToolCatalog {
         }
         Object[] bound;
         try {
-            bound = tool.bind(arguments.get());
+            bound = tool.bind(arguments.get(), context);
         } catch (RegisteredTool.ToolArgumentException exception) {
             return ToolInvocation.invalid(exception.getMessage());
         }
+        Optional<ToolInvocation> denial = denyIfNotPermitted(context, tool, argumentsJson);
+        if (denial.isPresent()) {
+            return denial.get();
+        }
+        if (tool.riskLevel() != RiskLevel.READ_ONLY) {
+            return ToolInvocation.failed(RISK_REJECTED + toolName);
+        }
         return execute(tool, bound);
+    }
+
+    /**
+     * 询问宿主权限策略；放行时返回空，拒绝或策略自身出错时返回对应的失败结论。
+     *
+     * @param context       这次调用的上下文
+     * @param tool          工具
+     * @param argumentsJson 参数 JSON 文本
+     * @return 拒绝结论，放行时为空
+     */
+    private Optional<ToolInvocation> denyIfNotPermitted(ToolContext context, RegisteredTool tool,
+            String argumentsJson) {
+        try {
+            if (policy.permits(context, tool.spec(), argumentsJson)) {
+                return Optional.empty();
+            }
+            return Optional.of(ToolInvocation.failed(POLICY_REJECTED + tool.name()));
+        } catch (RuntimeException exception) {
+            LOGGER.warn("权限策略执行失败，按拒绝处理：" + tool.name(), exception);
+            return Optional.of(ToolInvocation.failed(POLICY_FAILED + exception.getMessage()));
+        }
     }
 
     /**

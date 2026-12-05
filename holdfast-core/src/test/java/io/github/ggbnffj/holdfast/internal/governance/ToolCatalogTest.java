@@ -1,8 +1,12 @@
 package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.AgentTool;
+import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.ToolParam;
+import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.testing.FakeTools;
 import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.Test;
@@ -10,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -93,8 +98,98 @@ class ToolCatalogTest {
         assertThat(spec.parametersJson()).contains("\"text\":{\"type\":\"string\"");
     }
 
+    @Test
+    void shouldOmitTheCallContextFromTheModelVisibleSpec() {
+        ToolCatalog catalog = catalog();
+        catalog.register(new FakeTools());
+
+        ToolSpec spec = catalog.specs(Set.of("context")).get(0);
+
+        assertThat(spec.parametersJson()).isEqualTo(
+                "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"文本\"}},"
+                        + "\"required\":[\"text\"]}");
+    }
+
+    @Test
+    void shouldPassTheCallContextToTheTool() {
+        ToolCatalog catalog = catalog();
+        FakeTools tools = new FakeTools();
+        catalog.register(tools);
+        ToolContext context = new ToolContext("alice", "assistant", new RunId("run-1"), "c1");
+
+        ToolInvocation invocation = catalog.invoke(context, "context", "{\"text\":\"你好\"}",
+                Set.of("context"), false);
+
+        assertThat(invocation.status()).isEqualTo(ToolStatus.SUCCEEDED);
+        assertThat(tools.contexts()).containsExactly(context);
+        assertThat(tools.contexts().get(0).idempotencyKey().value()).isEqualTo("run-1:c1");
+    }
+
+    @Test
+    void shouldRejectAContextParameterAnnotatedAsAToolParameter() {
+        ToolCatalog catalog = catalog();
+
+        assertThatThrownBy(() -> catalog.register(new AnnotatedContext()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("@ToolParam");
+    }
+
+    @Test
+    void shouldValidateArgumentsBeforeAskingThePermissionPolicy() {
+        AtomicBoolean consulted = new AtomicBoolean();
+        ToolCatalog catalog = catalog((context, tool, arguments) -> {
+            consulted.set(true);
+            return true;
+        });
+        catalog.register(new FakeTools());
+
+        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"unknown\":\"x\"}",
+                Set.of("echo"), false);
+
+        assertThat(invocation.status()).isEqualTo(ToolStatus.INVALID_ARGUMENTS);
+        assertThat(consulted).isFalse();
+    }
+
+    @Test
+    void shouldRejectWhenThePermissionPolicyDenies() {
+        FakeTools tools = new FakeTools();
+        ToolCatalog catalog = catalog((context, tool, arguments) -> false);
+        catalog.register(tools);
+
+        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"text\":\"你好\"}",
+                Set.of("echo"), false);
+
+        assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(invocation.content()).contains("权限策略");
+        assertThat(tools.calls()).isZero();
+    }
+
+    @Test
+    void shouldTreatAPolicyFailureAsDenial() {
+        FakeTools tools = new FakeTools();
+        ToolCatalog catalog = catalog((context, tool, arguments) -> {
+            throw new IllegalStateException("策略坏了");
+        });
+        catalog.register(tools);
+
+        ToolInvocation invocation = catalog.invoke(context(), "echo", "{\"text\":\"你好\"}",
+                Set.of("echo"), false);
+
+        assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(invocation.content()).contains("策略坏了");
+        assertThat(tools.calls()).isZero();
+    }
+
+    private static ToolContext context() {
+        return new ToolContext("alice", "assistant", new RunId("run-1"), "c1");
+    }
+
     private static ToolCatalog catalog() {
-        return new ToolCatalog(new SimpleJsonCodec(), new ToolExecutor(2), TIMEOUT, RESULT_BYTES);
+        return catalog(ToolPermissionPolicy.allowAll());
+    }
+
+    private static ToolCatalog catalog(ToolPermissionPolicy policy) {
+        return new ToolCatalog(new SimpleJsonCodec(), new ToolExecutor(2), TIMEOUT, RESULT_BYTES, policy);
     }
 
     /**
@@ -128,6 +223,23 @@ class ToolCatalogTest {
         @AgentTool(name = "unsupported", description = "参数类型不支持")
         public String unsupported(@ToolParam(value = "列表", name = "values") List<String> values) {
             return String.join(",", values);
+        }
+    }
+
+    /**
+     * 把内核注入的上下文参数又标成模型参数的工具。
+     */
+    static final class AnnotatedContext {
+
+        /**
+         * 上下文参数不应出现在模型参数结构里，注册时应当被拒绝。
+         *
+         * @param context 调用上下文
+         * @return 文本
+         */
+        @AgentTool(name = "annotatedContext", description = "上下文参数标错")
+        public String annotatedContext(@ToolParam(value = "上下文", name = "context") ToolContext context) {
+            return context.idempotencyKey().value();
         }
     }
 
