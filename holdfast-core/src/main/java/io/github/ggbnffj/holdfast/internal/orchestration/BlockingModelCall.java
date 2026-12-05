@@ -1,0 +1,167 @@
+package io.github.ggbnffj.holdfast.internal.orchestration;
+
+import io.github.ggbnffj.holdfast.port.ModelChunk;
+import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
+import io.github.ggbnffj.holdfast.port.ModelException;
+import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.ModelRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Flow;
+import java.util.concurrent.LinkedBlockingQueue;
+
+/**
+ * 阻塞式模型调用：在运行的线程上把一次流式对话收完，汇总成回复或失败。
+ *
+ * 职责说明：
+ * 模型端口给的是响应式流的发布者，运行循环是同步推进的。这里订阅它、申请全部片段、在运行线程上逐个等待，
+ * 把文本增量拼成完整回复；流以完成片段结束时带回回复，以错误终止时按错误类别带回失败。
+ *
+ * 约束说明：
+ * 适配器必须把错误归到九类之一。没有归类的异常按响应无法解析处理，并记一条带堆栈的错误日志。
+ * 线程被中断不属于模型错误，直接抛出，由运行内核按实例故障处理。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+final class BlockingModelCall {
+
+    /** 模型调用的日志记录器，记录没有归到错误类别的异常。 */
+    private static final Logger LOGGER = LoggerFactory.getLogger(BlockingModelCall.class);
+
+    /** 模型端口抛出了没有归到错误类别的异常。 */
+    private static final String UNCLASSIFIED = "模型端口抛出了没有归到错误类别的异常";
+
+    /** 模型流在没有完成片段的情况下结束。 */
+    private static final String STREAM_ENDED = "模型流在没有完成片段的情况下结束";
+
+    /** 等待模型输出时线程被中断。 */
+    private static final String INTERRUPTED = "等待模型输出时线程被中断";
+
+    /** 订阅者放在队列末尾的记号，表示模型流已经正常结束。 */
+    private static final Object END_OF_STREAM = new Object();
+
+    /**
+     * 工具类，不允许实例化。
+     */
+    private BlockingModelCall() {
+    }
+
+    /**
+     * 发起一次流式对话并等到它结束。
+     *
+     * @param model   模型端口
+     * @param request 模型输入
+     * @return 回复，或带错误类别的失败
+     * @throws IllegalStateException 等待期间线程被中断
+     */
+    static TurnResult call(ModelPort model, ModelRequest request) {
+        BlockingQueue<Object> signals = new LinkedBlockingQueue<>();
+        try {
+            model.stream(request).subscribe(new ChunkSubscriber(signals));
+        } catch (RuntimeException exception) {
+            return unclassified(exception);
+        }
+        StringBuilder text = new StringBuilder();
+        while (true) {
+            Object signal = await(signals);
+            if (signal == END_OF_STREAM) {
+                return new TurnResult.Failed(ModelErrorCategory.UNPARSEABLE_RESPONSE, STREAM_ENDED);
+            }
+            if (signal instanceof ModelChunk.TextDelta delta) {
+                text.append(delta.text());
+            } else if (signal instanceof ModelChunk.Completed completed) {
+                return new TurnResult.Replied(text.toString(), completed.usage());
+            } else if (signal instanceof ModelException failure) {
+                return new TurnResult.Failed(failure.category(), String.valueOf(failure.getMessage()));
+            } else {
+                return unclassified((Throwable) signal);
+            }
+        }
+    }
+
+    /**
+     * 取走下一个信号，没有就等。
+     *
+     * @param signals 订阅者转交片段与终止信号的队列
+     * @return 片段、错误或流结束的记号
+     * @throws IllegalStateException 等待期间线程被中断
+     */
+    private static Object await(BlockingQueue<Object> signals) {
+        try {
+            return signals.take();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(INTERRUPTED, exception);
+        }
+    }
+
+    /**
+     * 把没有归类的异常记下来，按响应无法解析处理。
+     *
+     * @param failure 模型端口抛出的异常
+     * @return 响应无法解析的失败
+     */
+    private static TurnResult unclassified(Throwable failure) {
+        LOGGER.error(UNCLASSIFIED, failure);
+        return new TurnResult.Failed(ModelErrorCategory.UNPARSEABLE_RESPONSE, String.valueOf(failure));
+    }
+
+    /**
+     * 把模型流的片段与终止信号转交到队列里的订阅者。
+     */
+    private static final class ChunkSubscriber implements Flow.Subscriber<ModelChunk> {
+
+        /** 接收片段与终止信号的队列。 */
+        private final BlockingQueue<Object> signals;
+
+        /**
+         * 用接收信号的队列构造。
+         *
+         * @param signals 接收信号的队列
+         */
+        ChunkSubscriber(BlockingQueue<Object> signals) {
+            this.signals = signals;
+        }
+
+        /**
+         * 申请全部片段：内核随后在自己的线程上逐个取走，不会无界堆积。
+         *
+         * @param subscription 订阅凭证
+         */
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            subscription.request(Long.MAX_VALUE);
+        }
+
+        /**
+         * 把一个片段转交到队列。
+         *
+         * @param chunk 片段
+         */
+        @Override
+        public void onNext(ModelChunk chunk) {
+            signals.add(chunk);
+        }
+
+        /**
+         * 把错误转交到队列。
+         *
+         * @param throwable 错误
+         */
+        @Override
+        public void onError(Throwable throwable) {
+            signals.add(throwable);
+        }
+
+        /**
+         * 记下流已结束。
+         */
+        @Override
+        public void onComplete() {
+            signals.add(END_OF_STREAM);
+        }
+    }
+}

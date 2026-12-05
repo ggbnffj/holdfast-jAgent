@@ -1,0 +1,151 @@
+package io.github.ggbnffj.holdfast.port;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 执行存储端口：会话、运行与条目的追加与读取，以及执行权的获取、过闸、续租与释放。
+ *
+ * 职责说明：
+ * 内存适配器只用于测试，JDBC 适配器在 store-jdbc 制品里。执行权没有独立的端口：过闸必须和条目写入
+ * 在同一个事务里，分成两个存储就做不到原子，所以随执行存储一起实现。
+ *
+ * 约束说明：
+ * 带持有者令牌的提交是唯一的写入口。不带令牌的方法只有受理与获取执行权，它们必然发生在持有者存在之前，
+ * 各自有带条件的语义。租约与过期的比较全部用存储自己的时钟，所以租约参数是时长而不是时刻。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public interface ExecutionStore {
+
+    /**
+     * 创建一个会话，标识由存储分配。
+     *
+     * @param agentKey  会话归属的智能体
+     * @param ownerRef  归属引用
+     * @param createdAt 创建时间
+     * @return 带标识的会话记录
+     */
+    SessionRecord createSession(String agentKey, String ownerRef, Instant createdAt);
+
+    /**
+     * 受理一个运行：写入一条排队中的运行记录，用户输入先存在记录上。
+     *
+     * @param sessionId 所属会话
+     * @param draft     受理内容
+     * @return 带标识的运行记录，状态为排队中
+     */
+    RunRecord admitRun(SessionId sessionId, RunDraft draft);
+
+    /**
+     * 获取会话的执行权：一条带条件的更新，条件是没有租约，或租约已过期。影响行数为 1 才算获得。
+     *
+     * @param sessionId 会话标识
+     * @param runId     要取得执行权的运行
+     * @param token     持有者令牌
+     * @param lease     租约时长
+     * @return 获得执行权时为 true，已有未过期的租约时为 false
+     */
+    boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease);
+
+    /**
+     * 过闸提交：事务的第一句是带令牌条件的更新并顺带续租，然后按顺序应用全部写入。
+     * 令牌不匹配时影响行数为 0，整批写入作废，返回 false；写入违反约束时抛出异常，整批同样作废。
+     *
+     * @param sessionId 会话标识
+     * @param runId     提交者的运行
+     * @param token     持有者令牌
+     * @param lease     续租的时长
+     * @param writes    按顺序应用的写入
+     * @return 过闸通过并全部写入时为 true，过闸不通过时为 false
+     */
+    boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes);
+
+    /**
+     * 按标识读会话。
+     *
+     * @param sessionId 会话标识
+     * @return 会话记录，不存在时为空
+     */
+    Optional<SessionRecord> session(SessionId sessionId);
+
+    /**
+     * 按标识读运行。
+     *
+     * @param runId 运行标识
+     * @return 运行记录，不存在时为空
+     */
+    Optional<RunRecord> run(RunId runId);
+
+    /**
+     * 取会话里最早受理的、仍在排队中的运行。
+     *
+     * @param sessionId 会话标识
+     * @return 运行记录，没有排队中的运行时为空
+     */
+    Optional<RunRecord> nextQueuedRun(SessionId sessionId);
+
+    /**
+     * 增量读取条目：顺序号大于 afterSeq 的全部条目，按顺序号升序。
+     *
+     * @param sessionId 会话标识
+     * @param afterSeq  已读到的顺序号，从头读时传 0
+     * @return 条目列表
+     */
+    List<Entry> entries(SessionId sessionId, long afterSeq);
+
+    /**
+     * 受理内容：写入运行记录之前的字段。
+     *
+     * @param callerRef  调用者标识
+     * @param requestId  请求标识，不带时为空
+     * @param configHash 钉住的配置快照哈希
+     * @param input      用户输入
+     * @param createdAt  受理时间
+     */
+    record RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
+            Instant createdAt) {
+
+        /**
+         * 校验调用者、配置快照哈希、用户输入与受理时间存在。
+         */
+        public RunDraft {
+            Objects.requireNonNull(callerRef, "调用者标识不能为空");
+            Objects.requireNonNull(configHash, "配置快照哈希不能为空");
+            Objects.requireNonNull(input, "用户输入不能为空");
+            Objects.requireNonNull(createdAt, "受理时间不能为空");
+        }
+    }
+
+    /**
+     * 一次提交里的一条写入。
+     */
+    sealed interface Write permits AppendEntry, UpdateRun, ReleaseExecutionRight {
+    }
+
+    /**
+     * 追加一条条目。顺序号由持有者分配，存储保证会话内唯一。
+     *
+     * @param entry 条目
+     */
+    record AppendEntry(Entry entry) implements Write {
+    }
+
+    /**
+     * 更新运行记录的状态行。
+     *
+     * @param run 新的运行记录
+     */
+    record UpdateRun(RunRecord run) implements Write {
+    }
+
+    /**
+     * 释放执行权：清掉会话行上的当前运行、持有者令牌与租约。
+     */
+    record ReleaseExecutionRight() implements Write {
+    }
+}

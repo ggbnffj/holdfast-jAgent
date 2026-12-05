@@ -1,0 +1,231 @@
+package io.github.ggbnffj.holdfast.port;
+
+import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendEntry;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.ReleaseExecutionRight;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.RunDraft;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.Write;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 执行存储的契约测试：内存适配器与 JDBC 适配器都跑这同一套。
+ *
+ * 测试接缝说明：
+ * 子类只提供三样东西：一个空的存储、让存储自己的时钟走过一段长度的办法、以及一个只读探针。
+ * 契约按决策记录 adr/0001 与 adr/0002 写：执行权记在会话行上，获取是带条件的更新，
+ * 提交的第一句是过闸并顺带续租，过闸不通过则整批写入作废。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public abstract class AbstractExecutionStoreContract {
+
+    /**
+     * 契约测试统一使用的租约时长。
+     */
+    protected static final Duration LEASE = Duration.ofSeconds(30);
+
+    /**
+     * 契约测试统一使用的智能体键。
+     */
+    protected static final String AGENT_KEY = "assistant";
+
+    /**
+     * 契约测试统一使用的调用者。
+     */
+    protected static final String CALLER = "alice";
+
+    private static final String INPUT = "你好";
+    private static final ConfigSnapshotHash CONFIG = new ConfigSnapshotHash("abc123");
+    private static final int TURN_ZERO = 0;
+    private static final long FIRST_SEQ = 1L;
+    private static final long SECOND_SEQ = 2L;
+    private static final long THIRD_SEQ = 3L;
+    private static final Duration TEN_SECONDS = Duration.ofSeconds(10);
+    private static final Duration JUST_PAST_LEASE = LEASE.plusSeconds(1);
+
+    /**
+     * 提供一个空的存储。
+     *
+     * @return 存储适配器
+     */
+    protected abstract ExecutionStore store();
+
+    /**
+     * 让存储自己的时钟走过指定的长度。租约与过期的比较用的是数据库时钟，所以这里拨的是存储的时钟。
+     *
+     * @param duration 要走过的长度
+     */
+    protected abstract void elapse(Duration duration);
+
+    /**
+     * 只读探针：会话上当前是否有人握着未过期的执行权。
+     *
+     * @param sessionId 会话标识
+     * @return 有未过期的租约时为 true
+     */
+    protected abstract boolean executionRightHeld(SessionId sessionId);
+
+    /**
+     * 建一个会话。
+     *
+     * @return 新建的会话记录
+     */
+    protected final SessionRecord newSession() {
+        return store().createSession(AGENT_KEY, CALLER, Instant.EPOCH);
+    }
+
+    /**
+     * 给会话受理一个排队中的运行。
+     *
+     * @param sessionId 会话标识
+     * @return 受理后的运行记录
+     */
+    protected final RunRecord admit(SessionId sessionId) {
+        RunDraft draft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+        return store().admitRun(sessionId, draft);
+    }
+
+    /**
+     * 造一条用于写入的条目。
+     *
+     * @param sessionId 会话标识
+     * @param runId     运行标识
+     * @param seq       顺序号
+     * @return 条目
+     */
+    protected final Entry entry(SessionId sessionId, RunId runId, long seq) {
+        return new Entry(sessionId, runId, seq, TURN_ZERO, new EntryPayload.SessionCreated(AGENT_KEY));
+    }
+
+    @Test
+    void shouldAllocateASessionIdentifier() {
+        SessionRecord first = newSession();
+        SessionRecord second = newSession();
+
+        assertThat(first.sessionId()).isNotNull();
+        assertThat(second.sessionId()).isNotEqualTo(first.sessionId());
+        assertThat(store().session(first.sessionId())).contains(first);
+    }
+
+    @Test
+    void shouldAdmitRunsAsQueuedInAdmissionOrder() {
+        SessionRecord session = newSession();
+        RunRecord first = admit(session.sessionId());
+        RunRecord second = admit(session.sessionId());
+
+        assertThat(first.runId()).isNotNull();
+        assertThat(second.runId()).isNotEqualTo(first.runId());
+        assertThat(first.status()).isEqualTo(RunStatus.QUEUED);
+        assertThat(first.input()).isEqualTo(INPUT);
+        assertThat(store().run(first.runId())).contains(first);
+        assertThat(store().nextQueuedRun(session.sessionId())).contains(first);
+    }
+
+    @Test
+    void shouldGrantExecutionRightToExactlyOneClaimant() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        HolderToken theirs = HolderToken.issue();
+
+        assertThat(store().acquire(session.sessionId(), run.runId(), mine, LEASE)).isTrue();
+        assertThat(store().acquire(session.sessionId(), run.runId(), theirs, LEASE)).isFalse();
+        assertThat(executionRightHeld(session.sessionId())).isTrue();
+    }
+
+    @Test
+    void shouldReleaseExecutionRightThroughAFencedCommit() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        List<Write> release = List.of(new ReleaseExecutionRight());
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE, release)).isTrue();
+        assertThat(executionRightHeld(session.sessionId())).isFalse();
+        assertThat(store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE)).isTrue();
+    }
+
+    @Test
+    void shouldLetAnotherClaimantTakeOverOnceTheLeaseExpires() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        HolderToken theirs = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        elapse(JUST_PAST_LEASE);
+
+        assertThat(store().acquire(session.sessionId(), run.runId(), theirs, LEASE)).isTrue();
+        List<Write> stale = List.of(new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ)));
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE, stale)).isFalse();
+        assertThat(store().entries(session.sessionId(), 0)).isEmpty();
+    }
+
+    @Test
+    void shouldRenewTheLeaseOnEveryFencedCommit() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        elapse(LEASE.minus(TEN_SECONDS));
+        List<Write> empty = List.of();
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE, empty)).isTrue();
+
+        elapse(LEASE.minus(TEN_SECONDS));
+        assertThat(executionRightHeld(session.sessionId())).as("提交续过租，租约从提交时刻重新起算").isTrue();
+        elapse(TEN_SECONDS);
+        assertThat(executionRightHeld(session.sessionId())).isFalse();
+    }
+
+    @Test
+    void shouldRejectAForeignTokenAndWriteNothing() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE);
+
+        List<Write> forged = List.of(new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ)));
+        assertThat(store().commit(session.sessionId(), run.runId(), HolderToken.issue(), LEASE, forged)).isFalse();
+        assertThat(store().entries(session.sessionId(), 0)).isEmpty();
+    }
+
+    @Test
+    void shouldRollBackTheWholeBatchWhenOneWriteIsInvalid() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        List<Write> first = List.of(new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ)));
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, first);
+
+        Entry second = entry(session.sessionId(), run.runId(), SECOND_SEQ);
+        List<Write> duplicated = List.of(new AppendEntry(second), new AppendEntry(second));
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE, duplicated))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store().entries(session.sessionId(), 0)).extracting(Entry::seq).containsExactly(FIRST_SEQ);
+    }
+
+    @Test
+    void shouldReadEntriesAfterAGivenSequenceNumber() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        List<Write> writes = List.of(
+                new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ)),
+                new AppendEntry(entry(session.sessionId(), run.runId(), SECOND_SEQ)),
+                new AppendEntry(entry(session.sessionId(), run.runId(), THIRD_SEQ)));
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, writes);
+
+        assertThat(store().entries(session.sessionId(), 0)).hasSize(3);
+        assertThat(store().entries(session.sessionId(), SECOND_SEQ)).extracting(Entry::seq).containsExactly(THIRD_SEQ);
+    }
+}

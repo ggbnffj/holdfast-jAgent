@@ -1,0 +1,174 @@
+package io.github.ggbnffj.holdfast;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * 智能体定义：一份配置在内核里的形式，可以编程构造，不依赖 Spring 或配置文件格式。
+ *
+ * 职责说明：
+ * 定义由系统提示词、模型渠道、工具白名单、编排模式与预算组成。内核按内容算出配置快照哈希，
+ * 运行受理时钉住这个哈希，之后配置怎么改都不影响进行中的运行。
+ *
+ * @param key          智能体键，在内核里唯一
+ * @param systemPrompt 系统提示词
+ * @param modelChannel 模型渠道的键
+ * @param tools        工具白名单，工具名集合
+ * @param mode         编排模式
+ * @param budget       预算
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public record AgentDefinition(String key, String systemPrompt, String modelChannel, Set<String> tools,
+        OrchestrationMode mode, Budget budget) {
+
+    /** 智能体键缺失或为空白时报告的原因。 */
+    private static final String KEY_REQUIRED = "智能体键不能为空白";
+
+    /** 系统提示词缺失时报告的原因。 */
+    private static final String PROMPT_REQUIRED = "系统提示词不能为空";
+
+    /** 模型渠道缺失或为空白时报告的原因。 */
+    private static final String CHANNEL_REQUIRED = "模型渠道不能为空白";
+
+    /** 工具白名单里出现空白工具名时报告的原因。 */
+    private static final String TOOL_BLANK = "工具名不能是空白";
+
+    /** 构建器里工具白名单的初始容量，大多数智能体用不到这么多个工具。 */
+    private static final int INITIAL_TOOL_CAPACITY = 8;
+
+    /**
+     * 校验各组成部分存在，并把工具白名单冻结成不可变的集合。
+     */
+    public AgentDefinition {
+        Objects.requireNonNull(key, KEY_REQUIRED);
+        Objects.requireNonNull(systemPrompt, PROMPT_REQUIRED);
+        Objects.requireNonNull(modelChannel, CHANNEL_REQUIRED);
+        Objects.requireNonNull(tools, "工具白名单不能为空");
+        Objects.requireNonNull(mode, "编排模式不能为空");
+        Objects.requireNonNull(budget, "预算不能为空");
+        if (key.isBlank() || modelChannel.isBlank()) {
+            throw new IllegalArgumentException(KEY_REQUIRED + "，" + CHANNEL_REQUIRED);
+        }
+        if (tools.stream().anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException(TOOL_BLANK);
+        }
+        tools = Set.copyOf(tools);
+    }
+
+    /**
+     * 创建一个构建器。
+     *
+     * @return 构建器
+     */
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * 智能体定义的构建器。编排模式默认是 ReAct，预算必须显式给出，内核不替宿主猜上限。
+     */
+    public static final class Builder {
+
+        /** 智能体键，构建时必须已经给出。 */
+        private String key;
+
+        /** 系统提示词，不指定就是空串。 */
+        private String systemPrompt = "";
+
+        /** 模型渠道的键，构建时必须已经给出。 */
+        private String modelChannel;
+
+        /** 工具白名单，按登记顺序累计。 */
+        private final Set<String> tools = new HashSet<>(INITIAL_TOOL_CAPACITY);
+
+        /** 编排模式，不指定就是 ReAct。 */
+        private OrchestrationMode mode = OrchestrationMode.REACT;
+
+        /** 预算，构建时必须已经给出。 */
+        private Budget budget;
+
+        /**
+         * 由智能体定义创建构建器。
+         */
+        private Builder() {
+        }
+
+        /**
+         * 指定智能体键。
+         *
+         * @param value 智能体键
+         * @return 自身，便于链式调用
+         */
+        public Builder key(String value) {
+            this.key = value;
+            return this;
+        }
+
+        /**
+         * 指定系统提示词。
+         *
+         * @param prompt 系统提示词
+         * @return 自身，便于链式调用
+         */
+        public Builder systemPrompt(String prompt) {
+            this.systemPrompt = prompt;
+            return this;
+        }
+
+        /**
+         * 指定模型渠道的键。
+         *
+         * @param channel 模型渠道的键
+         * @return 自身，便于链式调用
+         */
+        public Builder modelChannel(String channel) {
+            this.modelChannel = channel;
+            return this;
+        }
+
+        /**
+         * 加入工具白名单。
+         *
+         * @param names 工具名
+         * @return 自身，便于链式调用
+         */
+        public Builder tools(String... names) {
+            tools.addAll(Arrays.asList(names));
+            return this;
+        }
+
+        /**
+         * 指定编排模式。
+         *
+         * @param value 编排模式
+         * @return 自身，便于链式调用
+         */
+        public Builder mode(OrchestrationMode value) {
+            this.mode = value;
+            return this;
+        }
+
+        /**
+         * 指定预算。
+         *
+         * @param value 预算
+         * @return 自身，便于链式调用
+         */
+        public Builder budget(Budget value) {
+            this.budget = value;
+            return this;
+        }
+
+        /**
+         * 构建定义。智能体键、模型渠道与预算必须给出。
+         *
+         * @return 智能体定义
+         */
+        public AgentDefinition build() {
+            return new AgentDefinition(key, systemPrompt, modelChannel, tools, mode, budget);
+        }
+    }
+}

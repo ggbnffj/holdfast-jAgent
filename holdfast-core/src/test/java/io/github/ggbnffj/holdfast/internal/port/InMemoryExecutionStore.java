@@ -1,0 +1,271 @@
+package io.github.ggbnffj.holdfast.internal.port;
+
+import io.github.ggbnffj.holdfast.port.Entry;
+import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunRecord;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.Usage;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 执行存储的内存适配器，只用于测试。
+ *
+ * 职责说明：
+ * 实现执行存储端口，语义与真实存储一致：执行权记在会话行上，获取是带条件的更新，提交的第一句是过闸并顺带续租。
+ * 一次提交在状态的副本上应用全部写入，全部成功才替换现状，所以要么全部可见，要么全部不可见。
+ *
+ * 约束说明：
+ * 时间取自构造时注入的时钟，扮演数据库时钟的角色。公开方法只有端口上的那些加一个只读探针，
+ * 不提供任何绕过令牌的写入。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public final class InMemoryExecutionStore implements ExecutionStore {
+
+    private static final int MAP_CAPACITY = 16;
+    private static final long FIRST_ID = 1L;
+
+    private final Clock clock;
+    private final Object lock = new Object();
+    private long nextSessionId = FIRST_ID;
+    private long nextRunId = FIRST_ID;
+    private State state = new State();
+
+    /**
+     * 用给定的时钟构造一个空存储。
+     *
+     * @param clock 用来判断租约是否过期的时钟
+     */
+    public InMemoryExecutionStore(Clock clock) {
+        this.clock = clock;
+    }
+
+    /**
+     * 会话行：会话记录加上执行权的三样东西，即当前运行、持有者令牌与租约到期时间。
+     *
+     * @param record     会话记录
+     * @param activeRun  当前握有执行权的运行，空闲时为 null
+     * @param token      持有者令牌，空闲时为 null
+     * @param leaseUntil 租约到期时间，空闲时为 null
+     */
+    private record SessionRow(SessionRecord record, RunId activeRun, HolderToken token, Instant leaseUntil) {
+
+        boolean heldBy(RunId runId, HolderToken other) {
+            return runId.equals(activeRun) && Objects.equals(token, other);
+        }
+
+        boolean freeAt(Instant now) {
+            return token == null || !leaseUntil.isAfter(now);
+        }
+
+        boolean leaseActiveAt(Instant now) {
+            return token != null && leaseUntil.isAfter(now);
+        }
+
+        SessionRow grant(RunId runId, HolderToken other, Instant until) {
+            return new SessionRow(record, runId, other, until);
+        }
+
+        SessionRow renew(Instant until) {
+            return new SessionRow(record, activeRun, token, until);
+        }
+
+        SessionRow release() {
+            return new SessionRow(record, null, null, null);
+        }
+    }
+
+    /**
+     * 可整体替换的一份状态。提交在副本上应用写入，全部成功后才替换。
+     */
+    private static final class State {
+
+        private final Map<SessionId, SessionRow> sessions = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<RunId, RunRecord> runs = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<SessionId, List<Entry>> entries = new HashMap<>(MAP_CAPACITY);
+
+        State copy() {
+            State next = new State();
+            next.sessions.putAll(sessions);
+            next.runs.putAll(runs);
+            for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
+                next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
+            }
+            return next;
+        }
+    }
+
+    /**
+     * 创建一个会话：分配标识，写会话行，建一个空的条目流。接口说明见执行存储端口。
+     */
+    @Override
+    public SessionRecord createSession(String agentKey, String ownerRef, Instant createdAt) {
+        synchronized (lock) {
+            SessionId sessionId = new SessionId(Long.toString(nextSessionId++));
+            SessionRecord record = new SessionRecord(sessionId, agentKey, ownerRef, createdAt);
+            state.sessions.put(sessionId, new SessionRow(record, null, null, null));
+            state.entries.put(sessionId, new ArrayList<>());
+            return record;
+        }
+    }
+
+    /**
+     * 受理一个运行：分配标识，写入排队中的运行记录。接口说明见执行存储端口。
+     */
+    @Override
+    public RunRecord admitRun(SessionId sessionId, RunDraft draft) {
+        synchronized (lock) {
+            if (!state.sessions.containsKey(sessionId)) {
+                throw new IllegalArgumentException("会话不存在：" + sessionId);
+            }
+            RunId runId = new RunId(Long.toString(nextRunId++));
+            RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
+                    draft.configHash(), draft.input(), null, 0, Usage.NONE, draft.createdAt(), null);
+            state.runs.put(runId, record);
+            return record;
+        }
+    }
+
+    /**
+     * 获取执行权：会话行上没有未过期的租约才成功。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            if (row == null || !row.freeAt(clock.now())) {
+                return false;
+            }
+            state.sessions.put(sessionId, row.grant(runId, token, clock.now().plus(lease)));
+            return true;
+        }
+    }
+
+    /**
+     * 过闸提交：先校验令牌并续租，再在状态的副本上应用写入，全部成功才替换。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            if (row == null || !row.heldBy(runId, token)) {
+                return false;
+            }
+            State next = state.copy();
+            next.sessions.put(sessionId, row.renew(clock.now().plus(lease)));
+            try {
+                apply(next, sessionId, runId, writes);
+            } catch (RuntimeException exception) {
+                throw new IllegalStateException("提交里有不合法的写入，整批作废：" + exception.getMessage(), exception);
+            }
+            state = next;
+            return true;
+        }
+    }
+
+    private void apply(State next, SessionId sessionId, RunId runId, List<Write> writes) {
+        for (Write write : writes) {
+            if (write instanceof AppendEntry append) {
+                appendEntry(next, sessionId, runId, append.entry());
+            } else if (write instanceof UpdateRun update) {
+                updateRun(next, runId, update.run());
+            } else if (write instanceof ReleaseExecutionRight) {
+                next.sessions.put(sessionId, next.sessions.get(sessionId).release());
+            }
+        }
+    }
+
+    private void appendEntry(State next, SessionId sessionId, RunId runId, Entry entry) {
+        boolean foreign = !entry.sessionId().equals(sessionId) || !entry.runId().equals(runId);
+        if (foreign) {
+            throw new IllegalArgumentException("条目不属于本次提交的会话或运行");
+        }
+        List<Entry> stream = next.entries.get(sessionId);
+        boolean taken = stream.stream().anyMatch(existing -> existing.seq() == entry.seq());
+        if (taken) {
+            throw new IllegalArgumentException("顺序号 " + entry.seq() + " 已被占用");
+        }
+        stream.add(entry);
+    }
+
+    private void updateRun(State next, RunId runId, RunRecord run) {
+        RunRecord current = next.runs.get(runId);
+        boolean foreign = current == null || !run.runId().equals(runId) || !run.sessionId().equals(current.sessionId());
+        if (foreign) {
+            throw new IllegalArgumentException("运行记录不存在，或不属于本次提交的运行");
+        }
+        next.runs.put(runId, run);
+    }
+
+    /**
+     * 按标识读会话。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<SessionRecord> session(SessionId sessionId) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            return row == null ? Optional.empty() : Optional.of(row.record());
+        }
+    }
+
+    /**
+     * 按标识读运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> run(RunId runId) {
+        synchronized (lock) {
+            return Optional.ofNullable(state.runs.get(runId));
+        }
+    }
+
+    /**
+     * 取会话里最早受理的、仍在排队中的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> nextQueuedRun(SessionId sessionId) {
+        synchronized (lock) {
+            return state.runs.values().stream()
+                    .filter(run -> run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED)
+                    .findFirst();
+        }
+    }
+
+    /**
+     * 增量读取条目。接口说明见执行存储端口。
+     */
+    @Override
+    public List<Entry> entries(SessionId sessionId, long afterSeq) {
+        synchronized (lock) {
+            return state.entries.getOrDefault(sessionId, List.of()).stream()
+                    .filter(entry -> entry.seq() > afterSeq)
+                    .toList();
+        }
+    }
+
+    /**
+     * 只读探针：这个会话上当前是否有人握着未过期的执行权。
+     *
+     * @param sessionId 会话标识
+     * @return 有未过期的租约时为 true
+     */
+    public boolean executionRightHeld(SessionId sessionId) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            return row != null && row.leaseActiveAt(clock.now());
+        }
+    }
+}

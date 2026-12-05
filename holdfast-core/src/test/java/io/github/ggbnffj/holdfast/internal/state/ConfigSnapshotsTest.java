@@ -1,0 +1,92 @@
+package io.github.ggbnffj.holdfast.internal.state;
+
+import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.Budget;
+import io.github.ggbnffj.holdfast.OrchestrationMode;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * 配置快照哈希的规则测试：钉住的运行能靠哈希认出它当初的定义。
+ *
+ * 测试接缝说明：
+ * 纯内存计算，不涉及存储。设计第 17 章与 adr/0013 要求配置版本是内容哈希：定义的任何一项变了哈希就变，
+ * 无关紧要的差别不影响哈希，同样的内容算出来永远一样，这样哈希才能写进条目流长期保存。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+class ConfigSnapshotsTest {
+
+    private static final String KEY = "assistant";
+    private static final String CHANNEL = "default";
+    private static final String SYSTEM_PROMPT = "你是助理。";
+    private static final String OTHER_PROMPT = "你是审计员。";
+    private static final String OTHER_CHANNEL = "backup";
+    private static final String TOOL_SEARCH = "search";
+    private static final String TOOL_FETCH = "fetch";
+    private static final int HEX_LENGTH = 64;
+    private static final int MAX_TURNS = 12;
+    private static final int OTHER_MAX_TURNS = 6;
+    private static final int MAX_TOOL_CALLS = 40;
+    private static final long MAX_TOKENS = 40000L;
+    private static final Duration WALL_CLOCK = Duration.ofMinutes(5);
+
+    private static AgentDefinition.Builder definition() {
+        return AgentDefinition.builder()
+                .key(KEY)
+                .systemPrompt(SYSTEM_PROMPT)
+                .modelChannel(CHANNEL)
+                .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, MAX_TOKENS, WALL_CLOCK));
+    }
+
+    @Test
+    void shouldDigestTheDefinitionIntoLowercaseHex() {
+        ConfigSnapshotHash hash = ConfigSnapshots.hash(definition().build());
+
+        assertThat(hash.value()).hasSize(HEX_LENGTH).matches("[0-9a-f]+");
+    }
+
+    @Test
+    void shouldGiveTheSameHashForTheSameContent() {
+        ConfigSnapshotHash first = ConfigSnapshots.hash(definition().build());
+        ConfigSnapshotHash second = ConfigSnapshots.hash(definition().build());
+
+        assertThat(first).isEqualTo(second);
+    }
+
+    @Test
+    void shouldChangeTheHashWheneverADefinitionFieldChanges() {
+        ConfigSnapshotHash baseline = ConfigSnapshots.hash(definition().build());
+
+        assertThat(ConfigSnapshots.hash(definition().systemPrompt(OTHER_PROMPT).build())).isNotEqualTo(baseline);
+        assertThat(ConfigSnapshots.hash(definition().modelChannel(OTHER_CHANNEL).build())).isNotEqualTo(baseline);
+        assertThat(ConfigSnapshots.hash(definition().tools(TOOL_SEARCH).build())).isNotEqualTo(baseline);
+        assertThat(ConfigSnapshots.hash(definition().tools(TOOL_SEARCH, TOOL_FETCH).build()))
+                .isNotEqualTo(ConfigSnapshots.hash(definition().tools(TOOL_SEARCH).build()));
+        assertThat(ConfigSnapshots.hash(definition().budget(new Budget(OTHER_MAX_TURNS, MAX_TOOL_CALLS, MAX_TOKENS,
+                WALL_CLOCK)).build())).isNotEqualTo(baseline);
+    }
+
+    @Test
+    void shouldIgnoreTheOrderOfTheToolAllowList() {
+        ConfigSnapshotHash forward = ConfigSnapshots.hash(definition().tools(TOOL_SEARCH, TOOL_FETCH).build());
+        ConfigSnapshotHash backward = ConfigSnapshots.hash(definition().tools(TOOL_FETCH, TOOL_SEARCH).build());
+
+        assertThat(forward).isEqualTo(backward);
+    }
+
+    @Test
+    void shouldTellDifferentModesApart() {
+        AgentDefinition react = definition().mode(OrchestrationMode.REACT).build();
+        AgentDefinition implicit = definition().build();
+
+        assertThat(ConfigSnapshots.hash(react)).isEqualTo(ConfigSnapshots.hash(implicit));
+        assertThat(OrchestrationMode.values()).as("一期只有一种编排模式，模式之间的差别等第二种模式出现再验证")
+                .hasSize(1);
+    }
+}

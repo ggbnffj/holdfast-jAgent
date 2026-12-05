@@ -1,0 +1,471 @@
+package io.github.ggbnffj.holdfast.internal.runtime;
+
+import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.AgentSession;
+import io.github.ggbnffj.holdfast.OrchestrationMode;
+import io.github.ggbnffj.holdfast.RunHandle;
+import io.github.ggbnffj.holdfast.RunSpec;
+import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.internal.orchestration.RunStrategy;
+import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
+import io.github.ggbnffj.holdfast.internal.port.Clock;
+import io.github.ggbnffj.holdfast.internal.port.SystemClock;
+import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunRecord;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+
+/**
+ * 运行内核：门面的实现，把受理、调度与接力串起来。
+ *
+ * 职责说明：
+ * 打开会话与发起一次性运行直接走存储。发消息是受理：算出配置快照哈希，让存储登记一个排队中的运行，
+ * 为它建好信号，再把一次运行尝试交给执行器去跑，立即返回句柄。内核自己不建线程，执行器由宿主注入。
+ * 某次运行让出执行权之后，内核接力，去找这个会话下一个排队中的运行并调度它。
+ *
+ * 约束说明：
+ * 只在内存里为还没结束的运行保留信号，运行状态本身只存在于持有执行权的运行尝试里，不跨尝试保留。
+ * 配置快照按内容哈希登记：运行钉住的哈希能在本实例里找回定义，找回不了说明定义没有在本实例注册过。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+final class Kernel implements AgentClient {
+
+    /** 内核的日志记录器，只记接力失败这类诊断信息。 */
+    private static final Logger LOGGER = LoggerFactory.getLogger(Kernel.class);
+
+    /** 持有者每次提交顺带续租的默认时长。 */
+    private static final Duration DEFAULT_LEASE = Duration.ofSeconds(30);
+
+    /** 内置的编排策略，按编排模式取用。 */
+    private static final Map<OrchestrationMode, RunStrategy> STRATEGIES =
+            Map.of(OrchestrationMode.REACT, new ReActStrategy());
+
+    /** 构造内核时缺少执行存储。 */
+    private static final String STORE_REQUIRED = "必须提供执行存储";
+
+    /** 构造内核时缺少执行。 */
+    private static final String EXECUTOR_REQUIRED = "必须提供执行";
+
+    /** 构造内核时一个智能体都没有注册。 */
+    private static final String AGENT_REQUIRED = "至少要注册一个智能体";
+
+    /** 智能体键重复注册。 */
+    private static final String AGENT_DUPLICATED = "智能体键重复注册：";
+
+    /** 模型渠道重复注册。 */
+    private static final String CHANNEL_DUPLICATED = "模型渠道重复注册：";
+
+    /** 智能体引用的模型渠道没有注册模型端口。 */
+    private static final String CHANNEL_UNBOUND = "智能体引用的模型渠道没有注册模型端口：";
+
+    /** 租约时长不是正数。 */
+    private static final String LEASE_INVALID = "租约时长必须为正数";
+
+    /** 要打开的会话引用了没有注册的智能体。 */
+    private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
+
+    /** 要恢复的会话不存在。 */
+    private static final String SESSION_ABSENT = "会话不存在：";
+
+    /** 运行钉住的配置快照在本实例里找不回定义。 */
+    private static final String SNAPSHOT_ABSENT = "本实例没有这个配置快照对应的智能体定义：";
+
+    /** 让出执行权之后接力出错时记录的说明。 */
+    private static final String RELAY_FAILED = "让出执行权之后查找或调度下一个排队中的运行时出错";
+
+    /** 执行存储。 */
+    private final ExecutionStore store;
+
+    /** 受理时间与结束时间的来源。 */
+    private final Clock clock;
+
+    /** 运行尝试与接力任务交给它执行。 */
+    private final Executor executor;
+
+    /** 持有者每次提交顺带续租的时长。 */
+    private final Duration lease;
+
+    /** 模型渠道到模型端口的映射。 */
+    private final Map<String, ModelPort> channels;
+
+    /** 智能体键到定义的映射。 */
+    private final Map<String, AgentDefinition> agents;
+
+    /** 智能体键到配置快照哈希的映射，构造时算好。 */
+    private final Map<String, ConfigSnapshotHash> hashes;
+
+    /** 配置快照哈希到定义的映射，受理时登记。 */
+    private final Map<ConfigSnapshotHash, AgentDefinition> snapshots = new ConcurrentHashMap<>();
+
+    /** 还没结束的运行持有的信号，按运行标识索引。 */
+    private final Map<RunId, RunSignals> pending = new ConcurrentHashMap<>();
+
+    /**
+     * 用装配好的部件构造，由构建器调用。
+     *
+     * @param store    执行存储
+     * @param clock    时钟
+     * @param executor 执行
+     * @param lease    租约时长
+     * @param channels 模型渠道到模型端口的映射
+     * @param agents   智能体键到定义的映射
+     */
+    private Kernel(ExecutionStore store, Clock clock, Executor executor, Duration lease,
+            Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
+        this.store = store;
+        this.clock = clock;
+        this.executor = executor;
+        this.lease = lease;
+        this.channels = channels;
+        this.agents = agents;
+        Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
+        for (AgentDefinition definition : agents.values()) {
+            computed.put(definition.key(), ConfigSnapshots.hash(definition));
+        }
+        this.hashes = Map.copyOf(computed);
+    }
+
+    /**
+     * 创建一个构建器。
+     *
+     * @return 构建器
+     */
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * 打开或创建会话：带会话标识就恢复已有的会话，否则按智能体键建一个新会话。
+     *
+     * @param spec 会话规格
+     * @return 会话
+     * @throws IllegalArgumentException 新会话引用了没有注册的智能体
+     * @throws NoSuchElementException    要恢复的会话不存在
+     */
+    @Override
+    public AgentSession open(SessionSpec spec) {
+        Objects.requireNonNull(spec, "会话规格不能为空");
+        if (spec.sessionId() != null) {
+            SessionRecord record = store.session(spec.sessionId())
+                    .orElseThrow(() -> new NoSuchElementException(SESSION_ABSENT + spec.sessionId().value()));
+            return new DefaultAgentSession(this, record);
+        }
+        AgentDefinition definition = definition(spec.agentKey());
+        return new DefaultAgentSession(this, store.createSession(definition.key(), spec.callerRef(), clock.now()));
+    }
+
+    /**
+     * 发起没有会话的一次性运行：各建一个私有会话，之后与发消息走同一条路径。
+     *
+     * @param spec 运行规格
+     * @return 运行句柄
+     * @throws IllegalArgumentException 运行规格引用了没有注册的智能体
+     */
+    @Override
+    public RunHandle start(RunSpec spec) {
+        Objects.requireNonNull(spec, "运行规格不能为空");
+        AgentDefinition definition = definition(spec.agentKey());
+        SessionRecord session = store.createSession(definition.key(), spec.callerRef(), clock.now());
+        return admit(session, spec.input(), spec.requestId());
+    }
+
+    /**
+     * 受理一次运行：登记排队中的运行，建好信号，把一次运行尝试交给执行器。
+     *
+     * @param session   会话记录，智能体键与归属引用取自这里
+     * @param input     用户输入
+     * @param requestId 请求标识，不去重时为空
+     * @return 运行句柄，在运行开始之前就返回
+     * @throws IllegalArgumentException 会话的智能体没有注册
+     */
+    RunHandle admit(SessionRecord session, String input, String requestId) {
+        AgentDefinition definition = definition(session.agentKey());
+        ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(session.ownerRef(), requestId,
+                hashes.get(definition.key()), input, clock.now());
+        RunRecord record = store.admitRun(session.sessionId(), draft);
+        snapshots.putIfAbsent(record.configHash(), definition);
+        RunSignals created = new RunSignals();
+        RunSignals raced = pending.putIfAbsent(record.runId(), created);
+        RunSignals signals = raced == null ? created : raced;
+        try {
+            schedule(record.runId());
+        } catch (RuntimeException exception) {
+            pending.remove(record.runId(), signals);
+            throw exception;
+        }
+        return new DefaultRunHandle(record.runId(), signals);
+    }
+
+    /**
+     * 跑一次运行尝试：运行已经不在排队中就什么都不做，跑完后清理已经结束的信号。
+     *
+     * @param runId 运行标识
+     */
+    private void attempt(RunId runId) {
+        RunRecord record = store.run(runId).orElse(null);
+        if (record == null || record.status() != RunStatus.QUEUED) {
+            return;
+        }
+        RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
+        new RunAttempt(this, record, signals).execute();
+        if (signals.terminal()) {
+            pending.remove(runId, signals);
+        }
+    }
+
+    /**
+     * 把一次运行尝试交给执行器。
+     *
+     * @param runId 运行标识
+     */
+    private void schedule(RunId runId) {
+        executor.execute(() -> attempt(runId));
+    }
+
+    /**
+     * 接力：某个运行刚刚让出执行权，去找这个会话下一个排队中的运行并调度它。出错只记日志，不影响让出方。
+     *
+     * @param sessionId 执行权所属的会话
+     */
+    void relay(SessionId sessionId) {
+        try {
+            store.nextQueuedRun(sessionId).ifPresent(next -> schedule(next.runId()));
+        } catch (RuntimeException exception) {
+            LOGGER.error(RELAY_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按智能体键取定义。
+     *
+     * @param agentKey 智能体键
+     * @return 定义
+     * @throws IllegalArgumentException 没有注册这个智能体
+     */
+    private AgentDefinition definition(String agentKey) {
+        AgentDefinition definition = agents.get(agentKey);
+        if (definition == null) {
+            throw new IllegalArgumentException(AGENT_UNKNOWN + agentKey);
+        }
+        return definition;
+    }
+
+    /**
+     * 按配置快照哈希取运行钉住的定义。
+     *
+     * @param hash 运行记录上的配置快照哈希
+     * @return 定义
+     * @throws IllegalStateException 本实例找不回这个快照对应的定义
+     */
+    AgentDefinition definition(ConfigSnapshotHash hash) {
+        AgentDefinition definition = snapshots.get(hash);
+        if (definition == null) {
+            throw new IllegalStateException(SNAPSHOT_ABSENT + hash.value());
+        }
+        return definition;
+    }
+
+    /**
+     * 按模型渠道取模型端口。
+     *
+     * @param channel 模型渠道
+     * @return 模型端口
+     */
+    ModelPort model(String channel) {
+        ModelPort port = channels.get(channel);
+        return Objects.requireNonNull(port, CHANNEL_UNBOUND + channel);
+    }
+
+    /**
+     * 按编排模式取策略。
+     *
+     * @param mode 编排模式
+     * @return 编排策略
+     */
+    RunStrategy strategy(OrchestrationMode mode) {
+        RunStrategy strategy = STRATEGIES.get(mode);
+        return Objects.requireNonNull(strategy, "没有这种编排模式的策略：" + mode);
+    }
+
+    /**
+     * 执行存储。
+     *
+     * @return 执行存储
+     */
+    ExecutionStore store() {
+        return store;
+    }
+
+    /**
+     * 时钟。
+     *
+     * @return 时钟
+     */
+    Clock clock() {
+        return clock;
+    }
+
+    /**
+     * 租约时长。
+     *
+     * @return 持有者每次提交顺带续租的时长
+     */
+    Duration lease() {
+        return lease;
+    }
+
+    /**
+     * 内核的构建器：登记部件与智能体定义，构建时校验它们凑得齐。
+     */
+    public static final class Builder {
+
+        /** 模型渠道到模型端口的映射，按登记顺序。 */
+        private final Map<String, ModelPort> channels = new LinkedHashMap<>();
+
+        /** 智能体键到定义的映射，按登记顺序。 */
+        private final Map<String, AgentDefinition> agents = new LinkedHashMap<>();
+
+        /** 执行存储。 */
+        private ExecutionStore executionStore;
+
+        /** 时钟，默认读系统时钟。 */
+        private Clock clock = new SystemClock();
+
+        /** 执行。 */
+        private Executor executor;
+
+        /** 租约时长。 */
+        private Duration leaseTtl = DEFAULT_LEASE;
+
+        /**
+         * 由内核创建构建器。
+         */
+        private Builder() {
+        }
+
+        /**
+         * 指定执行存储。
+         *
+         * @param store 执行存储
+         * @return 自身，便于链式调用
+         */
+        public Builder executionStore(ExecutionStore store) {
+            this.executionStore = Objects.requireNonNull(store, STORE_REQUIRED);
+            return this;
+        }
+
+        /**
+         * 指定时钟，不指定就读系统时钟。
+         *
+         * @param clock 时钟
+         * @return 自身，便于链式调用
+         */
+        public Builder clock(Clock clock) {
+            this.clock = Objects.requireNonNull(clock, "时钟不能为空");
+            return this;
+        }
+
+        /**
+         * 指定执行，内核自己不建线程。
+         *
+         * @param executor 执行
+         * @return 自身，便于链式调用
+         */
+        public Builder executor(Executor executor) {
+            this.executor = Objects.requireNonNull(executor, EXECUTOR_REQUIRED);
+            return this;
+        }
+
+        /**
+         * 登记一个模型渠道。
+         *
+         * @param channel 渠道名
+         * @param port    模型端口
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 渠道名重复
+         */
+        public Builder model(String channel, ModelPort port) {
+            Objects.requireNonNull(channel, "渠道名不能为空");
+            Objects.requireNonNull(port, "模型端口不能为空");
+            if (channels.putIfAbsent(channel, port) != null) {
+                throw new IllegalArgumentException(CHANNEL_DUPLICATED + channel);
+            }
+            return this;
+        }
+
+        /**
+         * 登记一个智能体定义。
+         *
+         * @param definition 智能体定义
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 智能体键重复
+         */
+        public Builder agent(AgentDefinition definition) {
+            Objects.requireNonNull(definition, "智能体定义不能为空");
+            if (agents.putIfAbsent(definition.key(), definition) != null) {
+                throw new IllegalArgumentException(AGENT_DUPLICATED + definition.key());
+            }
+            return this;
+        }
+
+        /**
+         * 指定租约时长，不指定取默认值。
+         *
+         * @param ttl 租约时长
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 租约时长不是正数
+         */
+        public Builder leaseTtl(Duration ttl) {
+            Objects.requireNonNull(ttl, LEASE_INVALID);
+            if (ttl.isZero() || ttl.isNegative()) {
+                throw new IllegalArgumentException(LEASE_INVALID);
+            }
+            this.leaseTtl = ttl;
+            return this;
+        }
+
+        /**
+         * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
+         *
+         * @return 内核
+         * @throws IllegalStateException 缺少必须的部件，或有智能体引用了没有登记的模型渠道
+         */
+        public Kernel build() {
+            if (executionStore == null) {
+                throw new IllegalStateException(STORE_REQUIRED);
+            }
+            if (executor == null) {
+                throw new IllegalStateException(EXECUTOR_REQUIRED);
+            }
+            if (agents.isEmpty()) {
+                throw new IllegalStateException(AGENT_REQUIRED);
+            }
+            for (AgentDefinition definition : agents.values()) {
+                if (!channels.containsKey(definition.modelChannel())) {
+                    throw new IllegalStateException(CHANNEL_UNBOUND + definition.key() + " 引用了 "
+                            + definition.modelChannel());
+                }
+            }
+            return new Kernel(executionStore, clock, executor, leaseTtl, Map.copyOf(channels), Map.copyOf(agents));
+        }
+    }
+}

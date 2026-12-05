@@ -1,0 +1,50 @@
+package io.github.ggbnffj.holdfast.port;
+
+/**
+ * 条目类型：条目流里每一条事实的种类，用稳定的小写代码标识。
+ *
+ * 职责说明：
+ * 条目类型属于公开面。代码出现在 REST 与 SSE 的载荷里，回放时也按它辨认条目。
+ * 新类型只在新的 ticket 里加入，已有类型的代码不变。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+public enum EntryType {
+
+    /** 会话创建，记录会话归属的智能体。 */
+    SESSION_CREATED("session.created"),
+
+    /** 运行开始，记录运行钉住的配置快照。 */
+    RUN_STARTED("run.started"),
+
+    /** 用户输入。 */
+    MESSAGE_USER("message.user"),
+
+    /** 助手的完整回复与用量。 */
+    MESSAGE_ASSISTANT("message.assistant"),
+
+    /** 运行结束，记录终态与结束原因。 */
+    RUN_FINISHED("run.finished");
+
+    /** 条目类型的代码，例如 message.user。 */
+    private final String code;
+
+    /**
+     * 用稳定的代码构造一个条目类型。
+     *
+     * @param code 条目类型的代码
+     */
+    EntryType(String code) {
+        this.code = code;
+    }
+
+    /**
+     * 条目类型的代码。
+     *
+     * @return 代码
+     */
+    public String code() {
+        return code;
+    }
+}

@@ -11,3 +11,45 @@
 
 # 依据：设计第 20 章，README「公开面与端口」，adr/0015。
 # 0.x 不承诺兼容；1.0 起语义化版本，废弃的公开接口至少保留两个次版本。
+
+# 门面：宿主直接使用的契约。装配入口不在核心里公开，由 spring-boot-starter 提供。
+class io.github.ggbnffj.holdfast.AgentClient
+class io.github.ggbnffj.holdfast.AgentDefinition
+class io.github.ggbnffj.holdfast.AgentEvent
+class io.github.ggbnffj.holdfast.AgentSession
+class io.github.ggbnffj.holdfast.Budget
+class io.github.ggbnffj.holdfast.Message
+class io.github.ggbnffj.holdfast.OrchestrationMode
+class io.github.ggbnffj.holdfast.RunHandle
+class io.github.ggbnffj.holdfast.RunOutcome
+class io.github.ggbnffj.holdfast.RunSpec
+class io.github.ggbnffj.holdfast.SessionSpec
+
+# 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
+class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
+class io.github.ggbnffj.holdfast.port.Entry
+class io.github.ggbnffj.holdfast.port.EntryPayload
+class io.github.ggbnffj.holdfast.port.EntryType
+class io.github.ggbnffj.holdfast.port.ExecutionStore
+class io.github.ggbnffj.holdfast.port.FinishCause
+class io.github.ggbnffj.holdfast.port.HolderToken
+class io.github.ggbnffj.holdfast.port.IdempotencyKey
+class io.github.ggbnffj.holdfast.port.ModelChunk
+class io.github.ggbnffj.holdfast.port.ModelErrorCategory
+class io.github.ggbnffj.holdfast.port.ModelException
+class io.github.ggbnffj.holdfast.port.ModelMessage
+class io.github.ggbnffj.holdfast.port.ModelPort
+class io.github.ggbnffj.holdfast.port.ModelRequest
+class io.github.ggbnffj.holdfast.port.RunId
+class io.github.ggbnffj.holdfast.port.RunRecord
+class io.github.ggbnffj.holdfast.port.RunStatus
+class io.github.ggbnffj.holdfast.port.SessionId
+class io.github.ggbnffj.holdfast.port.SessionRecord
+class io.github.ggbnffj.holdfast.port.Usage
+
+# 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
+entry session.created
+entry run.started
+entry message.user
+entry message.assistant
+entry run.finished

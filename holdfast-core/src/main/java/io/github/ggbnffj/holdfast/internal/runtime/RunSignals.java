@@ -1,0 +1,91 @@
+package io.github.ggbnffj.holdfast.internal.runtime;
+
+import io.github.ggbnffj.holdfast.AgentEvent;
+import io.github.ggbnffj.holdfast.RunOutcome;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
+
+/**
+ * 一个运行对外的两路信号：事件流与最终结果。
+ *
+ * 职责说明：
+ * 受理时创建，运行句柄拿着它；运行尝试在执行的线程上往里发事件、在结束时给出最终结果。
+ * 事件流先于结果收尾：结果可见时，订阅者已经收完全部事件与终止信号。
+ *
+ * @author liushuo
+ * @date 2026/12/05
+ */
+final class RunSignals {
+
+    /** 这个运行的事件流。 */
+    private final AgentEventPublisher events = new AgentEventPublisher();
+
+    /** 最终结果，只由运行尝试完成一次。 */
+    private final CompletableFuture<RunOutcome> outcome = new CompletableFuture<>();
+
+    /**
+     * 创建一对空的信号。
+     */
+    RunSignals() {
+    }
+
+    /**
+     * 事件流，运行结束后订阅也能收到全部已发出的事件。
+     *
+     * @return 事件流的发布者
+     */
+    Flow.Publisher<AgentEvent> events() {
+        return events;
+    }
+
+    /**
+     * 最终结果。返回的是只能读的阶段，调用方不能替运行完成它。
+     *
+     * @return 以最终结果完成的阶段，运行异常终止时以异常完成
+     */
+    CompletionStage<RunOutcome> outcome() {
+        return outcome.minimalCompletionStage();
+    }
+
+    /**
+     * 发出一个事件。
+     *
+     * @param event 事件
+     * @throws IllegalStateException 事件流已经结束
+     */
+    void publish(AgentEvent event) {
+        events.publish(event);
+    }
+
+    /**
+     * 以最终结果结束：先让事件流正常结束，再让结果可见。
+     *
+     * @param result 最终结果
+     */
+    void complete(RunOutcome result) {
+        events.terminate();
+        outcome.complete(Objects.requireNonNull(result, "最终结果不能为空"));
+    }
+
+    /**
+     * 以异常结束：事件流以同一个异常结束，结果以异常完成。运行已经结束后再调用没有效果。
+     *
+     * @param cause 运行异常终止的原因
+     */
+    void fail(Throwable cause) {
+        events.terminate(cause);
+        outcome.completeExceptionally(Objects.requireNonNull(cause, "异常不能为空"));
+    }
+
+    /**
+     * 结果是否已经给出，无论成功还是异常。
+     *
+     * @return 已给出时为 true
+     */
+    boolean terminal() {
+        return outcome.isDone();
+    }
+}
