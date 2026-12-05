@@ -7,6 +7,7 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore.PermitToolLedger;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.ReleaseExecutionRight;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.RunDraft;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateProgress;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateRun;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.Write;
 import org.junit.jupiter.api.Test;
 
@@ -452,6 +453,90 @@ public abstract class AbstractExecutionStoreContract {
                 List.of(new PermitToolLedger(record.idempotencyKey())))).isFalse();
         assertThat(store().toolCalls(run.runId())).extracting(ToolLedgerRecord::status)
                 .containsExactly(ToolLedgerStatus.PENDING);
+    }
+
+    @Test
+    void shouldRegisterACancelRequestOnlyOnce() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        Instant acceptedAt = Instant.EPOCH.plusSeconds(10);
+
+        assertThat(store().requestCancel(run.runId(), acceptedAt)).isTrue();
+        assertThat(store().requestCancel(run.runId(), acceptedAt.plusSeconds(1))).isFalse();
+
+        assertThat(store().cancelRequested(run.runId())).isTrue();
+        assertThat(store().run(run.runId())).as("登记取消不改运行状态").contains(run);
+    }
+
+    @Test
+    void shouldCancelAQueuedRunOnlyAfterTheRequest() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        Instant acceptedAt = Instant.EPOCH.plusSeconds(10);
+
+        assertThat(store().cancelQueued(run.runId(), acceptedAt)).isFalse();
+        assertThat(store().run(run.runId()).orElseThrow().status()).isEqualTo(RunStatus.QUEUED);
+
+        store().requestCancel(run.runId(), acceptedAt);
+        assertThat(store().cancelQueued(run.runId(), acceptedAt)).isTrue();
+
+        RunRecord cancelled = store().run(run.runId()).orElseThrow();
+        assertThat(cancelled.status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(cancelled.finishCause()).isEqualTo(FinishCause.CANCELLED);
+        assertThat(cancelled.finishedAt()).isEqualTo(acceptedAt);
+        assertThat(store().nextQueuedRun(session.sessionId())).isEmpty();
+        assertThat(store().cancelQueued(run.runId(), acceptedAt)).as("重复取消是空操作").isFalse();
+    }
+
+    @Test
+    void shouldRefuseToCancelAQueuedRunWhileItsHolderIsActive() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        Instant acceptedAt = Instant.EPOCH.plusSeconds(10);
+        store().requestCancel(run.runId(), acceptedAt);
+
+        assertThat(store().cancelQueued(run.runId(), acceptedAt)).isFalse();
+        assertThat(store().run(run.runId()).orElseThrow().status()).isEqualTo(RunStatus.QUEUED);
+
+        store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new ReleaseExecutionRight()));
+        assertThat(store().cancelQueued(run.runId(), acceptedAt)).isTrue();
+        assertThat(store().run(run.runId()).orElseThrow().status()).isEqualTo(RunStatus.CANCELLED);
+    }
+
+    @Test
+    void shouldIgnoreCancelRequestsForTerminalRuns() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        Instant acceptedAt = Instant.EPOCH.plusSeconds(10);
+        store().requestCancel(run.runId(), acceptedAt);
+        store().cancelQueued(run.runId(), acceptedAt);
+
+        assertThat(store().requestCancel(run.runId(), acceptedAt.plusSeconds(1))).isFalse();
+        assertThat(store().cancelRequested(run.runId())).isTrue();
+        assertThat(store().run(run.runId()).orElseThrow().status()).isEqualTo(RunStatus.CANCELLED);
+    }
+
+    @Test
+    void shouldNotOverwriteATerminalRunThroughACommit() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        Instant finishedAt = Instant.EPOCH.plusSeconds(10);
+        RunRecord cancelled = new RunRecord(run.runId(), run.sessionId(), RunStatus.CANCELLED, run.callerRef(),
+                run.requestId(), run.configHash(), run.input(), FinishCause.CANCELLED, run.turnCount(),
+                run.usage(), run.createdAt(), finishedAt);
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new UpdateRun(cancelled)))).isTrue();
+
+        RunRecord running = new RunRecord(run.runId(), run.sessionId(), RunStatus.RUNNING, run.callerRef(),
+                run.requestId(), run.configHash(), run.input(), null, run.turnCount(), run.usage(),
+                run.createdAt(), null);
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new UpdateRun(running)))).as("终态不能被覆盖回运行中").isFalse();
+        assertThat(store().run(run.runId())).contains(cancelled);
     }
 
     @Test

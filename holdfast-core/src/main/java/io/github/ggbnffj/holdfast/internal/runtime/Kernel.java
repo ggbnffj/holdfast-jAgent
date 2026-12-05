@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.runtime;
 
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.RunHandle;
@@ -15,8 +16,10 @@ import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
+import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
@@ -29,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -36,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
@@ -68,6 +73,9 @@ final class Kernel implements AgentClient {
 
     /** 工具调用的默认超时。 */
     private static final Duration DEFAULT_TOOL_TIMEOUT = Duration.ofSeconds(30);
+
+    /** 取消之后等待在途工具退出的默认宽限时间。 */
+    private static final Duration DEFAULT_CANCEL_GRACE = Duration.ofSeconds(5);
 
     /** 工具结果落库的默认字节上限，256 KB。 */
     private static final int DEFAULT_TOOL_RESULT_MAX_BYTES = 256 * 1024;
@@ -109,6 +117,12 @@ final class Kernel implements AgentClient {
     /** 工具结果上限不是正数。 */
     private static final String TOOL_RESULT_MAX_INVALID = "工具结果上限必须是正数";
 
+    /** 取消宽限时间为负数。 */
+    private static final String CANCEL_GRACE_INVALID = "取消宽限时间不能为负数";
+
+    /** 要取消的运行不存在。 */
+    private static final String RUN_ABSENT = "运行不存在：";
+
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
 
@@ -139,6 +153,12 @@ final class Kernel implements AgentClient {
     /** 生成中文本的落库间隔，零表示只推不存。 */
     private final Duration progressPersistInterval;
 
+    /** 取消之后等待在途工具退出的宽限时间。 */
+    private final Duration cancelGrace;
+
+    /** 运行遥测。 */
+    private final RunTelemetry telemetry;
+
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
@@ -166,18 +186,22 @@ final class Kernel implements AgentClient {
      * @param runs  实例级运行执行器
      * @param lease 租约时长
      * @param progressPersistInterval 生成中文本的落库间隔
+     * @param cancelGrace 取消之后等待在途工具退出的宽限时间
+     * @param telemetry 运行遥测
      * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Duration progressPersistInterval, ToolCatalog tools, Map<String, ModelPort> channels,
-            Map<String, AgentDefinition> agents) {
+            Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry, ToolCatalog tools,
+            Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
         this.lease = lease;
         this.progressPersistInterval = progressPersistInterval;
+        this.cancelGrace = cancelGrace;
+        this.telemetry = telemetry;
         this.tools = tools;
         this.channels = channels;
         this.agents = agents;
@@ -256,7 +280,56 @@ final class Kernel implements AgentClient {
             pending.remove(record.runId(), signals);
             throw exception;
         }
-        return new DefaultRunHandle(record.runId(), signals);
+        return new DefaultRunHandle(record.runId(), signals, reason -> cancel(record.runId(), reason));
+    }
+
+    /**
+     * 取消一次运行：先在运行行上登记取消事实，再按状态决定直接取消排队中的运行，还是把内存令牌交给持有者。
+     *
+     * 登记是一次带条件更新，首次写入生效，重复调用是空操作。排队中的运行如果没有持有者握着执行权，
+     * 直接进入已取消并写终态；运行中的运行在下一个安全点停止输出与派发，由运行尝试完成收尾。
+     * 运行标识不存在时报告异常；已经结束时原样返回终态。
+     *
+     * @param runId  运行标识
+     * @param reason 取消原因
+     * @return 调用返回时的运行状态
+     * @throws NoSuchElementException 运行记录不存在
+     */
+    RunStatus cancel(RunId runId, String reason) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(reason, "取消原因不能为空");
+        RunRecord record = store.run(runId)
+                .orElseThrow(() -> new NoSuchElementException(RUN_ABSENT + runId.value()));
+        if (record.status().terminal()) {
+            return record.status();
+        }
+        Instant now = clock.now();
+        if (store.requestCancel(runId, now)) {
+            telemetry.cancelAccepted(runId, now, reason);
+        }
+        RunRecord current = store.run(runId).orElse(record);
+        if (current.status() == RunStatus.QUEUED && store.cancelQueued(runId, now)) {
+            telemetry.outputStopped(runId, now);
+            telemetry.cleanupCompleted(runId, now, 0);
+            RunOutcome outcome = new RunOutcome(runId, current.sessionId(), RunStatus.CANCELLED,
+                    FinishCause.CANCELLED, "", current.usage());
+            RunSignals signals = pending.remove(runId);
+            if (signals != null) {
+                signals.cancellation().cancel(reason, now);
+                if (!signals.terminal()) {
+                    signals.publish(new AgentEvent.RunFinishing(current.sessionId(), runId, FinishCause.CANCELLED));
+                    signals.publish(new AgentEvent.RunCancelled(current.sessionId(), runId, outcome));
+                    signals.complete(outcome);
+                }
+            }
+            relay(current.sessionId());
+            return RunStatus.CANCELLED;
+        }
+        RunSignals signals = pending.get(runId);
+        if (signals != null) {
+            signals.cancellation().cancel(reason, now);
+        }
+        return store.run(runId).map(RunRecord::status).orElse(current.status());
     }
 
     /**
@@ -265,20 +338,38 @@ final class Kernel implements AgentClient {
      * @param runId 运行标识
      */
     private void attempt(RunId runId) {
+        RunAttempt attempt = null;
         try {
             RunRecord record = store.run(runId).orElse(null);
             if (record == null || record.status() != RunStatus.QUEUED) {
                 return;
             }
             RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
-            new RunAttempt(this, record, signals).execute();
+            attempt = new RunAttempt(this, record, signals);
+            attempt.execute();
             if (signals.terminal()) {
                 pending.remove(runId, signals);
             }
         } finally {
-            // 收尾在运行尝试内同步完成，许可一直占到那时；收尾改成异步时，这里的归还点要跟着后移。
-            runs.release(runId);
+            // 收尾在运行尝试内同步完成，许可一直占到那时；遗留工具超过宽限时，许可交给它退出时再归还。
+            if (attempt == null || !attempt.permitDeferred()) {
+                runs.release(runId);
+            }
         }
+    }
+
+    /**
+     * 把并发许可交给超过宽限仍未退出的工具：工具真正退出后归还许可，并接力调度下一个排队中的运行。
+     *
+     * @param runId     运行标识
+     * @param sessionId 执行权所属的会话
+     * @param exit      工具方法退出时完成的信号
+     */
+    void deferRunPermit(RunId runId, SessionId sessionId, CompletionStage<Void> exit) {
+        exit.whenComplete((ignored, failure) -> {
+            runs.release(runId);
+            relay(sessionId);
+        });
     }
 
     /**
@@ -410,6 +501,24 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 取消之后等待在途工具退出的宽限时间。
+     *
+     * @return 宽限时间
+     */
+    Duration cancelGrace() {
+        return cancelGrace;
+    }
+
+    /**
+     * 运行遥测。
+     *
+     * @return 运行遥测
+     */
+    RunTelemetry telemetry() {
+        return telemetry;
+    }
+
+    /**
      * 工具注册表与执行入口。
      *
      * @return 工具注册表
@@ -459,6 +568,12 @@ final class Kernel implements AgentClient {
 
         /** 生成中文本的落库间隔，零表示只推不存。 */
         private Duration progressPersistInterval = DEFAULT_PROGRESS_PERSIST_INTERVAL;
+
+        /** 取消之后等待在途工具退出的宽限时间。 */
+        private Duration cancelGrace = DEFAULT_CANCEL_GRACE;
+
+        /** 运行遥测，默认写日志。 */
+        private RunTelemetry telemetry = new LoggingRunTelemetry();
 
         /** 注解方法所属的工具对象。 */
         private final List<Object> toolBeans = new ArrayList<>();
@@ -601,6 +716,33 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定取消之后等待在途工具退出的宽限时间，不指定就用 5 秒。零表示不等待，直接记为遗留。
+         *
+         * @param grace 宽限时间
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 宽限时间是负数
+         */
+        public Builder cancelGrace(Duration grace) {
+            Objects.requireNonNull(grace, CANCEL_GRACE_INVALID);
+            if (grace.isNegative()) {
+                throw new IllegalArgumentException(CANCEL_GRACE_INVALID);
+            }
+            this.cancelGrace = grace;
+            return this;
+        }
+
+        /**
+         * 指定运行遥测，不指定就把三个时刻与遗留写进日志。
+         *
+         * @param sink 运行遥测
+         * @return 自身，便于链式调用
+         */
+        Builder telemetry(RunTelemetry sink) {
+            this.telemetry = Objects.requireNonNull(sink, "运行遥测不能为空");
+            return this;
+        }
+
+        /**
          * 登记注解了工具方法的对象，构建时扫描。
          *
          * @param beans 工具对象
@@ -697,8 +839,8 @@ final class Kernel implements AgentClient {
             for (AgentDefinition definition : agents.values()) {
                 tools.specs(definition.tools());
             }
-            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, tools,
-                    Map.copyOf(channels), Map.copyOf(agents));
+            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, cancelGrace, telemetry,
+                    tools, Map.copyOf(channels), Map.copyOf(agents));
         }
     }
 }

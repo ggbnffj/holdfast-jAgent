@@ -33,4 +33,13 @@ public interface ModelStreamObserver {
      * 模型暂时没有输出，给进度一次落库的机会。
      */
     void onIdle();
+
+    /**
+     * 运行是否已经请求取消。默认未取消；运行层实现返回真实令牌。
+     *
+     * @return 已请求取消时为 true
+     */
+    default boolean cancelled() {
+        return false;
+    }
 }

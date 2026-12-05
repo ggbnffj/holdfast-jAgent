@@ -25,5 +25,8 @@ public enum ToolStatus {
     TIMEOUT,
 
     /** 参数结构校验失败，工具没有执行。 */
-    INVALID_ARGUMENTS
+    INVALID_ARGUMENTS,
+
+    /** 运行被取消，调用被中断或没有派发，结果不可用。 */
+    CANCELLED
 }

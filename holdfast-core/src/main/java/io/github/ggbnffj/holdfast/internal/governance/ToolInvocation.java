@@ -75,4 +75,14 @@ public record ToolInvocation(ToolStatus status, String content, boolean truncate
     public static ToolInvocation timedOut(String content) {
         return new ToolInvocation(ToolStatus.TIMEOUT, content, false);
     }
+
+    /**
+     * 一次因运行取消而没有结果的调用。
+     *
+     * @param content 取消说明
+     * @return 结论
+     */
+    public static ToolInvocation cancelled(String content) {
+        return new ToolInvocation(ToolStatus.CANCELLED, content, false);
+    }
 }

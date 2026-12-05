@@ -155,6 +155,30 @@ public final class CommitRecordingStore implements ExecutionStore {
      * 原样转给被包装的存储。接口说明见执行存储端口。
      */
     @Override
+    public boolean requestCancel(RunId runId, Instant at) {
+        return delegate.requestCancel(runId, at);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelRequested(RunId runId) {
+        return delegate.cancelRequested(runId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelQueued(RunId runId, Instant finishedAt) {
+        return delegate.cancelQueued(runId, finishedAt);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
     public List<Entry> entries(SessionId sessionId, long afterSeq) {
         return delegate.entries(sessionId, afterSeq);
     }

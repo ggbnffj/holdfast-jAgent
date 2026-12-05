@@ -24,6 +24,9 @@ final class RunSignals {
     /** 这个运行的事件流。 */
     private final AgentEventPublisher events = new AgentEventPublisher();
 
+    /** 这个运行的内存取消令牌，受理时创建，与运行行上的取消事实两路传递。 */
+    private final RunCancellation cancellation = new RunCancellation();
+
     /** 最终结果，只由运行尝试完成一次。 */
     private final CompletableFuture<RunOutcome> outcome = new CompletableFuture<>();
 
@@ -40,6 +43,15 @@ final class RunSignals {
      */
     Flow.Publisher<AgentEvent> events() {
         return events;
+    }
+
+    /**
+     * 这个运行的内存取消令牌。
+     *
+     * @return 取消令牌
+     */
+    RunCancellation cancellation() {
+        return cancellation;
     }
 
     /**

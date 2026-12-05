@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.port;
 
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -106,6 +107,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         private final Map<SessionId, List<Entry>> entries = new HashMap<>(MAP_CAPACITY);
         private final Map<IdempotencyKey, RunId> idempotency = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<ToolIdempotencyKey, ToolLedgerRecord> toolCalls = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<RunId, Instant> cancelRequests = new HashMap<>(MAP_CAPACITY);
 
         State copy() {
             State next = new State();
@@ -114,6 +116,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             next.progress.putAll(progress);
             next.idempotency.putAll(idempotency);
             next.toolCalls.putAll(toolCalls);
+            next.cancelRequests.putAll(cancelRequests);
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
             }
@@ -188,7 +191,9 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             State next = state.copy();
             next.sessions.put(sessionId, row.renew(clock.now().plus(lease)));
             try {
-                apply(next, sessionId, runId, writes);
+                if (!apply(next, sessionId, runId, writes)) {
+                    return false;
+                }
             } catch (RuntimeException exception) {
                 throw new IllegalStateException("提交里有不合法的写入，整批作废：" + exception.getMessage(), exception);
             }
@@ -197,7 +202,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         }
     }
 
-    private void apply(State next, SessionId sessionId, RunId runId, List<Write> writes) {
+    private boolean apply(State next, SessionId sessionId, RunId runId, List<Write> writes) {
         for (Write write : writes) {
             if (write instanceof AppendEntry append) {
                 appendEntry(next, sessionId, runId, append.entry());
@@ -208,13 +213,16 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             } else if (write instanceof FinishToolLedger finish) {
                 finishToolLedger(next, runId, finish.idempotencyKey(), finish.durationMillis());
             } else if (write instanceof UpdateRun update) {
-                updateRun(next, runId, update.run());
+                if (!updateRun(next, runId, update.run())) {
+                    return false;
+                }
             } else if (write instanceof ReleaseExecutionRight) {
                 next.sessions.put(sessionId, next.sessions.get(sessionId).release());
             } else if (write instanceof UpdateProgress update) {
                 updateProgress(next, sessionId, runId, update.text());
             }
         }
+        return true;
     }
 
     private void appendToolLedger(State next, RunId runId, ToolLedgerRecord record) {
@@ -264,13 +272,17 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         stream.add(entry);
     }
 
-    private void updateRun(State next, RunId runId, RunRecord run) {
+    private boolean updateRun(State next, RunId runId, RunRecord run) {
         RunRecord current = next.runs.get(runId);
         boolean foreign = current == null || !run.runId().equals(runId) || !run.sessionId().equals(current.sessionId());
         if (foreign) {
             throw new IllegalArgumentException("运行记录不存在，或不属于本次提交的运行");
         }
+        if (current.status().terminal()) {
+            return false;
+        }
         next.runs.put(runId, run);
+        return true;
     }
 
     private void updateProgress(State next, SessionId sessionId, RunId runId, String text) {
@@ -326,6 +338,55 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             return state.runs.values().stream()
                     .filter(run -> run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED)
                     .findFirst();
+        }
+    }
+
+    /**
+     * 登记取消请求：未结束且还没有登记过时才写入。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean requestCancel(RunId runId, Instant at) {
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status().terminal()) {
+                return false;
+            }
+            return state.cancelRequests.putIfAbsent(runId, at) == null;
+        }
+    }
+
+    /**
+     * 运行上是否已经登记取消请求。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelRequested(RunId runId) {
+        synchronized (lock) {
+            return state.cancelRequests.containsKey(runId);
+        }
+    }
+
+    /**
+     * 取消一个排队中的运行：没有持有者握着这次运行的执行权时才生效。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelQueued(RunId runId, Instant finishedAt) {
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status() != RunStatus.QUEUED) {
+                return false;
+            }
+            if (!state.cancelRequests.containsKey(runId)) {
+                return false;
+            }
+            SessionRow row = state.sessions.get(current.sessionId());
+            boolean held = row != null && runId.equals(row.activeRun()) && row.leaseActiveAt(clock.now());
+            if (held) {
+                return false;
+            }
+            state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), RunStatus.CANCELLED,
+                    current.callerRef(), current.requestId(), current.configHash(), current.input(),
+                    FinishCause.CANCELLED, current.turnCount(), current.usage(), current.createdAt(), finishedAt));
+            return true;
         }
     }
 

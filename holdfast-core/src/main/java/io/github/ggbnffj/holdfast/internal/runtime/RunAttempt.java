@@ -6,6 +6,7 @@ import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
+import io.github.ggbnffj.holdfast.internal.governance.ToolExecution;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
 import io.github.ggbnffj.holdfast.internal.state.Run;
@@ -23,15 +24,21 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 一次运行尝试：取得执行权，以持有者的身份把一问一答从头走到尾。
@@ -40,9 +47,14 @@ import java.util.Objects;
  * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后一问一答从一次过闸提交开始：
  * 写会话创建、运行开始与用户条目，并把运行流转到运行中。之后每个回合调用一次模型：
  * 模型给出结论就写助手条目并收尾；模型发起工具调用就把助手条目与全部工具调用条目一次提交，
- * 再逐个执行只读工具、各写一条工具结果条目，然后进入下一个回合。收尾时写结束条目、进入终态并让出执行权。
+ * 再逐个执行工具、各写一条工具结果条目，然后进入下一个回合。收尾时写结束条目、进入终态并让出执行权。
  * 每次提交成功之后才发布对应的事件、确认内存视图。让出执行权、归还并发许可之后由内核接力，
  * 去找这个会话下一个排队中的运行。
+ *
+ * 取消协议：
+ * 安全点检查内存取消令牌，并顺带读一次运行行上的取消标志，跨实例广播丢失时最晚在下一个安全点发现。
+ * 已取消就不再派发工具、不再输出。收尾先进入收尾中，给在途工具一段宽限时间退出；超过宽限的记为遗留，
+ * 继续占用并发许可，工具真正退出后才归还。每个尚未返回的调用补一条「已取消」结果，迟到结果一律丢弃。
  *
  * 约束说明：
  * 过闸被拒意味着本实例已经失去执行权，立刻停在安全点：不再提交，也不释放别人的执行权。
@@ -71,8 +83,6 @@ final class RunAttempt {
     /** 毫秒换算。 */
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
-
-
     /** 第一次提交最多有四个写入。 */
     private static final int OPENING_CAPACITY = 4;
 
@@ -97,6 +107,9 @@ final class RunAttempt {
     /** 会话行找不到时报告的原因。 */
     private static final String SESSION_ABSENT = "会话不存在：";
 
+    /** 被取消的调用补写的结果正文。 */
+    private static final String CANCELLED_RESULT = "运行已取消，本次调用没有返回结果";
+
     /** 发起这次尝试的内核。 */
     private final Kernel kernel;
 
@@ -112,6 +125,18 @@ final class RunAttempt {
     /** 运行句柄持有的信号。 */
     private final RunSignals signals;
 
+    /** 这个运行的内存取消令牌。 */
+    private final RunCancellation cancellation;
+
+    /** 最后一条已提交的助手回复文本，取消收尾时放进最终结果。 */
+    private String lastAssistantText = "";
+
+    /** 停止输出时刻是否已经记入遥测。 */
+    private boolean outputStopped;
+
+    /** 并发许可是否已经交给遗留工具，退出后再归还。 */
+    private boolean permitDeferred;
+
     /**
      * 用内核、运行记录与信号构造。
      *
@@ -125,6 +150,7 @@ final class RunAttempt {
         this.sessionId = record.sessionId();
         this.callerRef = record.callerRef();
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
+        this.cancellation = signals.cancellation();
     }
 
     /**
@@ -144,7 +170,17 @@ final class RunAttempt {
         }
         try {
             RunRecord current = kernel.store().run(runId).orElse(null);
-            if (current == null || current.status() != RunStatus.QUEUED) {
+            if (current == null) {
+                release(token);
+                signals.fail(new IllegalStateException(RUN_CHANGED));
+                return;
+            }
+            if (current.status() == RunStatus.CANCELLED) {
+                release(token);
+                signals.complete(cancelledOutcome(current));
+                return;
+            }
+            if (current.status() != RunStatus.QUEUED) {
                 release(token);
                 signals.fail(new IllegalStateException(RUN_CHANGED));
                 return;
@@ -157,6 +193,15 @@ final class RunAttempt {
     }
 
     /**
+     * 并发许可是否交给了遗留工具，由工具退出时的回调归还。
+     *
+     * @return 已经交给遗留工具时为 true
+     */
+    boolean permitDeferred() {
+        return permitDeferred;
+    }
+
+    /**
      * 以持有者的身份走完一问一答。
      *
      * @param queued 获权后复核到的排队中的运行记录
@@ -165,7 +210,8 @@ final class RunAttempt {
     private void run(RunRecord queued, HolderToken token) {
         Run run = Run.acquire(queued);
         SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
-        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease());
+        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
+                reason -> cancellation.cancel(reason, kernel.clock().now()));
         AgentDefinition definition = kernel.definition(queued.configHash());
 
         List<ExecutionStore.Write> opening = new ArrayList<>(OPENING_CAPACITY);
@@ -188,13 +234,25 @@ final class RunAttempt {
         int turnNo = FIRST_TURN;
         boolean rejectedWrite = false;
         while (true) {
+            if (cancelled()) {
+                settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+                return;
+            }
             ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
-            RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress);
+            RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation);
             TurnResult turn = kernel.strategy(definition.mode())
                     .run(definition, state.entries(), kernel.model(definition.modelChannel()), observer,
                             kernel.toolSpecs(definition));
             progress.stop();
+            if (turn instanceof TurnResult.Cancelled) {
+                settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+                return;
+            }
+            if (cancelled()) {
+                settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+                return;
+            }
             if (!(turn instanceof TurnResult.Replied replied)) {
                 TurnResult.Failed failed = (TurnResult.Failed) turn;
                 LOGGER.warn("{}：类别 {}，{}", MODEL_FAILED, failed.category(), failed.detail());
@@ -255,6 +313,7 @@ final class RunAttempt {
             return;
         }
         state.confirm();
+        lastAssistantText = replied.text();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
         settle(counted, state, holder,
                 rejectedWrite ? FinishCause.REJECTED : FinishCause.GOAL_REACHED, replied.text());
@@ -287,7 +346,7 @@ final class RunAttempt {
                     call.toolName(), call.arguments(), risk));
             calls.add(entry);
             writes.add(new ExecutionStore.AppendEntry(entry));
-            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId());
+            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId(), cancellation);
             writes.add(new ExecutionStore.AppendToolLedger(new ToolLedgerRecord(runId, call.callId(),
                     call.toolName(), risk, replaySafe, ToolLedgerStatus.PENDING, context.idempotencyKey(), 0L)));
         }
@@ -298,6 +357,7 @@ final class RunAttempt {
             return null;
         }
         state.confirm();
+        lastAssistantText = replied.text();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
         return new ToolTurn(counted, calls);
     }
@@ -306,24 +366,37 @@ final class RunAttempt {
      * 逐个执行这个回合的工具调用：先发开始事件，准备调用；写工具先放行，再执行；
      * 最后把结果条目与台账结束写进同一个提交。
      *
+     * 每个调用之前都检查取消令牌。取消之后当前调用与尚未派发的调用各补一条「已取消」结果，
+     * 然后进入收尾；已经在途的工具由收尾过程中断并等待退出。
+     *
      * @param toolTurn   写好的回合
      * @param definition 运行钉住的智能体定义
      * @param holder     持有者
      * @param state      会话状态
      * @param turnNo     这个回合的序号
      * @param truncated  模型输出是否被长度截断，截断时整批调用不执行
-     * @return 这个回合的执行情况，过闸被拒时 completed 为 false
+     * @return 这个回合的执行情况，过闸被拒或取消收尾时 completed 为 false
      */
     private ToolRound callTools(ToolTurn toolTurn, AgentDefinition definition, Holder holder, SessionState state,
             int turnNo, boolean truncated) {
         boolean rejectedWrite = false;
-        for (Entry callEntry : toolTurn.calls()) {
+        List<Entry> calls = toolTurn.calls();
+        for (int index = 0; index < calls.size(); index++) {
+            if (cancelled()) {
+                settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
+                return new ToolRound(false, rejectedWrite);
+            }
+            Entry callEntry = calls.get(index);
             EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) callEntry.payload();
             signals.publish(new AgentEvent.ToolStarted(sessionId, callEntry.seq(), runId, call.callId(),
                     call.toolName(), ToolStatus.RUNNING));
-            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId());
+            ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId(), cancellation);
             ToolCatalog.ToolCallPlan plan = kernel.tools().prepare(context, call.toolName(), call.arguments(),
                     definition.tools(), truncated);
+            if (cancelled()) {
+                settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
+                return new ToolRound(false, rejectedWrite);
+            }
             ToolInvocation invocation;
             long durationMillis = 0L;
             if (plan.rejection().isPresent()) {
@@ -335,9 +408,18 @@ final class RunAttempt {
                     lost();
                     return new ToolRound(false, rejectedWrite);
                 }
+                if (cancelled()) {
+                    settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
+                    return new ToolRound(false, rejectedWrite);
+                }
                 long started = kernel.clock().nanoTime();
-                invocation = kernel.tools().execute(plan);
+                ToolExecution execution = kernel.tools().execute(plan, cancellation);
                 durationMillis = elapsedMillis(started);
+                if (execution.cancelled()) {
+                    settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, execution, durationMillis);
+                    return new ToolRound(false, rejectedWrite);
+                }
+                invocation = execution.invocation();
             }
             Entry result = state.propose(runId, turnNo, new EntryPayload.ToolResult(call.callId(),
                     invocation.status(), invocation.content(), invocation.truncated()));
@@ -352,6 +434,122 @@ final class RunAttempt {
                     call.toolName(), invocation.status()));
         }
         return new ToolRound(true, rejectedWrite);
+    }
+
+    /**
+     * 取消收尾：记录停止输出，进入收尾中，等在途工具在宽限时间内退出，再补齐工具结果并写终态。
+     *
+     * 进入收尾中之后不派发新工作。超过宽限仍未退出的工具记为遗留，并发许可留到它真正退出时再归还。
+     *
+     * @param run            运行中的运行
+     * @param state          会话状态
+     * @param holder         持有者
+     * @param turnNo         工具所在回合的序号，没有工具时传 0
+     * @param calls          这个回合的全部工具调用条目，没有工具时为空列表
+     * @param fromIndex      从这里开始的调用尚未返回，需要补「已取消」结果
+     * @param inFlight       刚被中断的在途调用，没有时为空
+     * @param inFlightMillis 在途调用已经执行的毫秒数
+     */
+    private void settleCancelled(Run run, SessionState state, Holder holder, int turnNo, List<Entry> calls,
+            int fromIndex, ToolExecution inFlight, long inFlightMillis) {
+        if (!outputStopped) {
+            outputStopped = true;
+            kernel.telemetry().outputStopped(runId, kernel.clock().now());
+        }
+        Run finishing = run.record().status() == RunStatus.FINISHING ? run : run.beginFinishing();
+        if (!holder.commit(List.of(new ExecutionStore.UpdateRun(finishing.record())))) {
+            lost();
+            return;
+        }
+        signals.publish(new AgentEvent.RunFinishing(sessionId, runId, FinishCause.CANCELLED));
+
+        boolean leftover = false;
+        if (inFlight != null) {
+            leftover = !awaitExit(inFlight.exit());
+            if (leftover) {
+                kernel.telemetry().toolLeftBehind(runId, inFlight.callId(), inFlightMillis);
+                deferPermit(inFlight.exit());
+            }
+        }
+
+        List<ExecutionStore.Write> writes = new ArrayList<>(calls.size() * TOOL_CALL_WRITES + OPENING_CAPACITY);
+        List<EntryPayload.ToolCallRequest> cancelledCalls = new ArrayList<>(calls.size() - fromIndex);
+        List<Entry> results = new ArrayList<>(calls.size() - fromIndex);
+        for (int index = fromIndex; index < calls.size(); index++) {
+            EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) calls.get(index).payload();
+            Entry result = state.propose(runId, turnNo, new EntryPayload.ToolResult(call.callId(),
+                    ToolStatus.CANCELLED, CANCELLED_RESULT, false));
+            results.add(result);
+            cancelledCalls.add(call);
+            writes.add(new ExecutionStore.AppendEntry(result));
+            boolean stillRunning = inFlight != null && index == fromIndex && leftover;
+            if (!stillRunning) {
+                long duration = inFlight != null && index == fromIndex ? inFlightMillis : 0L;
+                writes.add(new ExecutionStore.FinishToolLedger(new ToolIdempotencyKey(runId, call.callId()),
+                        duration));
+            }
+        }
+        Run finished = finishing.settle(FinishCause.CANCELLED, kernel.clock().now());
+        RunRecord record = finished.record();
+        Entry entry = state.propose(runId, OUTSIDE_TURNS,
+                new EntryPayload.RunFinished(record.status(), FinishCause.CANCELLED, record.usage()));
+        writes.add(new ExecutionStore.AppendEntry(entry));
+        writes.add(new ExecutionStore.UpdateRun(record));
+        writes.add(new ExecutionStore.UpdateProgress(""));
+        writes.add(new ExecutionStore.ReleaseExecutionRight());
+        if (!holder.commit(writes)) {
+            lost();
+            return;
+        }
+        state.confirm();
+        for (int index = 0; index < results.size(); index++) {
+            Entry result = results.get(index);
+            EntryPayload.ToolCallRequest call = cancelledCalls.get(index);
+            signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
+                    call.toolName(), ToolStatus.CANCELLED));
+        }
+        RunOutcome outcome = cancelledOutcome(record);
+        signals.publish(new AgentEvent.RunCancelled(sessionId, runId, outcome));
+        signals.complete(outcome);
+        kernel.telemetry().cleanupCompleted(runId, kernel.clock().now(), leftover ? 1 : 0);
+        if (!permitDeferred) {
+            kernel.releaseRun(runId);
+        }
+        kernel.relay(sessionId);
+    }
+
+    /**
+     * 等在途工具真正退出，最长等内核配置的宽限时间。
+     *
+     * @param exit 工具方法退出时完成的信号
+     * @return 在宽限时间内退出时为 true
+     */
+    private boolean awaitExit(CompletionStage<Void> exit) {
+        Duration grace = kernel.cancelGrace();
+        if (grace.isZero()) {
+            return exit.toCompletableFuture().isDone();
+        }
+        try {
+            exit.toCompletableFuture().get(grace.toMillis(), TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException exception) {
+            return false;
+        } catch (ExecutionException exception) {
+            return true;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /**
+     * 把并发许可交给遗留工具：工具真正退出后归还许可，并接力调度下一个排队中的运行。
+     *
+     * @param exit 工具方法退出时完成的信号
+     */
+    private void deferPermit(CompletionStage<Void> exit) {
+        permitDeferred = true;
+        kernel.deferRunPermit(runId, sessionId, exit);
     }
 
     /**
@@ -410,10 +608,49 @@ final class RunAttempt {
     }
 
     /**
-     * 过闸被拒：本实例已经失去执行权，停在这里。
+     * 安全点检查取消：先看内存令牌，没有再看运行行上的取消标志。运行行上的标志是跨实例的持久信号，
+     * 广播丢了，最晚在下一个安全点也会发现。
+     *
+     * @return 已请求取消时为 true
+     */
+    private boolean cancelled() {
+        if (cancellation.isCancelled()) {
+            return true;
+        }
+        if (kernel.store().cancelRequested(runId)) {
+            cancellation.cancel(null, kernel.clock().now());
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 过闸被拒：本实例已经失去执行权，停在这里。若失权的原因是排队中的运行已被取消，
+     * 以已取消结束句柄，而不是报告异常。
      */
     private void lost() {
+        if (signals.terminal()) {
+            return;
+        }
+        RunRecord current = kernel.store().run(runId).orElse(null);
+        if (current != null && current.status() == RunStatus.CANCELLED) {
+            RunOutcome outcome = cancelledOutcome(current);
+            signals.publish(new AgentEvent.RunCancelled(sessionId, runId, outcome));
+            signals.complete(outcome);
+            return;
+        }
         signals.fail(new IllegalStateException(RIGHT_LOST));
+    }
+
+    /**
+     * 用运行记录构造已取消的最终结果。
+     *
+     * @param record 运行记录，状态是已取消
+     * @return 最终结果
+     */
+    private RunOutcome cancelledOutcome(RunRecord record) {
+        return new RunOutcome(runId, sessionId, RunStatus.CANCELLED, FinishCause.CANCELLED, lastAssistantText,
+                record.usage());
     }
 
     /**

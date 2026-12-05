@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
@@ -18,6 +19,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
@@ -86,6 +89,15 @@ public final class ToolCatalog {
 
     /** 等待工具结果时线程被中断。 */
     private static final String INTERRUPTED = "等待工具结果时线程被中断";
+
+    /** 运行取消后工具结果被丢弃的说明。 */
+    private static final String CANCELLED_RESULT = "运行已取消，本次调用的结果已丢弃";
+
+    /** 检查取消令牌的间隔，纳秒。 */
+    private static final long CANCEL_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(100L);
+
+    /** 工具从未启动时使用的已完成退出信号。 */
+    private static final CompletionStage<Void> EXITED = CompletableFuture.completedFuture(null);
 
     /** 注册表，按登记顺序。 */
     private final Map<String, RegisteredTool> tools = new LinkedHashMap<>();
@@ -255,18 +267,32 @@ public final class ToolCatalog {
     }
 
     /**
-     * 执行一个已经准备好的调用。被拒绝的计划不能执行。
+     * 执行一个已经准备好的调用，不检查取消。被拒绝的计划不能执行。
      *
      * @param plan 准备好且没有被拒绝的计划
      * @return 调用结论
      * @throws IllegalStateException 计划已经被拒绝
      */
     public ToolInvocation execute(ToolCallPlan plan) {
+        return execute(plan, CancellationToken.none()).invocation();
+    }
+
+    /**
+     * 执行一个已经准备好的调用，等待结果期间轮询取消令牌。取消之后中断工具线程并立即返回，
+     * 结果丢弃；返回的退出信号供运行层判断工具是否在宽限时间内真正退出。
+     *
+     * @param plan 准备好且没有被拒绝的计划
+     * @param cancellation 取消令牌
+     * @return 调用结论与退出信号
+     * @throws IllegalStateException 计划已经被拒绝
+     */
+    public ToolExecution execute(ToolCallPlan plan, CancellationToken cancellation) {
         Objects.requireNonNull(plan, "工具调用计划不能为空");
+        Objects.requireNonNull(cancellation, "取消令牌不能为空");
         if (plan.rejection().isPresent()) {
             throw new IllegalStateException("被拒绝的调用不能执行：" + plan.toolName());
         }
-        return execute(plan.tool, plan.bound);
+        return execute(plan.tool, plan.bound, plan.toolName(), cancellation);
     }
 
     /**
@@ -317,33 +343,128 @@ public final class ToolCatalog {
     }
 
     /**
-     * 在工具线程上执行方法并规范化结果。
+     * 在工具线程上执行方法并规范化结果。等待期间按短间隔轮询取消令牌，取消后中断工具线程并立即返回。
      *
-     * @param tool  工具
-     * @param bound 方法实参
-     * @return 调用结论
+     * @param tool         工具
+     * @param bound        方法实参
+     * @param callId       调用标识
+     * @param cancellation 取消令牌
+     * @return 调用结论与退出信号
      */
-    private ToolInvocation execute(RegisteredTool tool, Object[] bound) {
+    private ToolExecution execute(RegisteredTool tool, Object[] bound, String callId,
+            CancellationToken cancellation) {
+        if (cancellation.isCancelled()) {
+            return new ToolExecution(ToolInvocation.cancelled(CANCELLED_RESULT), callId, EXITED);
+        }
+        StartGate gate = new StartGate();
+        CompletableFuture<Void> exit = new CompletableFuture<>();
         Future<Object> future;
         try {
-            future = executor.submit(() -> tool.invoke(bound));
+            future = executor.submit(() -> {
+                if (!gate.start()) {
+                    return null;
+                }
+                try {
+                    return tool.invoke(bound);
+                } finally {
+                    exit.complete(null);
+                }
+            });
         } catch (RejectedExecutionException exception) {
-            return ToolInvocation.failed(EXECUTOR_BUSY);
+            return new ToolExecution(ToolInvocation.failed(EXECUTOR_BUSY), callId, EXITED);
         }
         long timeoutMs = tool.timeoutMs() > 0
                 ? tool.timeoutMs() : Math.max(1L, defaultTimeout.toMillis());
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         try {
-            return normalize(future.get(timeoutMs, TimeUnit.MILLISECONDS));
-        } catch (TimeoutException exception) {
-            future.cancel(true);
-            return ToolInvocation.timedOut(TIMEOUT + timeoutMs + MILLIS);
+            while (true) {
+                if (cancellation.isCancelled()) {
+                    return cancel(future, gate, exit, callId);
+                }
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    future.cancel(true);
+                    return new ToolExecution(ToolInvocation.timedOut(TIMEOUT + timeoutMs + MILLIS), callId, exit);
+                }
+                try {
+                    Object result = future.get(Math.min(remaining, CANCEL_POLL_NANOS), TimeUnit.NANOSECONDS);
+                    if (cancellation.isCancelled()) {
+                        return cancel(future, gate, exit, callId);
+                    }
+                    return new ToolExecution(normalize(result), callId, EXITED);
+                } catch (TimeoutException exception) {
+                    // 还没到总超时，回去检查取消令牌。
+                }
+            }
         } catch (ExecutionException exception) {
+            if (cancellation.isCancelled()) {
+                return cancel(future, gate, exit, callId);
+            }
             LOGGER.warn("工具执行失败：" + tool.name(), exception.getCause());
-            return ToolInvocation.failed(RegisteredTool.failureDescription(exception.getCause()));
+            return new ToolExecution(ToolInvocation.failed(RegisteredTool.failureDescription(exception.getCause())),
+                    callId, EXITED);
         } catch (InterruptedException exception) {
             future.cancel(true);
             Thread.currentThread().interrupt();
             throw new IllegalStateException(INTERRUPTED, exception);
+        }
+    }
+
+    /**
+     * 取消一次正在执行的调用：中断工具线程，把结论改为已取消并丢弃真实结果。
+     * 工具还没开始执行时，它在启动闸门上看到取消，不会调用工具方法，退出信号立即完成。
+     *
+     * @param future 工具线程的凭据
+     * @param gate   启动闸门
+     * @param exit   工具方法真正退出时完成的信号
+     * @param callId 调用标识
+     * @return 已取消的执行结果
+     */
+    private static ToolExecution cancel(Future<Object> future, StartGate gate, CompletableFuture<Void> exit,
+            String callId) {
+        boolean skipped = gate.cancelBeforeStart();
+        future.cancel(true);
+        if (skipped) {
+            exit.complete(null);
+        }
+        return new ToolExecution(ToolInvocation.cancelled(CANCELLED_RESULT), callId, exit);
+    }
+
+    /**
+     * 工具线程的启动闸门：要么工具方法开始执行，要么取消先到、工具方法不再执行，两者互斥。
+     */
+    private static final class StartGate {
+
+        /** 工具方法是否已经开始执行。 */
+        private boolean started;
+
+        /** 取消是否在启动之前到达。 */
+        private boolean cancelledBeforeStart;
+
+        /**
+         * 尝试启动工具体。取消先到时返回 false，调用方不得再执行工具方法。
+         *
+         * @return 可以执行工具方法时为 true
+         */
+        synchronized boolean start() {
+            if (cancelledBeforeStart) {
+                return false;
+            }
+            started = true;
+            return true;
+        }
+
+        /**
+         * 在启动之前登记取消。工具已经开始执行时返回 false，由执行方自己完成退出信号。
+         *
+         * @return 取消先到、退出信号可以立即完成时为 true
+         */
+        synchronized boolean cancelBeforeStart() {
+            if (started) {
+                return false;
+            }
+            cancelledBeforeStart = true;
+            return true;
         }
     }
 

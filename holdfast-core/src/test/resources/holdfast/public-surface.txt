@@ -32,6 +32,7 @@ class io.github.ggbnffj.holdfast.ToolPermissionPolicy
 class io.github.ggbnffj.holdfast.UnknownOutcome
 
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
+class io.github.ggbnffj.holdfast.port.CancellationToken
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
 class io.github.ggbnffj.holdfast.port.Entry
 class io.github.ggbnffj.holdfast.port.EntryPayload
@@ -69,6 +70,9 @@ property holdfast.executor.max-concurrent-runs
 
 # 生成中文本的落库间隔：默认 1 秒，0 表示只推不存。
 property holdfast.progress.persist-interval
+
+# 取消之后等待在途工具退出的宽限时间：默认 5 秒，0 表示不等待。
+property holdfast.cancel.grace
 
 # 工具：单次调用超时默认 30 秒；结果落库内联上限默认 256 KB。
 property holdfast.tools.timeout

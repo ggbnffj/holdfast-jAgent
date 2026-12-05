@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast;
 
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunStatus;
 
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
@@ -23,6 +24,19 @@ public interface RunHandle {
      * @return 运行标识
      */
     RunId runId();
+
+    /**
+     * 取消这次运行：登记取消请求并立即返回当前状态。
+     *
+     * 取消事实按运行标识匹配，不影响同一会话里其他排队中的运行。首次登记生效，之后都是空操作；
+     * 排队中的运行直接进入已取消，运行中的运行在安全点停止派发与输出，并在宽限时间内等在途工具退出。
+     * 重复取消返回当前状态，不报错。
+     *
+     * @param reason 取消原因，供诊断与遥测使用；不能为空，没有原因时传空串
+     * @return 调用返回时的运行状态
+     * @throws java.util.NoSuchElementException 运行记录不存在
+     */
+    RunStatus cancel(String reason);
 
     /**
      * 事件流。运行进入终态后流正常结束。订阅者的回调在内核的事件分发线程上执行，不在运行线程上；

@@ -1,0 +1,80 @@
+package io.github.ggbnffj.holdfast.internal.runtime;
+
+import io.github.ggbnffj.holdfast.port.RunId;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+
+/**
+ * 运行遥测的日志实现：每条事件写一行结构化日志。
+ *
+ * 职责说明：
+ * 一期的默认实现。取消协议的三个时刻与遗留调用都记下运行标识、时刻与数量，排查清理慢的问题时据此定位。
+ * 只记元数据，不记对话正文。
+ *
+ * 约束说明：
+ * 属于内核内部，不在公开面上。日志写入在运行线程上同步完成，只写少量字段。
+ *
+ * @author liushuo
+ * @date 2026/12/06
+ */
+final class LoggingRunTelemetry implements RunTelemetry {
+
+    /** 遥测日志记录器。 */
+    private static final Logger LOGGER = LoggerFactory.getLogger("holdfast.run.telemetry");
+
+    /**
+     * 创建日志遥测。
+     */
+    LoggingRunTelemetry() {
+    }
+
+    /**
+     * 取消受理。接口说明见运行遥测。
+     *
+     * @param runId  运行标识
+     * @param at     受理时刻
+     * @param reason 取消原因
+     */
+    @Override
+    public void cancelAccepted(RunId runId, Instant at, String reason) {
+        LOGGER.info("run.cancel.accepted runId={} at={} reason={}", runId.value(), at, reason);
+    }
+
+    /**
+     * 停止输出。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     * @param at    停止时刻
+     */
+    @Override
+    public void outputStopped(RunId runId, Instant at) {
+        LOGGER.info("run.cancel.output-stopped runId={} at={}", runId.value(), at);
+    }
+
+    /**
+     * 后台清理完成。接口说明见运行遥测。
+     *
+     * @param runId     运行标识
+     * @param at        清理完成时刻
+     * @param leftovers 遗留工具数
+     */
+    @Override
+    public void cleanupCompleted(RunId runId, Instant at, int leftovers) {
+        LOGGER.info("run.cancel.cleanup-completed runId={} at={} leftovers={}", runId.value(), at, leftovers);
+    }
+
+    /**
+     * 遗留调用。接口说明见运行遥测。
+     *
+     * @param runId         运行标识
+     * @param callId        调用标识
+     * @param elapsedMillis 已等待毫秒数
+     */
+    @Override
+    public void toolLeftBehind(RunId runId, String callId, long elapsedMillis) {
+        LOGGER.warn("run.cancel.tool-left-behind runId={} callId={} elapsedMillis={}", runId.value(), callId,
+                elapsedMillis);
+    }
+}

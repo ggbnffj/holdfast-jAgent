@@ -114,6 +114,15 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 读台账失败。 */
     private static final String READ_TOOL_CALLS_FAILED = "读取工具台账失败";
 
+    /** 登记取消请求失败。 */
+    private static final String REQUEST_CANCEL_FAILED = "登记取消请求失败";
+
+    /** 读取消请求失败。 */
+    private static final String READ_CANCEL_FAILED = "读取取消请求失败";
+
+    /** 取消排队中的运行失败。 */
+    private static final String CANCEL_QUEUED_FAILED = "取消排队中的运行失败";
+
     /** 回滚失败。 */
     private static final String ROLLBACK_FAILED = "回滚失败";
 
@@ -276,7 +285,10 @@ public final class JdbcExecutionStore implements ExecutionStore {
                     return false;
                 }
                 for (Write write : writes) {
-                    apply(connection, sessionId, runId, token, write);
+                    if (!apply(connection, sessionId, runId, token, write)) {
+                        connection.rollback();
+                        return false;
+                    }
                 }
                 connection.commit();
                 return true;
@@ -390,6 +402,144 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 登记取消请求：未结束且还没有登记过时才写入。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean requestCancel(RunId runId, Instant at) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        String sql = "UPDATE " + runTable + " SET cancel_requested_at = ? WHERE id = ?"
+                + " AND cancel_requested_at IS NULL AND status NOT IN (?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, local(at));
+            statement.setLong(2, id);
+            statement.setString(3, RunStatus.COMPLETED.name());
+            statement.setString(4, RunStatus.FAILED.name());
+            statement.setString(5, RunStatus.CANCELLED.name());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(REQUEST_CANCEL_FAILED, exception);
+        }
+    }
+
+    /**
+     * 运行上是否已经登记取消请求。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelRequested(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        String sql = "SELECT 1 FROM " + runTable + " WHERE id = ? AND cancel_requested_at IS NOT NULL";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_CANCEL_FAILED, exception);
+        }
+    }
+
+    /**
+     * 取消一个排队中的运行：锁住运行行，确认仍在排队且已经登记取消请求，并确认这次运行没有握着会话执行权。
+     * 接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelQueued(RunId runId, Instant finishedAt) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Long sessionId = queuedSessionForUpdate(connection, id);
+                if (sessionId == null) {
+                    connection.rollback();
+                    return false;
+                }
+                if (executionRightHeld(connection, sessionId, id)) {
+                    connection.rollback();
+                    return false;
+                }
+                String sql = "UPDATE " + runTable
+                        + " SET status = ?, finish_cause = ?, finished_at = ? WHERE id = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, RunStatus.CANCELLED.name());
+                    statement.setString(2, FinishCause.CANCELLED.name());
+                    statement.setObject(3, local(finishedAt));
+                    statement.setLong(4, id);
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                throw new IllegalStateException(CANCEL_QUEUED_FAILED, exception);
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(CANCEL_QUEUED_FAILED, exception);
+        }
+    }
+
+    /**
+     * 锁住一条排队中的运行行，返回它所属的会话；运行不在排队、没有取消请求或不存在时返回空。
+     *
+     * @param connection 事务连接
+     * @param runId      运行主键
+     * @return 会话主键，不可取消时为空
+     * @throws SQLException 执行失败
+     */
+    private Long queuedSessionForUpdate(Connection connection, long runId) throws SQLException {
+        String sql = "SELECT session_id, status, cancel_requested_at FROM " + runTable + " WHERE id = ? FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                if (!RunStatus.QUEUED.name().equals(result.getString("status"))
+                        || result.getObject("cancel_requested_at") == null) {
+                    return null;
+                }
+                return result.getLong("session_id");
+            }
+        }
+    }
+
+    /**
+     * 这次运行是否握着会话执行权：会话行上的当前运行就是它，且租约未过期。
+     *
+     * @param connection 事务连接
+     * @param sessionId  会话主键
+     * @param runId      运行主键
+     * @return 握着执行权时为 true
+     * @throws SQLException 执行失败
+     */
+    private boolean executionRightHeld(Connection connection, long sessionId, long runId) throws SQLException {
+        String sql = "SELECT 1 FROM " + sessionTable + " WHERE id = ? AND active_run_id = ? AND lease_until >= "
+                + dialect.now();
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, sessionId);
+            statement.setLong(2, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    /**
      * 增量读取条目：顺序号大于 afterSeq 的全部条目，按顺序号升序。
      *
      * @param sessionId 会话标识
@@ -475,7 +625,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
      * @param write      写入
      * @throws SQLException 执行失败
      */
-    private void apply(Connection connection, SessionId sessionId, RunId runId, HolderToken token, Write write)
+    private boolean apply(Connection connection, SessionId sessionId, RunId runId, HolderToken token, Write write)
             throws SQLException {
         if (write instanceof AppendEntry append) {
             Entry entry = append.entry();
@@ -494,7 +644,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             if (!run.runId().equals(runId) || !run.sessionId().equals(sessionId)) {
                 throw new IllegalArgumentException("运行记录不属于本次提交的会话或运行");
             }
-            update(connection, run);
+            return update(connection, run);
         } else if (write instanceof ReleaseExecutionRight) {
             release(connection, sessionId, runId, token);
         } else if (write instanceof UpdateProgress update) {
@@ -502,6 +652,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         } else {
             throw new IllegalArgumentException("不认识的写入类型：" + write.getClass().getName());
         }
+        return true;
     }
 
     /**
@@ -648,15 +799,16 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 更新运行记录。
+     * 更新运行记录。运行已经进入终态时不更新，返回 false 让整批提交回滚。
      *
      * @param connection 提交用的连接
      * @param run        新的运行记录
+     * @return 更新了一行时为 true
      * @throws SQLException 执行失败
      */
-    private void update(Connection connection, RunRecord run) throws SQLException {
+    private boolean update(Connection connection, RunRecord run) throws SQLException {
         String sql = "UPDATE " + runTable + " SET status = ?, finish_cause = ?, turn_count = ?, token_in = ?,"
-                + " token_out = ?, finished_at = ? WHERE id = ?";
+                + " token_out = ?, finished_at = ? WHERE id = ? AND status NOT IN (?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, run.status().name());
             statement.setString(2, run.finishCause() == null ? null : run.finishCause().name());
@@ -665,7 +817,10 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setInt(5, run.usage().outputTokens());
             statement.setObject(6, run.finishedAt() == null ? null : local(run.finishedAt()));
             statement.setLong(7, requiredId(run.runId()));
-            statement.executeUpdate();
+            statement.setString(8, RunStatus.COMPLETED.name());
+            statement.setString(9, RunStatus.FAILED.name());
+            statement.setString(10, RunStatus.CANCELLED.name());
+            return statement.executeUpdate() == 1;
         }
     }
 

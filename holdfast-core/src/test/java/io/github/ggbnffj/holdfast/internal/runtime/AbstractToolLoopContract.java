@@ -96,6 +96,8 @@ public abstract class AbstractToolLoopContract {
     private static final int LONG_RESULT = 200;
     private static final int ONE_CALL_COMMITS = 5;
     private static final int TWO_CALL_COMMITS = 6;
+    private static final String CANCEL_REASON = "用户取消";
+    private static final String CANCELLED_CONTENT = "运行已取消，本次调用没有返回结果";
 
     protected final VirtualClock clock = new VirtualClock();
     protected final ManualExecutor executor = new ManualExecutor();
@@ -144,7 +146,8 @@ public abstract class AbstractToolLoopContract {
                 .key(AGENT_KEY)
                 .systemPrompt(SYSTEM_PROMPT)
                 .modelChannel(CHANNEL)
-                .tools("context", "echo", "fail", "slow", "longResult", "write", "writeFree")
+                .tools("context", "echo", "fail", "slow", "longResult", "write", "writeFree", "hook", "graceful",
+                        "stubborn")
                 .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
                 .build();
         kernel = kernel(Duration.ofSeconds(30), DEFAULT_RESULT_BYTES);
@@ -189,7 +192,8 @@ public abstract class AbstractToolLoopContract {
         assertThat(model.requests()).hasSize(2);
         ModelRequest second = model.requests().get(1);
         assertThat(second.tools()).extracting(ToolSpec::name)
-                .containsExactly("context", "echo", "fail", "longResult", "slow", "write", "writeFree");
+                .containsExactly("context", "echo", "fail", "graceful", "hook", "longResult", "slow", "stubborn",
+                        "write", "writeFree");
         assertThat(second.tools()).filteredOn(spec -> spec.name().equals("echo")).singleElement()
                 .satisfies(spec -> assertThat(spec.parametersJson()).isEqualTo(
                         "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"文本\"}},"
@@ -540,6 +544,67 @@ public abstract class AbstractToolLoopContract {
         assertThat(seenArguments.get()).isEqualTo(ARGUMENTS);
         assertThat(model.requests().get(1).messages().stream().map(ModelMessage::content))
                 .anyMatch(content -> content.contains("权限策略"));
+    }
+
+    @Test
+    void shouldStopACancelledRunAndPairTheInterruptedToolCall() {
+        model.willCallTools(List.of(call("c1", "graceful", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+        fakeTools.onGraceful(() -> handle.cancel(CANCEL_REASON));
+        EventCollector events = EventCollector.subscribe(handle.events());
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.CANCELLED);
+        List<Entry> entries = session.entries(FROM_START);
+        EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
+                TOOL_CALL, TOOL_RESULT, RUN_FINISHED);
+        assertThat(toolResult(session, 0)).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.CANCELLED,
+                CANCELLED_CONTENT, false));
+        assertThat(fakeTools.calls()).isEqualTo(1);
+        assertThat(model.requests()).as("取消后不再调用模型").hasSize(1);
+        assertThat(store.run(handle.runId()).orElseThrow().status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(store.cancelRequested(handle.runId())).isTrue();
+        assertThat(events.awaitTerminated(WAIT)).isTrue();
+        assertThat(events.typeNames()).contains("RunFinishing", "RunCancelled");
+        AgentEvent.ToolCompleted completed = (AgentEvent.ToolCompleted) events.events().stream()
+                .filter(event -> event instanceof AgentEvent.ToolCompleted).findFirst().orElseThrow();
+        assertThat(completed.callId()).isEqualTo("c1");
+        assertThat(completed.status()).isEqualTo(ToolStatus.CANCELLED);
+    }
+
+    @Test
+    void shouldCancelOnlyTheQueuedRunAndLeaveTheRunningOneAlone() {
+        model.willCallTools(List.of(call("c1", "hook", ARGUMENTS)), FIRST_USAGE);
+        model.willReply("一答", SECOND_USAGE);
+        model.willReply("二答", SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle first = session.send(Message.of("一"));
+        RunHandle second = session.send(Message.of("二"));
+        EventCollector secondEvents = EventCollector.subscribe(second.events());
+        fakeTools.onHook(() -> second.cancel(CANCEL_REASON));
+
+        RunOutcome firstOutcome = finished(first);
+        RunOutcome secondOutcome = finished(second);
+
+        assertThat(firstOutcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(firstOutcome.cause()).isEqualTo(FinishCause.GOAL_REACHED);
+        assertThat(firstOutcome.text()).isEqualTo("一答");
+        assertThat(secondOutcome.status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(secondOutcome.cause()).isEqualTo(FinishCause.CANCELLED);
+        assertThat(fakeTools.calls()).isEqualTo(1);
+        assertThat(model.requests()).as("排在后面的运行没有调用模型").hasSize(2);
+        List<Entry> entries = session.entries(FROM_START);
+        EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
+                TOOL_CALL, TOOL_RESULT, MESSAGE_ASSISTANT, RUN_FINISHED);
+        assertThat(entries).allMatch(entry -> entry.runId().equals(first.runId()));
+        assertThat(store.run(second.runId()).orElseThrow().status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(secondEvents.awaitTerminated(WAIT)).isTrue();
+        assertThat(secondEvents.typeNames()).contains("RunFinishing", "RunCancelled");
+        assertThat(second.cancel("再次取消")).as("重复取消返回当前状态").isEqualTo(RunStatus.CANCELLED);
     }
 
     private RunOutcome finished(RunHandle handle) {

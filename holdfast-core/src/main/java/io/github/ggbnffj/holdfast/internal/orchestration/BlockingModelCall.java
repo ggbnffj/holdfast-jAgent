@@ -52,6 +52,12 @@ final class BlockingModelCall {
     /** 订阅者放在队列末尾的记号，表示模型流已经正常结束。 */
     private static final Object END_OF_STREAM = new Object();
 
+    /** 等待模型输出时发现取消的记号。 */
+    private static final Object CANCELLED = new Object();
+
+    /** 检查取消令牌的间隔，毫秒。模型没有输出时也至少这么久醒一次。 */
+    private static final long CANCEL_POLL_MILLIS = 100L;
+
     /**
      * 工具类，不允许实例化。
      */
@@ -68,9 +74,13 @@ final class BlockingModelCall {
      * @throws IllegalStateException 等待期间线程被中断
      */
     static TurnResult call(ModelPort model, ModelRequest request, ModelStreamObserver observer) {
+        if (observer.cancelled()) {
+            return new TurnResult.Cancelled();
+        }
         BlockingQueue<Object> signals = new LinkedBlockingQueue<>();
+        ChunkSubscriber subscriber = new ChunkSubscriber(signals);
         try {
-            model.stream(request).subscribe(new ChunkSubscriber(signals));
+            model.stream(request).subscribe(subscriber);
         } catch (RuntimeException exception) {
             return unclassified(exception);
         }
@@ -78,6 +88,10 @@ final class BlockingModelCall {
         List<ToolCall> toolCalls = new ArrayList<>(TOOL_CALL_CAPACITY);
         while (true) {
             Object signal = await(signals, observer);
+            if (signal == CANCELLED) {
+                subscriber.cancel();
+                return new TurnResult.Cancelled();
+            }
             if (signal == null) {
                 observer.onIdle();
                 continue;
@@ -102,17 +116,34 @@ final class BlockingModelCall {
     }
 
     /**
-     * 取走下一个信号；观察者给了空闲周期时最多等这么久，超时返回空。
+     * 取走下一个信号；观察者给了空闲周期时最多等这么久，超时返回空。等待期间至少每 100 毫秒检查一次取消令牌。
      *
      * @param signals  订阅者转交片段与终止信号的队列
      * @param observer 实时增量与空闲时刻的观察者
-     * @return 片段、错误或流结束的记号；空闲超时时为空
+     * @return 片段、错误、流结束或取消的记号；空闲超时时为空
      * @throws IllegalStateException 等待期间线程被中断
      */
     private static Object await(BlockingQueue<Object> signals, ModelStreamObserver observer) {
         try {
             long idle = observer.idleMillis();
-            return idle <= 0 ? signals.take() : signals.poll(idle, TimeUnit.MILLISECONDS);
+            long idleDeadline = idle <= 0 ? 0L : System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(idle);
+            while (true) {
+                long wait = CANCEL_POLL_MILLIS;
+                if (idle > 0) {
+                    long remaining = TimeUnit.NANOSECONDS.toMillis(idleDeadline - System.nanoTime());
+                    wait = Math.max(1L, Math.min(CANCEL_POLL_MILLIS, remaining));
+                }
+                Object signal = signals.poll(wait, TimeUnit.MILLISECONDS);
+                if (signal != null) {
+                    return signal;
+                }
+                if (observer.cancelled()) {
+                    return CANCELLED;
+                }
+                if (idle > 0 && System.nanoTime() >= idleDeadline) {
+                    return null;
+                }
+            }
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(INTERRUPTED, exception);
@@ -138,6 +169,9 @@ final class BlockingModelCall {
         /** 接收片段与终止信号的队列。 */
         private final BlockingQueue<Object> signals;
 
+        /** 订阅凭证，取消时用它告诉适配器不再需要输出。 */
+        private volatile Flow.Subscription subscription;
+
         /**
          * 用接收信号的队列构造。
          *
@@ -154,7 +188,18 @@ final class BlockingModelCall {
          */
         @Override
         public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
             subscription.request(Long.MAX_VALUE);
+        }
+
+        /**
+         * 告诉适配器不再需要输出。订阅还没建立时什么也不做。
+         */
+        void cancel() {
+            Flow.Subscription current = subscription;
+            if (current != null) {
+                current.cancel();
+            }
         }
 
         /**

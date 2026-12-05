@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast;
 
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
@@ -132,6 +133,25 @@ public sealed interface AgentEvent {
     }
 
     /**
+     * 结果已定，进入收尾中：不再派发新工作，等在途工具退出。不属于持久事件，持久事实写在结束条目里。
+     *
+     * @param sessionId 会话标识
+     * @param runId     运行标识
+     * @param cause     结束原因
+     */
+    record RunFinishing(SessionId sessionId, RunId runId, FinishCause cause) implements AgentEvent {
+
+        /**
+         * 校验各组成部分存在。
+         */
+        public RunFinishing {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(cause, "结束原因不能为空");
+        }
+    }
+
+    /**
      * 运行以完成结束。对应 run.finished 条目。
      *
      * @param sessionId 会话标识
@@ -151,5 +171,25 @@ public sealed interface AgentEvent {
      * @param outcome   最终结果
      */
     record RunFailed(SessionId sessionId, long seq, RunId runId, RunOutcome outcome) implements Persistent {
+    }
+
+    /**
+     * 运行以取消结束。不属于持久事件：运行中的取消由持有者写 run.finished 条目，
+     * 排队中的取消没有持有者，只改运行状态行。
+     *
+     * @param sessionId 会话标识
+     * @param runId     运行标识
+     * @param outcome   最终结果
+     */
+    record RunCancelled(SessionId sessionId, RunId runId, RunOutcome outcome) implements AgentEvent {
+
+        /**
+         * 校验各组成部分存在。
+         */
+        public RunCancelled {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(outcome, "最终结果不能为空");
+        }
     }
 }

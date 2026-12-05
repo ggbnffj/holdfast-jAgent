@@ -4,17 +4,19 @@ import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunStatus;
 
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
+import java.util.function.Function;
 
 /**
  * 运行句柄的默认实现：绑着一个运行的标识与它的两路信号。
  *
  * 职责说明：
- * 句柄是值对象，不持有内核，也不驱动执行。事件流与最终结果都来自受理时创建的信号，
- * 所以句柄可以先于运行开始就交到调用方手里。
+ * 句柄不持有内核，也不驱动执行。事件流与最终结果都来自受理时创建的信号，
+ * 取消只经一个回调转给内核，所以句柄可以先于运行开始就交到调用方手里。
  *
  * @author liushuo
  * @date 2026/12/05
@@ -27,15 +29,20 @@ final class DefaultRunHandle implements RunHandle {
     /** 这个运行的事件流与最终结果。 */
     private final RunSignals signals;
 
+    /** 取消回调，把原因转给内核。 */
+    private final Function<String, RunStatus> cancelAction;
+
     /**
-     * 用运行标识与它的信号构造。
+     * 用运行标识、信号与取消回调构造。
      *
-     * @param runId   运行标识
-     * @param signals 事件流与最终结果
+     * @param runId        运行标识
+     * @param signals      事件流与最终结果
+     * @param cancelAction 取消回调
      */
-    DefaultRunHandle(RunId runId, RunSignals signals) {
+    DefaultRunHandle(RunId runId, RunSignals signals, Function<String, RunStatus> cancelAction) {
         this.runId = Objects.requireNonNull(runId, "运行标识不能为空");
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
+        this.cancelAction = Objects.requireNonNull(cancelAction, "取消回调不能为空");
     }
 
     /**
@@ -46,6 +53,18 @@ final class DefaultRunHandle implements RunHandle {
     @Override
     public RunId runId() {
         return runId;
+    }
+
+    /**
+     * 取消这次运行。接口说明见运行句柄。
+     *
+     * @param reason 取消原因
+     * @return 调用返回时的运行状态
+     */
+    @Override
+    public RunStatus cancel(String reason) {
+        Objects.requireNonNull(reason, "取消原因不能为空");
+        return cancelAction.apply(reason);
     }
 
     /**

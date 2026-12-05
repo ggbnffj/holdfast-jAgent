@@ -98,6 +98,34 @@ public interface ExecutionStore {
     Optional<RunRecord> nextQueuedRun(SessionId sessionId);
 
     /**
+     * 登记取消请求：在运行行上写取消受理时刻。一次带条件更新，只有运行未结束且还没有取消请求时生效，
+     * 之后重复调用都是空操作。
+     *
+     * @param runId 运行标识
+     * @param at    取消受理时刻
+     * @return 本次调用首次登记成功时为 true；已经登记过、运行已结束或运行不存在时为 false
+     */
+    boolean requestCancel(RunId runId, Instant at);
+
+    /**
+     * 运行上是否已经登记取消请求。持有者在安全点读它，跨实例广播丢失时最晚在下一次检查发现。
+     *
+     * @param runId 运行标识
+     * @return 已经登记取消请求时为 true
+     */
+    boolean cancelRequested(RunId runId);
+
+    /**
+     * 取消一个排队中的运行：直接进入已取消并写终态。只有运行仍在排队、已经登记取消请求，
+     * 并且没有持有者握着这次运行的执行权时才生效。持有者已经获权时返回 false，由持有者在安全点收尾。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时刻
+     * @return 本次调用把运行推进到已取消时为 true
+     */
+    boolean cancelQueued(RunId runId, Instant finishedAt);
+
+    /**
      * 增量读取条目：顺序号大于 afterSeq 的全部条目，按顺序号升序。
      *
      * @param sessionId 会话标识
@@ -205,7 +233,8 @@ public interface ExecutionStore {
     }
 
     /**
-     * 更新运行记录的状态行。
+     * 更新运行记录的状态行。运行已经进入终态时更新不生效，整批提交返回 false：
+     * 排队中的运行可能已被取消，持有人在开场提交里不能把终态覆盖回运行中。
      *
      * @param run 新的运行记录
      */

@@ -16,7 +16,7 @@ import java.util.List;
  * @author liushuo
  * @date 2026/12/05
  */
-public sealed interface TurnResult permits TurnResult.Replied, TurnResult.Failed {
+public sealed interface TurnResult permits TurnResult.Replied, TurnResult.Failed, TurnResult.Cancelled {
 
     /**
      * 模型给了回复，可以带工具调用。
@@ -54,5 +54,14 @@ public sealed interface TurnResult permits TurnResult.Replied, TurnResult.Failed
      * @param detail   说明，供日志与排查使用
      */
     record Failed(ModelErrorCategory category, String detail) implements TurnResult {
+    }
+
+    /**
+     * 等待模型输出期间运行被取消，这个回合没有结论。
+     *
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    record Cancelled() implements TurnResult {
     }
 }
