@@ -1,0 +1,28 @@
+# 构建产物
+target/
+build/
+out/
+*.class
+*.jar
+*.war
+
+# 依赖
+node_modules/
+
+# IDE
+.idea/
+*.iml
+
+# 环境变量与本地密钥
+.env
+.env.*
+!.env.example
+
+# 日志
+*.log
+logs/
+
+# 操作系统
+.DS_Store
+Thumbs.db
+Desktop.ini
