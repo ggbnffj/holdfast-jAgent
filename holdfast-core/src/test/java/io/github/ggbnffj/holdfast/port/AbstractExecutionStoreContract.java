@@ -63,6 +63,9 @@ public abstract class AbstractExecutionStoreContract {
     private static final String CALL_TWO = "c2";
     private static final String TOOL_NAME = "lookup";
     private static final long DURATION_MILLIS = 42L;
+    private static final int QUEUE_LIMIT = 8;
+    private static final int ONE_QUEUE_SLOT = 1;
+    private static final String OTHER_INPUT = "另一句";
 
     /**
      * 提供一个空的存储。
@@ -103,7 +106,7 @@ public abstract class AbstractExecutionStoreContract {
      */
     protected final RunRecord admit(SessionId sessionId) {
         RunDraft draft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
-        return store().admitRun(sessionId, draft);
+        return store().admitRun(sessionId, draft, QUEUE_LIMIT).run();
     }
 
     /**
@@ -157,19 +160,166 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
-    void shouldEnforceTheIdempotencyKeyUniqueness() {
+    void shouldReturnTheExistingRunForTheSameKeyAndContent() {
         SessionRecord session = newSession();
         RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
-        store().admitRun(session.sessionId(), keyed);
 
-        assertThatThrownBy(() -> store().admitRun(session.sessionId(), keyed))
-                .isInstanceOf(IllegalStateException.class);
+        AdmissionResult first = store().admitRun(session.sessionId(), keyed, QUEUE_LIMIT);
+        AdmissionResult second = store().admitRun(session.sessionId(), keyed, QUEUE_LIMIT);
 
-        RunDraft otherCaller = new RunDraft("bob", REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        assertThat(first.status()).isEqualTo(AdmissionResult.Status.CREATED);
+        assertThat(second.status()).isEqualTo(AdmissionResult.Status.EXISTING);
+        assertThat(second.run()).isEqualTo(first.run());
+        assertThat(store().nextQueuedRun(session.sessionId())).contains(first.run());
+    }
+
+    @Test
+    void shouldRejectTheSameKeyWithDifferentContent() {
+        SessionRecord session = newSession();
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        AdmissionResult first = store().admitRun(session.sessionId(), keyed, QUEUE_LIMIT);
+
+        RunDraft differentInput = new RunDraft(CALLER, REQUEST_ID, CONFIG, OTHER_INPUT, Instant.EPOCH);
+        AdmissionResult conflict = store().admitRun(session.sessionId(), differentInput, QUEUE_LIMIT);
+
+        assertThat(conflict.status()).isEqualTo(AdmissionResult.Status.CONFLICT);
+        assertThat(conflict.run()).isEqualTo(first.run());
+    }
+
+    @Test
+    void shouldReturnTheExistingRunForTheSameKeyUsedInAnotherSession() {
+        SessionRecord first = newSession();
+        SessionRecord second = newSession();
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        AdmissionResult created = store().admitRun(first.sessionId(), keyed, QUEUE_LIMIT);
+
+        AdmissionResult existing = store().admitRun(second.sessionId(), keyed, QUEUE_LIMIT);
+
+        assertThat(existing.status()).isEqualTo(AdmissionResult.Status.EXISTING);
+        assertThat(existing.run()).isEqualTo(created.run());
+    }
+
+    @Test
+    void shouldRejectTheSameKeyUsedInAnotherSessionWithDifferentContent() {
+        SessionRecord first = newSession();
+        SessionRecord second = newSession();
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        AdmissionResult created = store().admitRun(first.sessionId(), keyed, QUEUE_LIMIT);
+
+        RunDraft different = new RunDraft(CALLER, REQUEST_ID, CONFIG, OTHER_INPUT, Instant.EPOCH);
+        AdmissionResult conflict = store().admitRun(second.sessionId(), different, QUEUE_LIMIT);
+
+        assertThat(conflict.status()).isEqualTo(AdmissionResult.Status.CONFLICT);
+        assertThat(conflict.run()).isEqualTo(created.run());
+    }
+
+    @Test
+    void shouldFindTheRunByItsIdempotencyKey() {
+        SessionRecord session = newSession();
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        AdmissionResult created = store().admitRun(session.sessionId(), keyed, QUEUE_LIMIT);
+
+        assertThat(store().findRun(IdempotencyKey.of(CALLER, REQUEST_ID))).contains(created.run());
+        assertThat(store().findRun(IdempotencyKey.of(CALLER, "other"))).isEmpty();
+    }
+
+    @Test
+    void shouldReportTheCurrentQueuePosition() {
+        SessionRecord session = newSession();
+        RunRecord first = admit(session.sessionId());
+        RunRecord second = admit(session.sessionId());
+
+        assertThat(store().queuedPosition(first.runId())).isZero();
+        assertThat(store().queuedPosition(second.runId())).isEqualTo(1);
+        assertThat(store().queuedPosition(new RunId("unknown"))).isZero();
+    }
+
+    @Test
+    void shouldGrantTheExecutionRightOnlyToTheOldestQueuedRun() {
+        SessionRecord session = newSession();
+        RunRecord first = admit(session.sessionId());
+        RunRecord second = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+
+        assertThat(store().acquire(session.sessionId(), second.runId(), token, LEASE)).isFalse();
+        assertThat(store().acquire(session.sessionId(), first.runId(), token, LEASE)).isTrue();
+    }
+
+    @Test
+    void shouldNotDeduplicateWithoutARequestIdentifier() {
+        SessionRecord session = newSession();
         RunDraft noKey = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
-        assertThat(store().admitRun(session.sessionId(), otherCaller)).isNotNull();
-        assertThat(store().admitRun(session.sessionId(), noKey)).isNotNull();
-        assertThat(store().admitRun(session.sessionId(), noKey)).as("不带请求标识等于不去重").isNotNull();
+
+        AdmissionResult first = store().admitRun(session.sessionId(), noKey, QUEUE_LIMIT);
+        AdmissionResult second = store().admitRun(session.sessionId(), noKey, QUEUE_LIMIT);
+
+        assertThat(first.status()).isEqualTo(AdmissionResult.Status.CREATED);
+        assertThat(second.status()).isEqualTo(AdmissionResult.Status.CREATED);
+        assertThat(second.run().runId()).isNotEqualTo(first.run().runId());
+    }
+
+    @Test
+    void shouldRejectNewRunsWhenTheSessionQueueIsFull() {
+        SessionRecord session = newSession();
+        RunDraft firstDraft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+        store().admitRun(session.sessionId(), firstDraft, ONE_QUEUE_SLOT);
+
+        RunDraft secondDraft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+        AdmissionResult full = store().admitRun(session.sessionId(), secondDraft, ONE_QUEUE_SLOT);
+
+        assertThat(full.status()).isEqualTo(AdmissionResult.Status.QUEUE_FULL);
+        RunDraft keyed = new RunDraft(CALLER, REQUEST_ID, CONFIG, INPUT, Instant.EPOCH);
+        store().admitRun(session.sessionId(), keyed, QUEUE_LIMIT);
+        assertThat(store().admitRun(session.sessionId(), keyed, 0).status())
+                .as("命中幂等键不受队列上限影响").isEqualTo(AdmissionResult.Status.EXISTING);
+    }
+
+    @Test
+    void shouldAllowAnIdleSessionWithAZeroQueueLimit() {
+        SessionRecord session = newSession();
+        RunDraft draft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+
+        AdmissionResult created = store().admitRun(session.sessionId(), draft, 0);
+
+        assertThat(created.status()).isEqualTo(AdmissionResult.Status.CREATED);
+        assertThat(created.queuePosition()).isZero();
+        assertThat(store().admitRun(session.sessionId(), draft, 0).status())
+                .as("第一个已经排队，第二个没有位置").isEqualTo(AdmissionResult.Status.QUEUE_FULL);
+    }
+
+    @Test
+    void shouldReportTheQueuePositionAtAdmission() {
+        SessionRecord session = newSession();
+        RunDraft draft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH);
+
+        assertThat(store().admitRun(session.sessionId(), draft, QUEUE_LIMIT).queuePosition()).isZero();
+        assertThat(store().admitRun(session.sessionId(), draft, QUEUE_LIMIT).queuePosition()).isEqualTo(1);
+        assertThat(store().admitRun(session.sessionId(), draft, QUEUE_LIMIT).queuePosition()).isEqualTo(2);
+
+        SessionRecord busy = newSession();
+        RunRecord running = admit(busy.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(busy.sessionId(), running.runId(), token, LEASE);
+        RunRecord runningRecord = new RunRecord(running.runId(), running.sessionId(), RunStatus.RUNNING,
+                running.callerRef(), running.requestId(), running.configHash(), running.input(), null,
+                running.turnCount(), running.usage(), running.createdAt(), null);
+        store().commit(busy.sessionId(), running.runId(), token, LEASE,
+                List.of(new UpdateRun(runningRecord)));
+        assertThat(store().admitRun(busy.sessionId(), draft, QUEUE_LIMIT).queuePosition())
+                .as("正在运行的运行不算排队").isZero();
+    }
+
+    @Test
+    void shouldListQueuedRunsInAdmissionOrder() {
+        SessionRecord session = newSession();
+        RunRecord first = admit(session.sessionId());
+        RunRecord second = admit(session.sessionId());
+
+        assertThat(store().queuedRuns(ONE_QUEUE_SLOT)).extracting(RunRecord::runId)
+                .containsExactly(first.runId());
+        assertThat(store().queuedRuns(QUEUE_LIMIT)).extracting(RunRecord::runId)
+                .containsExactly(first.runId(), second.runId());
+        assertThatThrownBy(() -> store().queuedRuns(0)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -547,8 +697,11 @@ public abstract class AbstractExecutionStoreContract {
         HolderToken mine = HolderToken.issue();
         store().acquire(session.sessionId(), first.runId(), mine, LEASE);
         ToolLedgerRecord firstLedger = ledger(first, CALL_ONE, RiskLevel.READ_ONLY, true);
+        RunRecord running = new RunRecord(first.runId(), first.sessionId(), RunStatus.RUNNING, first.callerRef(),
+                first.requestId(), first.configHash(), first.input(), null, first.turnCount(), first.usage(),
+                first.createdAt(), null);
         store().commit(session.sessionId(), first.runId(), mine, LEASE,
-                List.of(new AppendToolLedger(firstLedger)));
+                List.of(new AppendToolLedger(firstLedger), new UpdateRun(running)));
         store().commit(session.sessionId(), first.runId(), mine, LEASE, List.of(new ReleaseExecutionRight()));
 
         store().acquire(session.sessionId(), second.runId(), mine, LEASE);

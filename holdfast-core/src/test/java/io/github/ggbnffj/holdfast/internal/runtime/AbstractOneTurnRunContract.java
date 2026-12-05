@@ -147,6 +147,7 @@ public abstract class AbstractOneTurnRunContract {
                 .executionStore(decorated)
                 .clock(clock)
                 .executor(executor)
+                .scanInterval(Duration.ZERO)
                 .model(CHANNEL, model)
                 .agent(definition)
                 .build();

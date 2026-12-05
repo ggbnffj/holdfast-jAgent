@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.internal.port;
 
+import io.github.ggbnffj.holdfast.port.AdmissionResult;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
@@ -139,18 +140,34 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 受理一个运行：分配标识，写入排队中的运行记录。接口说明见执行存储端口。
+     * 受理一个运行：先查幂等键，再看队列上限，最后写入排队中的运行记录。接口说明见执行存储端口。
      */
     @Override
-    public RunRecord admitRun(SessionId sessionId, RunDraft draft) {
+    public AdmissionResult admitRun(SessionId sessionId, RunDraft draft, int queueLimit) {
+        if (queueLimit < 0) {
+            throw new IllegalArgumentException("队列上限不能为负数，实际是 " + queueLimit);
+        }
         synchronized (lock) {
-            if (!state.sessions.containsKey(sessionId)) {
+            SessionRow session = state.sessions.get(sessionId);
+            if (session == null) {
                 throw new IllegalArgumentException("会话不存在：" + sessionId);
             }
             IdempotencyKey key = draft.requestId() == null
                     ? null : IdempotencyKey.of(draft.callerRef(), draft.requestId());
-            if (key != null && state.idempotency.containsKey(key)) {
-                throw new IllegalStateException("同一个幂等键已经受理过：" + key);
+            if (key != null) {
+                RunId existingId = state.idempotency.get(key);
+                if (existingId != null) {
+                    RunRecord existing = state.runs.get(existingId);
+                    if (!existing.input().equals(draft.input())) {
+                        return AdmissionResult.conflict(existing);
+                    }
+                    return AdmissionResult.existing(existing, queuedPosition(existing));
+                }
+            }
+            int queued = queuedCount(sessionId);
+            boolean willQueue = !session.freeAt(clock.now()) || queued > 0;
+            if (willQueue && queued >= queueLimit) {
+                return AdmissionResult.queueFull();
             }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
@@ -159,7 +176,86 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             if (key != null) {
                 state.idempotency.put(key, runId);
             }
-            return record;
+            return AdmissionResult.created(record, queued);
+        }
+    }
+
+    /**
+     * 会话里排队中的运行数。
+     *
+     * @param sessionId 会话标识
+     * @return 排队中的运行数
+     */
+    private int queuedCount(SessionId sessionId) {
+        int count = 0;
+        for (RunRecord run : state.runs.values()) {
+            if (run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * 一个排队中的运行前面还有几个排队中的运行。
+     *
+     * @param run 运行记录
+     * @return 前面的排队数；不在排队中时为 0
+     */
+    private int queuedPosition(RunRecord run) {
+        if (run.status() != RunStatus.QUEUED) {
+            return 0;
+        }
+        int ahead = 0;
+        for (RunRecord other : state.runs.values()) {
+            if (other.runId().equals(run.runId())) {
+                break;
+            }
+            if (other.sessionId().equals(run.sessionId()) && other.status() == RunStatus.QUEUED) {
+                ahead++;
+            }
+        }
+        return ahead;
+    }
+
+    /**
+     * 按幂等键读已经受理的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> findRun(IdempotencyKey key) {
+        synchronized (lock) {
+            RunId runId = state.idempotency.get(key);
+            return runId == null ? Optional.empty() : Optional.ofNullable(state.runs.get(runId));
+        }
+    }
+
+    /**
+     * 一个运行前面还有几个排队中的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public int queuedPosition(RunId runId) {
+        synchronized (lock) {
+            RunRecord run = state.runs.get(runId);
+            return run == null ? 0 : queuedPosition(run);
+        }
+    }
+
+    /**
+     * 取排队中的运行，按受理顺序，跨会话。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> queuedRuns(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<RunRecord> queued = new ArrayList<>(limit);
+            for (RunRecord run : state.runs.values()) {
+                if (run.status() == RunStatus.QUEUED && queued.size() < limit) {
+                    queued.add(run);
+                }
+            }
+            return queued;
         }
     }
 
@@ -170,12 +266,31 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
         synchronized (lock) {
             SessionRow row = state.sessions.get(sessionId);
-            if (row == null || !row.freeAt(clock.now())) {
+            if (row == null || !row.freeAt(clock.now()) || !oldestQueued(sessionId, runId)) {
                 return false;
             }
             state.sessions.put(sessionId, row.grant(runId, token, clock.now().plus(lease)));
             return true;
         }
+    }
+
+    /**
+     * 这个运行是不是会话里最早排队的运行。后来的运行不能越过前面的排队者取得执行权。
+     *
+     * @param sessionId 会话标识
+     * @param runId     要取得执行权的运行
+     * @return 是最早的排队运行时为 true
+     */
+    private boolean oldestQueued(SessionId sessionId, RunId runId) {
+        for (RunRecord run : state.runs.values()) {
+            if (run.runId().equals(runId)) {
+                return true;
+            }
+            if (run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**

@@ -220,6 +220,7 @@ class StreamingRunTest {
                 .executionStore(store)
                 .clock(clock)
                 .executor(manual)
+                .scanInterval(Duration.ZERO)
                 .progressPersistInterval(interval)
                 .model(CHANNEL, model)
                 .agent(definition)

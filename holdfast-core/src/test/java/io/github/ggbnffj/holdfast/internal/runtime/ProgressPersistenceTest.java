@@ -137,7 +137,7 @@ class ProgressPersistenceTest {
         InMemoryExecutionStore store = new InMemoryExecutionStore(clock);
         SessionRecord session = store.createSession(AGENT_KEY, CALLER, Instant.EPOCH);
         RunRecord run = store.admitRun(session.sessionId(),
-                new ExecutionStore.RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH));
+                new ExecutionStore.RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH), 8).run();
         HolderToken token = HolderToken.issue();
         store.acquire(session.sessionId(), run.runId(), token, LEASE);
         Holder holder = new Holder(store, session.sessionId(), run.runId(), token, LEASE);

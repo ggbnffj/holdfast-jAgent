@@ -33,13 +33,43 @@ public interface ExecutionStore {
     SessionRecord createSession(String agentKey, String ownerRef, Instant createdAt);
 
     /**
-     * 受理一个运行：写入一条排队中的运行记录，用户输入先存在记录上。
+     * 受理一个运行：先按幂等键查重，再按会话排队上限裁定，最后写入一条排队中的运行记录。
      *
-     * @param sessionId 所属会话
-     * @param draft     受理内容
-     * @return 带标识的运行记录，状态为排队中
+     * 幂等键相同且会话与用户输入一致时，不写入新记录，返回已有的运行；内容不一致时返回冲突。
+     * 只有新键才看队列上限，命中已有运行不受上限影响。查重与计数在同一把锁或同一个事务里完成，
+     * 所以同一会话的并发受理不会互相插队。
+     *
+     * @param sessionId  所属会话
+     * @param draft      受理内容
+     * @param queueLimit 每会话排队运行数上限，非负
+     * @return 受理结论、带标识的运行记录与排队位置
+     * @throws IllegalArgumentException 会话不存在，或队列上限为负数
      */
-    RunRecord admitRun(SessionId sessionId, RunDraft draft);
+    AdmissionResult admitRun(SessionId sessionId, RunDraft draft, int queueLimit);
+
+    /**
+     * 取排队中的运行，按受理顺序，最多 limit 条，跨会话。巡检用它兜底推进排队。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 排队中的运行记录
+     */
+    List<RunRecord> queuedRuns(int limit);
+
+    /**
+     * 按幂等键读已经受理的运行。一次性运行没有固定会话，重试时先用它找回原来的运行，避免再建私有会话。
+     *
+     * @param key 幂等键
+     * @return 运行记录，没有受理过时为空
+     */
+    Optional<RunRecord> findRun(IdempotencyKey key);
+
+    /**
+     * 一个运行前面还有几个排队中的运行。不在排队中时为 0。
+     *
+     * @param runId 运行标识
+     * @return 前面的排队数
+     */
+    int queuedPosition(RunId runId);
 
     /**
      * 获取会话的执行权：一条带条件的更新，条件是没有租约，或租约已过期。影响行数为 1 才算获得。

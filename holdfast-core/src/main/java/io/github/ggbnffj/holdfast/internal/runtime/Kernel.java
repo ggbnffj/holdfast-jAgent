@@ -1,11 +1,14 @@
 package io.github.ggbnffj.holdfast.internal.runtime;
 
+import io.github.ggbnffj.holdfast.AdmissionPermissionPolicy;
+import io.github.ggbnffj.holdfast.AdmissionRejectedException;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.RunHandle;
+import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
@@ -16,10 +19,13 @@ import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
-import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.port.AdmissionResult;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.Entry;
+import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
@@ -40,9 +46,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * 运行内核：门面的实现，把受理、调度与接力串起来。
@@ -76,6 +88,26 @@ final class Kernel implements AgentClient {
 
     /** 取消之后等待在途工具退出的默认宽限时间。 */
     private static final Duration DEFAULT_CANCEL_GRACE = Duration.ofSeconds(5);
+
+    /** 每会话排队运行数的默认上限。 */
+    private static final int DEFAULT_QUEUE_LIMIT = 8;
+
+    /** 排队巡检的默认周期。 */
+    private static final Duration DEFAULT_SCAN_INTERVAL = Duration.ofSeconds(1);
+
+    /** 巡检线程名。 */
+    private static final String SWEEP_THREAD_NAME = "holdfast-sweep";
+
+    /** 构造巡检线程的方法引用，线程命名统一交给下面的工厂，不在别处自行创建线程。 */
+    private static final Function<Runnable, Thread> SWEEP_THREAD_CREATOR = Thread::new;
+
+    /** 巡检线程工厂：守护线程，带可回溯的名字。 */
+    private static final ThreadFactory SWEEP_THREAD_FACTORY = runnable -> {
+        Thread thread = SWEEP_THREAD_CREATOR.apply(runnable);
+        thread.setName(SWEEP_THREAD_NAME);
+        thread.setDaemon(true);
+        return thread;
+    };
 
     /** 工具结果落库的默认字节上限，256 KB。 */
     private static final int DEFAULT_TOOL_RESULT_MAX_BYTES = 256 * 1024;
@@ -120,8 +152,35 @@ final class Kernel implements AgentClient {
     /** 取消宽限时间为负数。 */
     private static final String CANCEL_GRACE_INVALID = "取消宽限时间不能为负数";
 
+    /** 每会话排队上限为负数。 */
+    private static final String QUEUE_LIMIT_INVALID = "每会话排队运行数上限不能为负数";
+
+    /** 巡检周期为负数。 */
+    private static final String SCAN_INTERVAL_INVALID = "巡检周期不能为负数";
+
+    /** 巡检周期缺失。 */
+    private static final String SCAN_INTERVAL_REQUIRED = "巡检周期不能为空";
+
     /** 要取消的运行不存在。 */
     private static final String RUN_ABSENT = "运行不存在：";
+
+    /** 调用者匿名或无效。 */
+    private static final String CALLER_INVALID = "调用者标识不能为空";
+
+    /** 权限策略拒绝了受理。 */
+    private static final String PERMISSION_DENIED = "权限策略拒绝了这个调用者或这个会话";
+
+    /** 权限策略执行失败，按拒绝处理。 */
+    private static final String ADMISSION_POLICY_FAILED = "受理权限策略执行失败，按拒绝处理";
+
+    /** 幂等键冲突的说明。 */
+    private static final String ADMISSION_CONFLICT = "幂等键相同但受理内容不一致：";
+
+    /** 会话队列已满的说明。 */
+    private static final String QUEUE_FULL = "会话排队运行数达到上限：";
+
+    /** 排队巡检出错时记录的说明。 */
+    private static final String SWEEP_FAILED = "排队巡检出错，下一轮重试";
 
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
@@ -159,6 +218,15 @@ final class Kernel implements AgentClient {
     /** 运行遥测。 */
     private final RunTelemetry telemetry;
 
+    /** 受理权限策略。 */
+    private final AdmissionPermissionPolicy admissionPolicy;
+
+    /** 每会话排队运行数上限。 */
+    private final int queueLimit;
+
+    /** 排队巡检调度器，周期为零时为空。 */
+    private final ScheduledExecutorService sweeper;
+
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
@@ -188,12 +256,16 @@ final class Kernel implements AgentClient {
      * @param progressPersistInterval 生成中文本的落库间隔
      * @param cancelGrace 取消之后等待在途工具退出的宽限时间
      * @param telemetry 运行遥测
+     * @param admissionPolicy 受理权限策略
+     * @param queueLimit 每会话排队运行数上限
+     * @param scanInterval 排队巡检周期，零表示不巡检
      * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry, ToolCatalog tools,
+            Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
+            AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, ToolCatalog tools,
             Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
@@ -202,6 +274,8 @@ final class Kernel implements AgentClient {
         this.progressPersistInterval = progressPersistInterval;
         this.cancelGrace = cancelGrace;
         this.telemetry = telemetry;
+        this.admissionPolicy = admissionPolicy;
+        this.queueLimit = queueLimit;
         this.tools = tools;
         this.channels = channels;
         this.agents = agents;
@@ -210,6 +284,20 @@ final class Kernel implements AgentClient {
             computed.put(definition.key(), ConfigSnapshots.hash(definition));
         }
         this.hashes = Map.copyOf(computed);
+        this.sweeper = scanInterval.isZero() ? null : startSweeper(scanInterval);
+    }
+
+    /**
+     * 启动排队巡检：每过一个周期取一批排队中的运行，交给执行器尝试推进。取不到并发许可时留在存储里。
+     *
+     * @param interval 巡检周期
+     * @return 调度器
+     */
+    private ScheduledExecutorService startSweeper(Duration interval) {
+        ScheduledExecutorService scheduler = new ScheduledThreadPoolExecutor(1, SWEEP_THREAD_FACTORY);
+        long millis = Math.max(1L, interval.toMillis());
+        scheduler.scheduleWithFixedDelay(this::sweepQueuedRuns, millis, millis, TimeUnit.MILLISECONDS);
+        return scheduler;
     }
 
     /**
@@ -232,13 +320,16 @@ final class Kernel implements AgentClient {
     @Override
     public AgentSession open(SessionSpec spec) {
         Objects.requireNonNull(spec, "会话规格不能为空");
+        String callerRef = requireCaller(spec.callerRef());
         if (spec.sessionId() != null) {
             SessionRecord record = store.session(spec.sessionId())
                     .orElseThrow(() -> new NoSuchElementException(SESSION_ABSENT + spec.sessionId().value()));
+            requirePermitted(callerRef, record.agentKey(), record.sessionId());
             return new DefaultAgentSession(this, record);
         }
         AgentDefinition definition = definition(spec.agentKey());
-        return new DefaultAgentSession(this, store.createSession(definition.key(), spec.callerRef(), clock.now()));
+        requirePermitted(callerRef, definition.key(), null);
+        return new DefaultAgentSession(this, store.createSession(definition.key(), callerRef, clock.now()));
     }
 
     /**
@@ -251,36 +342,163 @@ final class Kernel implements AgentClient {
     @Override
     public RunHandle start(RunSpec spec) {
         Objects.requireNonNull(spec, "运行规格不能为空");
+        String callerRef = requireCaller(spec.callerRef());
         AgentDefinition definition = definition(spec.agentKey());
-        SessionRecord session = store.createSession(definition.key(), spec.callerRef(), clock.now());
+        requirePermitted(callerRef, definition.key(), null);
+        if (spec.requestId() != null) {
+            Optional<RunRecord> existing = store.findRun(IdempotencyKey.of(callerRef, spec.requestId()));
+            if (existing.isPresent()) {
+                RunRecord record = existing.get();
+                if (!record.input().equals(spec.input())) {
+                    throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
+                            ADMISSION_CONFLICT + "已对应运行 " + record.runId().value());
+                }
+                requirePermitted(callerRef, definition.key(), record.sessionId());
+                return duplicateHandle(record);
+            }
+        }
+        SessionRecord session = store.createSession(definition.key(), callerRef, clock.now());
         return admit(session, spec.input(), spec.requestId());
     }
 
     /**
-     * 受理一次运行：登记排队中的运行，建好信号，把一次运行尝试交给执行器。
+     * 受理一次运行：校验调用者与权限，按幂等键与队列上限裁定，建好信号，把一次运行尝试交给执行器。
+     * 命中幂等键时直接返回已有的运行，不再调度；排队的运行只留给接力与巡检推进。
      *
      * @param session   会话记录，智能体键与归属引用取自这里
      * @param input     用户输入
      * @param requestId 请求标识，不去重时为空
      * @return 运行句柄，在运行开始之前就返回
      * @throws IllegalArgumentException 会话的智能体没有注册
+     * @throws AdmissionRejectedException 调用者无效、权限拒绝、幂等冲突或队列已满
      */
     RunHandle admit(SessionRecord session, String input, String requestId) {
+        Objects.requireNonNull(session, "会话记录不能为空");
+        String callerRef = requireCaller(session.ownerRef());
         AgentDefinition definition = definition(session.agentKey());
-        ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(session.ownerRef(), requestId,
+        requirePermitted(callerRef, definition.key(), session.sessionId());
+        ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
                 hashes.get(definition.key()), input, clock.now());
-        RunRecord record = store.admitRun(session.sessionId(), draft);
-        snapshots.putIfAbsent(record.configHash(), definition);
-        RunSignals created = new RunSignals();
-        RunSignals raced = pending.putIfAbsent(record.runId(), created);
-        RunSignals signals = raced == null ? created : raced;
-        try {
-            schedule(record.runId());
-        } catch (RuntimeException exception) {
-            pending.remove(record.runId(), signals);
-            throw exception;
+        AdmissionResult result = store.admitRun(session.sessionId(), draft, queueLimit);
+        if (result.status() == AdmissionResult.Status.QUEUE_FULL) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.QUEUE_FULL,
+                    QUEUE_FULL + queueLimit + "，会话 " + session.sessionId().value());
         }
-        return new DefaultRunHandle(record.runId(), signals, reason -> cancel(record.runId(), reason));
+        if (result.status() == AdmissionResult.Status.CONFLICT) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
+                    ADMISSION_CONFLICT + "已对应运行 " + result.run().runId().value());
+        }
+        RunRecord record = result.run();
+        snapshots.putIfAbsent(record.configHash(), definition);
+        RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
+        boolean duplicate = result.status() == AdmissionResult.Status.EXISTING;
+        if (duplicate) {
+            completeIfTerminal(signals, record);
+        } else {
+            try {
+                schedule(record.runId());
+            } catch (RuntimeException exception) {
+                pending.remove(record.runId(), signals);
+                throw exception;
+            }
+        }
+        return new DefaultRunHandle(record.runId(), signals, reason -> cancel(record.runId(), reason),
+                result.queuePosition(), duplicate);
+    }
+
+    /**
+     * 为一个已有的运行建句柄：沿用或新建信号，已经结束的运行直接用落库的终态完成。
+     *
+     * @param record 已有的运行记录
+     * @return 标记为重复受理的运行句柄
+     */
+    private RunHandle duplicateHandle(RunRecord record) {
+        RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
+        completeIfTerminal(signals, record);
+        return new DefaultRunHandle(record.runId(), signals, reason -> cancel(record.runId(), reason),
+                store.queuedPosition(record.runId()), true);
+    }
+
+    /**
+     * 命中幂等键的运行若已经结束，用它落库的终态与最后一条助手回复完成句柄；运行中或排队中的留给运行尝试。
+     *
+     * @param signals 运行句柄持有的信号
+     * @param record  已有的运行记录
+     */
+    private void completeIfTerminal(RunSignals signals, RunRecord record) {
+        if (!record.status().terminal() || signals.terminal()) {
+            return;
+        }
+        signals.complete(new RunOutcome(record.runId(), record.sessionId(), record.status(),
+                record.finishCause(), lastAssistantText(record), record.usage()));
+    }
+
+    /**
+     * 从这个运行的条目里找最后一条助手回复的文本，供重复受理的最终结果使用。
+     *
+     * @param record 运行记录
+     * @return 最后一条助手回复的文本，没有时为空串
+     */
+    private String lastAssistantText(RunRecord record) {
+        String text = "";
+        for (Entry entry : store.entries(record.sessionId(), 0L)) {
+            if (entry.runId().equals(record.runId())
+                    && entry.payload() instanceof EntryPayload.AssistantMessage message) {
+                text = message.text();
+            }
+        }
+        return text;
+    }
+
+    /**
+     * 受控入口的调用者校验：匿名或空白身份拒绝受理。
+     *
+     * @param callerRef 调用者标识
+     * @return 原样的调用者标识
+     * @throws AdmissionRejectedException 调用者缺失或为空白
+     */
+    private static String requireCaller(String callerRef) {
+        if (callerRef == null || callerRef.isBlank()) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.INVALID_CALLER, CALLER_INVALID);
+        }
+        return callerRef;
+    }
+
+    /**
+     * 受控入口的权限校验：策略拒绝或自身出错都不放行，失败关闭。
+     *
+     * @param callerRef 调用者标识
+     * @param agentKey  智能体键
+     * @param sessionId 会话标识，新建会话时为空
+     * @throws AdmissionRejectedException 权限策略拒绝或执行失败
+     */
+    private void requirePermitted(String callerRef, String agentKey, SessionId sessionId) {
+        try {
+            if (!admissionPolicy.permits(callerRef, agentKey, sessionId)) {
+                throw new AdmissionRejectedException(AdmissionRejectedException.Reason.PERMISSION_DENIED,
+                        PERMISSION_DENIED + "：" + agentKey);
+            }
+        } catch (AdmissionRejectedException rejected) {
+            throw rejected;
+        } catch (RuntimeException exception) {
+            LOGGER.warn(ADMISSION_POLICY_FAILED, exception);
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.PERMISSION_DENIED,
+                    PERMISSION_DENIED + "：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 排队巡检：取一批排队中的运行交给执行器尝试推进。取不到并发许可或已经被本实例持有都留在存储里，
+     * 下一轮再试。释放方的接力是主路径，这里是兜底。
+     */
+    void sweepQueuedRuns() {
+        try {
+            for (RunRecord queued : store.queuedRuns(runs.capacity())) {
+                runs.execute(queued.runId(), () -> attempt(queued.runId()));
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.error(SWEEP_FAILED, exception);
+        }
     }
 
     /**
@@ -575,6 +793,15 @@ final class Kernel implements AgentClient {
         /** 运行遥测，默认写日志。 */
         private RunTelemetry telemetry = new LoggingRunTelemetry();
 
+        /** 受理权限策略，默认允许全部。 */
+        private AdmissionPermissionPolicy admissionPolicy = AdmissionPermissionPolicy.allowAll();
+
+        /** 每会话排队运行数上限，默认 8。 */
+        private int sessionQueueLimit = DEFAULT_QUEUE_LIMIT;
+
+        /** 排队巡检周期，默认 1 秒；零表示不巡检，只靠释放方接力。 */
+        private Duration scanInterval = DEFAULT_SCAN_INTERVAL;
+
         /** 注解方法所属的工具对象。 */
         private final List<Object> toolBeans = new ArrayList<>();
 
@@ -743,6 +970,48 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定受理权限策略，不指定就允许全部受理。
+         *
+         * @param policy 受理权限策略
+         * @return 自身，便于链式调用
+         */
+        public Builder admissionPermissionPolicy(AdmissionPermissionPolicy policy) {
+            this.admissionPolicy = Objects.requireNonNull(policy, "受理权限策略不能为空");
+            return this;
+        }
+
+        /**
+         * 指定每会话排队运行数上限，不指定就用 8。零表示会话忙时不再接受排队。
+         *
+         * @param limit 排队上限
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 上限为负数
+         */
+        public Builder sessionQueueLimit(int limit) {
+            if (limit < 0) {
+                throw new IllegalArgumentException(QUEUE_LIMIT_INVALID);
+            }
+            this.sessionQueueLimit = limit;
+            return this;
+        }
+
+        /**
+         * 指定排队巡检周期，不指定就用 1 秒；零表示不巡检，只靠释放方接力推进。
+         *
+         * @param interval 巡检周期
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 周期为负数
+         */
+        public Builder scanInterval(Duration interval) {
+            Objects.requireNonNull(interval, SCAN_INTERVAL_REQUIRED);
+            if (interval.isNegative()) {
+                throw new IllegalArgumentException(SCAN_INTERVAL_INVALID);
+            }
+            this.scanInterval = interval;
+            return this;
+        }
+
+        /**
          * 登记注解了工具方法的对象，构建时扫描。
          *
          * @param beans 工具对象
@@ -840,7 +1109,8 @@ final class Kernel implements AgentClient {
                 tools.specs(definition.tools());
             }
             return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, cancelGrace, telemetry,
-                    tools, Map.copyOf(channels), Map.copyOf(agents));
+                    admissionPolicy, sessionQueueLimit, scanInterval, tools, Map.copyOf(channels),
+                    Map.copyOf(agents));
         }
     }
 }

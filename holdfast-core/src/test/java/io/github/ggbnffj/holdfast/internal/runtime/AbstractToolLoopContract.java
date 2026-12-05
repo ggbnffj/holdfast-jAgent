@@ -621,6 +621,7 @@ public abstract class AbstractToolLoopContract {
                 .executionStore(recording)
                 .clock(clock)
                 .executor(executor)
+                .scanInterval(Duration.ZERO)
                 .jsonCodec(new SimpleJsonCodec())
                 .tools(fakeTools)
                 .toolTimeout(toolTimeout)

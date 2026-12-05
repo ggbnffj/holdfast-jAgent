@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
+import io.github.ggbnffj.holdfast.port.AdmissionResult;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
@@ -7,6 +8,7 @@ import io.github.ggbnffj.holdfast.port.EntryType;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -75,8 +77,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 受理失败。 */
     private static final String ADMIT_FAILED = "受理运行失败";
 
-    /** 幂等键重复。 */
-    private static final String IDEMPOTENCY_CONFLICT = "同一个幂等键已经受理过，受理内容不同或重复提交被拒绝";
+    /** 幂等键冲突但找不到已有运行。 */
+    private static final String ADMIT_LOST = "受理运行失败：幂等键冲突但找不到已有的运行";
 
     /** 会话不存在。 */
     private static final String SESSION_ABSENT = "会话不存在：";
@@ -196,22 +198,222 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 受理一个运行：写入一条排队中的运行记录。
-     *
-     * @param sessionId 所属会话
-     * @param draft     受理内容
-     * @return 带标识的运行记录
+     * 受理一个运行：锁住会话行后按幂等键查重、按排队上限裁定，再写入排队中的运行记录。
+     * 锁会话行让同一会话的并发受理串行，排队计数与插入之间不会插队。接口说明见执行存储端口。
      */
     @Override
-    public RunRecord admitRun(SessionId sessionId, RunDraft draft) {
-        if (session(sessionId).isEmpty()) {
-            throw new IllegalArgumentException(SESSION_ABSENT + sessionId.value());
+    public AdmissionResult admitRun(SessionId sessionId, RunDraft draft, int queueLimit) {
+        if (queueLimit < 0) {
+            throw new IllegalArgumentException("队列上限不能为负数，实际是 " + queueLimit);
         }
+        IdempotencyKey key = draft.requestId() == null
+                ? null : IdempotencyKey.of(draft.callerRef(), draft.requestId());
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Boolean leaseActive = lockSessionLease(connection, sessionId);
+                if (leaseActive == null) {
+                    connection.rollback();
+                    throw new IllegalArgumentException(SESSION_ABSENT + sessionId.value());
+                }
+                if (key != null) {
+                    RunRecord existing = runByIdempotencyKey(connection, key);
+                    if (existing != null) {
+                        if (!sameContent(existing, draft)) {
+                            connection.rollback();
+                            return AdmissionResult.conflict(existing);
+                        }
+                        int position = queuedPosition(connection, existing);
+                        connection.rollback();
+                        return AdmissionResult.existing(existing, position);
+                    }
+                }
+                int queued = queuedCount(connection, sessionId);
+                if ((leaseActive || queued > 0) && queued >= queueLimit) {
+                    connection.rollback();
+                    return AdmissionResult.queueFull();
+                }
+                RunRecord created = insertRun(connection, sessionId, draft);
+                connection.commit();
+                return AdmissionResult.created(created, queued);
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                if (exception instanceof IllegalArgumentException invalid) {
+                    throw invalid;
+                }
+                if (exception instanceof SQLException sql && isDuplicateKey(sql) && key != null) {
+                    return resolveExisting(sessionId, draft, key);
+                }
+                throw new IllegalStateException(ADMIT_FAILED, exception);
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(ADMIT_FAILED, exception);
+        }
+    }
+
+    /**
+     * 取排队中的运行，按受理顺序，跨会话。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> queuedRuns(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE status = ? ORDER BY created_at, id LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, RunStatus.QUEUED.name());
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunRecord> queued = new ArrayList<>(limit);
+                while (result.next()) {
+                    queued.add(run(result));
+                }
+                return queued;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按幂等键读已经受理的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> findRun(IdempotencyKey key) {
+        try (Connection connection = dataSource.getConnection()) {
+            return Optional.ofNullable(runByIdempotencyKey(connection, key));
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * 一个运行前面还有几个排队中的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public int queuedPosition(RunId runId) {
+        RunRecord run = run(runId).orElse(null);
+        if (run == null) {
+            return 0;
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            return queuedPosition(connection, run);
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 锁住会话行并读出租约是否有效；会话不存在时返回空。
+     *
+     * @param connection 事务连接
+     * @param sessionId  会话标识
+     * @return 租约是否有效，会话不存在时为空
+     * @throws SQLException 执行失败
+     */
+    private Boolean lockSessionLease(Connection connection, SessionId sessionId) throws SQLException {
+        String sql = "SELECT COALESCE(lease_until >= " + dialect.now() + ", FALSE) AS lease_active FROM "
+                + sessionTable + " WHERE id = ? FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getBoolean("lease_active") : null;
+            }
+        }
+    }
+
+    /**
+     * 按幂等键读已有的运行，不存在时返回空。
+     *
+     * @param connection 事务连接
+     * @param key        幂等键
+     * @return 运行记录，不存在时为空
+     * @throws SQLException 执行失败
+     */
+    private RunRecord runByIdempotencyKey(Connection connection, IdempotencyKey key) throws SQLException {
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE caller_ref = ? AND request_id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key.callerRef());
+            statement.setString(2, key.requestId());
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? run(result) : null;
+            }
+        }
+    }
+
+    /**
+     * 幂等键命中时比较受理内容：用户输入必须一致。一次性运行每次建私有会话，会话不参与比较。
+     *
+     * @param existing 已有的运行
+     * @param draft    这次受理的内容
+     * @return 内容一致时为 true
+     */
+    private static boolean sameContent(RunRecord existing, RunDraft draft) {
+        return existing.input().equals(draft.input());
+    }
+
+    /**
+     * 会话里排队中的运行数。
+     *
+     * @param connection 事务连接
+     * @param sessionId  会话标识
+     * @return 排队中的运行数
+     * @throws SQLException 执行失败
+     */
+    private int queuedCount(Connection connection, SessionId sessionId) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM " + runTable + " WHERE session_id = ? AND status = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setString(2, RunStatus.QUEUED.name());
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * 一个排队中的运行前面还有几个排队中的运行。
+     *
+     * @param connection 事务连接
+     * @param run        运行记录
+     * @return 前面的排队数；不在排队中时为 0
+     * @throws SQLException 执行失败
+     */
+    private int queuedPosition(Connection connection, RunRecord run) throws SQLException {
+        if (run.status() != RunStatus.QUEUED) {
+            return 0;
+        }
+        String sql = "SELECT COUNT(*) FROM " + runTable
+                + " WHERE session_id = ? AND status = ? AND id < ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(run.sessionId()));
+            statement.setString(2, RunStatus.QUEUED.name());
+            statement.setLong(3, requiredId(run.runId()));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * 写入一条排队中的运行记录。
+     *
+     * @param connection 事务连接
+     * @param sessionId  所属会话
+     * @param draft      受理内容
+     * @return 带标识的运行记录
+     * @throws SQLException 执行失败
+     */
+    private RunRecord insertRun(Connection connection, SessionId sessionId, RunDraft draft) throws SQLException {
         String sql = "INSERT INTO " + runTable
                 + " (session_id, status, caller_ref, request_id, config_hash, input_text, turn_count, token_in,"
                 + " token_out, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        try (Connection connection = openForWrite();
-                PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+        try (PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setLong(1, requiredId(sessionId));
             statement.setString(2, RunStatus.QUEUED.name());
             statement.setString(3, draft.callerRef());
@@ -231,12 +433,40 @@ public final class JdbcExecutionStore implements ExecutionStore {
                         draft.callerRef(), draft.requestId(), draft.configHash(), draft.input(), null, NO_TURNS,
                         Usage.NONE, draft.createdAt(), null);
             }
-        } catch (SQLException exception) {
-            if (exception.getSQLState() != null && exception.getSQLState().startsWith("23")) {
-                throw new IllegalStateException(IDEMPOTENCY_CONFLICT, exception);
+        }
+    }
+
+    /**
+     * 插入撞上跨会话的幂等键并发时，换一个连接读回已有的运行并按内容给出现有或冲突。
+     *
+     * @param sessionId 这次受理的会话
+     * @param draft     这次受理的内容
+     * @param key       幂等键
+     * @return 受理结果
+     */
+    private AdmissionResult resolveExisting(SessionId sessionId, RunDraft draft, IdempotencyKey key) {
+        try (Connection connection = dataSource.getConnection()) {
+            RunRecord existing = runByIdempotencyKey(connection, key);
+            if (existing == null) {
+                throw new IllegalStateException(ADMIT_LOST);
             }
+            if (!sameContent(existing, draft)) {
+                return AdmissionResult.conflict(existing);
+            }
+            return AdmissionResult.existing(existing, queuedPosition(connection, existing));
+        } catch (SQLException exception) {
             throw new IllegalStateException(ADMIT_FAILED, exception);
         }
+    }
+
+    /**
+     * 是否撞上了唯一约束。
+     *
+     * @param exception SQL 异常
+     * @return SQLState 以 23 开头时为 true
+     */
+    private static boolean isDuplicateKey(SQLException exception) {
+        return exception.getSQLState() != null && exception.getSQLState().startsWith("23");
     }
 
     /**
@@ -252,13 +482,17 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
         String sql = "UPDATE " + sessionTable + " SET active_run_id = ?, owner_token = ?, lease_until = "
                 + dialect.addMicros() + " WHERE id = ? AND (lease_until IS NULL OR lease_until < " + dialect.now()
-                + ")";
+                + ") AND NOT EXISTS (SELECT 1 FROM " + runTable + " WHERE session_id = ? AND status = ?"
+                + " AND id < ?)";
         try (Connection connection = openForWrite();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(runId));
             statement.setString(2, token.value());
             statement.setLong(3, micros(lease));
             statement.setLong(4, requiredId(sessionId));
+            statement.setLong(5, requiredId(sessionId));
+            statement.setString(6, RunStatus.QUEUED.name());
+            statement.setLong(7, requiredId(runId));
             return statement.executeUpdate() == 1;
         } catch (SQLException exception) {
             throw new IllegalStateException(ACQUIRE_FAILED, exception);

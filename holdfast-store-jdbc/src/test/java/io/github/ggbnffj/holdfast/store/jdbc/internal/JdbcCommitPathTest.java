@@ -54,7 +54,7 @@ class JdbcCommitPathTest {
         ExecutionStore store = database.store();
         SessionRecord session = store.createSession(AGENT_KEY, CALLER, Instant.now());
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(CALLER, null, CONFIG, INPUT, Instant.now());
-        RunRecord run = store.admitRun(session.sessionId(), draft);
+        RunRecord run = store.admitRun(session.sessionId(), draft, 8).run();
         HolderToken token = HolderToken.issue();
         assertThat(store.acquire(session.sessionId(), run.runId(), token, LEASE)).isTrue();
 

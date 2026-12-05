@@ -13,6 +13,8 @@
 # 0.x 不承诺兼容；1.0 起语义化版本，废弃的公开接口至少保留两个次版本。
 
 # 门面：宿主直接使用的契约。装配入口不在核心里公开，由 spring-boot-starter 提供。
+class io.github.ggbnffj.holdfast.AdmissionPermissionPolicy
+class io.github.ggbnffj.holdfast.AdmissionRejectedException
 class io.github.ggbnffj.holdfast.AgentClient
 class io.github.ggbnffj.holdfast.AgentDefinition
 class io.github.ggbnffj.holdfast.AgentEvent
@@ -32,6 +34,7 @@ class io.github.ggbnffj.holdfast.ToolPermissionPolicy
 class io.github.ggbnffj.holdfast.UnknownOutcome
 
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
+class io.github.ggbnffj.holdfast.port.AdmissionResult
 class io.github.ggbnffj.holdfast.port.CancellationToken
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
 class io.github.ggbnffj.holdfast.port.Entry
@@ -70,6 +73,12 @@ property holdfast.executor.max-concurrent-runs
 
 # 生成中文本的落库间隔：默认 1 秒，0 表示只推不存。
 property holdfast.progress.persist-interval
+
+# 会话受理：每会话排队运行数上限默认 8。
+property holdfast.session.queue-limit
+
+# 巡检周期：排队运行兜底推进，默认 1 秒，0 表示不巡检。
+property holdfast.recovery.scan-interval
 
 # 取消之后等待在途工具退出的宽限时间：默认 5 秒，0 表示不等待。
 property holdfast.cancel.grace

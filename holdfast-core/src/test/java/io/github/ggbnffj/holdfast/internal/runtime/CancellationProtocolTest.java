@@ -71,6 +71,7 @@ class CancellationProtocolTest {
                 .executionStore(store)
                 .clock(clock)
                 .executor(executor)
+                .scanInterval(Duration.ZERO)
                 .maxConcurrentRuns(ONE_PERMIT)
                 .cancelGrace(GRACE)
                 .telemetry(telemetry)

@@ -1,9 +1,11 @@
 package io.github.ggbnffj.holdfast.testing;
 
+import io.github.ggbnffj.holdfast.port.AdmissionResult;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateProgress;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
@@ -107,8 +109,32 @@ public final class CommitRecordingStore implements ExecutionStore {
      * 原样转给被包装的存储。接口说明见执行存储端口。
      */
     @Override
-    public RunRecord admitRun(SessionId sessionId, RunDraft draft) {
-        return delegate.admitRun(sessionId, draft);
+    public AdmissionResult admitRun(SessionId sessionId, RunDraft draft, int queueLimit) {
+        return delegate.admitRun(sessionId, draft, queueLimit);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> queuedRuns(int limit) {
+        return delegate.queuedRuns(limit);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> findRun(IdempotencyKey key) {
+        return delegate.findRun(key);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public int queuedPosition(RunId runId) {
+        return delegate.queuedPosition(runId);
     }
 
     /**

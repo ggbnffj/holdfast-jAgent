@@ -74,6 +74,7 @@ class ConcurrencyCapTest {
                 .executionStore(store)
                 .clock(clock)
                 .executor(manual)
+                .scanInterval(Duration.ZERO)
                 .model(CHANNEL, model)
                 .agent(definition)
                 .build();
@@ -121,6 +122,7 @@ class ConcurrencyCapTest {
         Kernel.Builder builder = Kernel.builder()
                 .executionStore(store)
                 .clock(clock)
+                .scanInterval(Duration.ZERO)
                 .model(CHANNEL, model)
                 .agent(definition);
 
@@ -136,6 +138,7 @@ class ConcurrencyCapTest {
                 .executionStore(store)
                 .clock(clock)
                 .executorMode(ThreadMode.VIRTUAL)
+                .scanInterval(Duration.ZERO)
                 .model(CHANNEL, model)
                 .agent(definition)
                 .build();
@@ -163,6 +166,7 @@ class ConcurrencyCapTest {
                 .executionStore(store)
                 .clock(clock)
                 .executor(manual)
+                .scanInterval(Duration.ZERO)
                 .maxConcurrentRuns(maxConcurrentRuns)
                 .model(CHANNEL, model)
                 .agent(definition)

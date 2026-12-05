@@ -87,7 +87,7 @@ class TransactionIndependenceTest {
             }
 
             RunRecord run = store.admitRun(session.sessionId(),
-                    new ExecutionStore.RunDraft(CALLER, null, CONFIG, INPUT, Instant.now()));
+                    new ExecutionStore.RunDraft(CALLER, null, CONFIG, INPUT, Instant.now()), 8).run();
 
             assertThat(rowCount("SELECT COUNT(*) FROM " + PREFIX + "_run WHERE id = " + run.runId().value()))
                     .as("受理在返回之前已经提交").isEqualTo(1);

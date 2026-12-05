@@ -29,8 +29,8 @@ class StoreWritePathTest {
 
     /** 不带令牌也允许存在的方法：受理、获取执行权、取消与读取。 */
     private static final Set<String> OPERATIONS_WITHOUT_TOKEN = Set.of("createSession", "admitRun", "acquire",
-            "requestCancel", "cancelRequested", "cancelQueued", "session", "run", "progress", "nextQueuedRun",
-            "entries", "toolCalls");
+            "requestCancel", "cancelRequested", "cancelQueued", "session", "run", "findRun", "progress",
+            "nextQueuedRun", "queuedRuns", "queuedPosition", "entries", "toolCalls");
 
     /** 内存适配器在端口之外仅有的公开方法：一个只读探针。 */
     private static final Set<String> ADAPTER_EXTRAS = Set.of("executionRightHeld");

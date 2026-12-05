@@ -32,17 +32,28 @@ final class DefaultRunHandle implements RunHandle {
     /** 取消回调，把原因转给内核。 */
     private final Function<String, RunStatus> cancelAction;
 
+    /** 受理时前面排队的运行数。 */
+    private final int queuePosition;
+
+    /** 是否命中幂等键返回了已有的运行。 */
+    private final boolean duplicate;
+
     /**
-     * 用运行标识、信号与取消回调构造。
+     * 用运行标识、信号、取消回调与受理结果构造。
      *
-     * @param runId        运行标识
-     * @param signals      事件流与最终结果
-     * @param cancelAction 取消回调
+     * @param runId         运行标识
+     * @param signals       事件流与最终结果
+     * @param cancelAction  取消回调
+     * @param queuePosition 前面排队的运行数
+     * @param duplicate     是否命中幂等键返回了已有的运行
      */
-    DefaultRunHandle(RunId runId, RunSignals signals, Function<String, RunStatus> cancelAction) {
+    DefaultRunHandle(RunId runId, RunSignals signals, Function<String, RunStatus> cancelAction, int queuePosition,
+            boolean duplicate) {
         this.runId = Objects.requireNonNull(runId, "运行标识不能为空");
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
         this.cancelAction = Objects.requireNonNull(cancelAction, "取消回调不能为空");
+        this.queuePosition = queuePosition;
+        this.duplicate = duplicate;
     }
 
     /**
@@ -53,6 +64,26 @@ final class DefaultRunHandle implements RunHandle {
     @Override
     public RunId runId() {
         return runId;
+    }
+
+    /**
+     * 受理时前面排队的运行数。接口说明见运行句柄。
+     *
+     * @return 前面排队的运行数
+     */
+    @Override
+    public int queuePosition() {
+        return queuePosition;
+    }
+
+    /**
+     * 这次受理是否命中幂等键返回了已有的运行。接口说明见运行句柄。
+     *
+     * @return 重复受理时为 true
+     */
+    @Override
+    public boolean duplicate() {
+        return duplicate;
     }
 
     /**
