@@ -37,7 +37,9 @@ import java.util.Optional;
 public final class InMemoryExecutionStore implements ExecutionStore {
 
     private static final int MAP_CAPACITY = 16;
+    private static final int ENTRY_CAPACITY = 16;
     private static final long FIRST_ID = 1L;
+    private static final int NO_TURNS = 0;
 
     private final Clock clock;
     private final Object lock = new Object();
@@ -118,7 +120,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             SessionId sessionId = new SessionId(Long.toString(nextSessionId++));
             SessionRecord record = new SessionRecord(sessionId, agentKey, ownerRef, createdAt);
             state.sessions.put(sessionId, new SessionRow(record, null, null, null));
-            state.entries.put(sessionId, new ArrayList<>());
+            state.entries.put(sessionId, new ArrayList<>(ENTRY_CAPACITY));
             return record;
         }
     }
@@ -134,7 +136,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
-                    draft.configHash(), draft.input(), null, 0, Usage.NONE, draft.createdAt(), null);
+                    draft.configHash(), draft.input(), null, NO_TURNS, Usage.NONE, draft.createdAt(), null);
             state.runs.put(runId, record);
             return record;
         }

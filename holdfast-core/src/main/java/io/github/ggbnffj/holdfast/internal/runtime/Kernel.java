@@ -56,6 +56,9 @@ final class Kernel implements AgentClient {
     /** 持有者每次提交顺带续租的默认时长。 */
     private static final Duration DEFAULT_LEASE = Duration.ofSeconds(30);
 
+    /** 内存映射的初始容量，避免按默认值反复扩容。 */
+    private static final int INITIAL_CAPACITY = 16;
+
     /** 内置的编排策略，按编排模式取用。 */
     private static final Map<OrchestrationMode, RunStrategy> STRATEGIES =
             Map.of(OrchestrationMode.REACT, new ReActStrategy());
@@ -90,6 +93,9 @@ final class Kernel implements AgentClient {
     /** 让出执行权之后接力出错时记录的说明。 */
     private static final String RELAY_FAILED = "让出执行权之后查找或调度下一个排队中的运行时出错";
 
+    /** 没有这种编排模式的策略。 */
+    private static final String STRATEGY_ABSENT = "没有这种编排模式的策略：";
+
     /** 执行存储。 */
     private final ExecutionStore store;
 
@@ -112,10 +118,11 @@ final class Kernel implements AgentClient {
     private final Map<String, ConfigSnapshotHash> hashes;
 
     /** 配置快照哈希到定义的映射，受理时登记。 */
-    private final Map<ConfigSnapshotHash, AgentDefinition> snapshots = new ConcurrentHashMap<>();
+    private final Map<ConfigSnapshotHash, AgentDefinition> snapshots =
+            new ConcurrentHashMap<>(INITIAL_CAPACITY);
 
     /** 还没结束的运行持有的信号，按运行标识索引。 */
-    private final Map<RunId, RunSignals> pending = new ConcurrentHashMap<>();
+    private final Map<RunId, RunSignals> pending = new ConcurrentHashMap<>(INITIAL_CAPACITY);
 
     /**
      * 用装配好的部件构造，由构建器调用。
@@ -315,7 +322,7 @@ final class Kernel implements AgentClient {
      */
     RunStrategy strategy(OrchestrationMode mode) {
         RunStrategy strategy = STRATEGIES.get(mode);
-        return Objects.requireNonNull(strategy, "没有这种编排模式的策略：" + mode);
+        return Objects.requireNonNull(strategy, STRATEGY_ABSENT + mode);
     }
 
     /**
@@ -360,10 +367,10 @@ final class Kernel implements AgentClient {
     public static final class Builder {
 
         /** 模型渠道到模型端口的映射，按登记顺序。 */
-        private final Map<String, ModelPort> channels = new LinkedHashMap<>();
+        private final Map<String, ModelPort> channels = new LinkedHashMap<>(INITIAL_CAPACITY);
 
         /** 智能体键到定义的映射，按登记顺序。 */
-        private final Map<String, AgentDefinition> agents = new LinkedHashMap<>();
+        private final Map<String, AgentDefinition> agents = new LinkedHashMap<>(INITIAL_CAPACITY);
 
         /** 执行存储。 */
         private ExecutionStore executionStore;

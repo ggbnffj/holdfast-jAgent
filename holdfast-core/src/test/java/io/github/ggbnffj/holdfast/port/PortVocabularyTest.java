@@ -29,10 +29,11 @@ class PortVocabularyTest {
     private static final String INPUT = "你好";
     private static final String REQUEST_ID = "req-1";
     private static final int NO_TURNS = 0;
-    private static final int FINISH_CAUSES = 12;
+    private static final int FINISH_CAUSES = 11;
     private static final int MODEL_ERROR_CATEGORIES = 9;
-    private static final int RUN_STATUSES = 8;
+    private static final int RUN_STATUSES = 7;
     private static final int OUTSIDE_TURNS = 0;
+    private static final int LIST_CAPACITY = 16;
 
     private static RunRecord record(RunStatus status, FinishCause cause, String requestId) {
         return new RunRecord(new RunId("r1"), new SessionId("s1"), status, CALLER, requestId,
@@ -80,7 +81,7 @@ class PortVocabularyTest {
         List<RunStatus> terminal = Arrays.stream(RunStatus.values()).filter(RunStatus::terminal).toList();
 
         assertThat(names).hasSize(RUN_STATUSES).containsExactly("QUEUED", "RUNNING", "RECOVERING", "FINISHING",
-                "WAITING", "COMPLETED", "FAILED", "CANCELLED");
+                "COMPLETED", "FAILED", "CANCELLED");
         assertThat(terminal).containsExactly(RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED);
     }
 
@@ -159,7 +160,7 @@ class PortVocabularyTest {
 
     @Test
     void aModelRequestShouldFreezeItsMessages() {
-        List<ModelMessage> source = new ArrayList<>();
+        List<ModelMessage> source = new ArrayList<>(LIST_CAPACITY);
         source.add(ModelMessage.user(INPUT));
         ModelRequest request = new ModelRequest("你是助理。", source);
         source.clear();

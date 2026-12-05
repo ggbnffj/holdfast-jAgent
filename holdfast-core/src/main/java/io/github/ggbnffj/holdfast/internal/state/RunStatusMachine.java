@@ -11,7 +11,7 @@ import java.util.Set;
  *
  * 职责说明：
  * 表里列出了每个状态可以直接流转到哪些状态，没有列出的流转一律拒绝。正常路径是排队中、运行中、
- * 收尾中，再到终态；恢复中属于接管；挂起之后重新排队。终态不再流转。
+ * 收尾中，再到终态；恢复中属于接管。一期不含挂起状态。终态不再流转。
  *
  * @author liushuo
  * @date 2026/12/05
@@ -21,11 +21,9 @@ final class RunStatusMachine {
     /** 每个状态可以直接流转到的状态。 */
     private static final Map<RunStatus, Set<RunStatus>> SUCCESSORS = Map.of(
             RunStatus.QUEUED, EnumSet.of(RunStatus.RUNNING, RunStatus.CANCELLED),
-            RunStatus.RUNNING, EnumSet.of(RunStatus.RECOVERING, RunStatus.FINISHING, RunStatus.QUEUED,
-                    RunStatus.WAITING),
+            RunStatus.RUNNING, EnumSet.of(RunStatus.RECOVERING, RunStatus.FINISHING, RunStatus.QUEUED),
             RunStatus.RECOVERING, EnumSet.of(RunStatus.RUNNING, RunStatus.FAILED),
             RunStatus.FINISHING, EnumSet.of(RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED),
-            RunStatus.WAITING, EnumSet.of(RunStatus.QUEUED),
             RunStatus.COMPLETED, EnumSet.noneOf(RunStatus.class),
             RunStatus.FAILED, EnumSet.noneOf(RunStatus.class),
             RunStatus.CANCELLED, EnumSet.noneOf(RunStatus.class));

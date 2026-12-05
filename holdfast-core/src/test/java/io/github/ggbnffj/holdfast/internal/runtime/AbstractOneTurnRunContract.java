@@ -83,6 +83,7 @@ public abstract class AbstractOneTurnRunContract {
     private static final long TOKEN_BUDGET = 40000L;
     private static final int MAX_TOOL_CALLS = 40;
     private static final int MAX_TURNS = 12;
+    private static final long FROM_START = 0L;
     private static final long FIRST_SEQ = 1L;
     private static final long STARTED_SEQ = 2L;
     private static final long ASSISTANT_SEQ = 4L;
@@ -174,7 +175,7 @@ public abstract class AbstractOneTurnRunContract {
         assertThat(outcome.text()).isEqualTo(ANSWER);
         assertThat(outcome.usage()).isEqualTo(USAGE);
 
-        List<Entry> entries = session.entries(0);
+        List<Entry> entries = session.entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
                 RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
@@ -209,7 +210,7 @@ public abstract class AbstractOneTurnRunContract {
         RunRecord stored = store.run(handle.runId()).orElseThrow();
         assertThat(stored.status()).isEqualTo(RunStatus.QUEUED);
         assertThat(stored.input()).isEqualTo(QUESTION);
-        assertThat(session.entries(0)).as("用户输入不在受理时进条目流").isEmpty();
+        assertThat(session.entries(FROM_START)).as("用户输入不在受理时进条目流").isEmpty();
         assertThat(executor.pendingCount()).isEqualTo(1);
         assertThat(handle.outcome().toCompletableFuture()).isNotDone();
         assertThat(model.requests()).isEmpty();
@@ -227,7 +228,7 @@ public abstract class AbstractOneTurnRunContract {
         assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
         assertThat(outcome.cause()).isEqualTo(FinishCause.CALL_FAILED);
         assertThat(outcome.text()).isEmpty();
-        List<Entry> entries = session.entries(0);
+        List<Entry> entries = session.entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
         assertThat(events.typeNames()).containsExactly("RunStarted", "RunFailed");
@@ -249,7 +250,7 @@ public abstract class AbstractOneTurnRunContract {
 
         assertThat(firstOutcome.status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(secondOutcome.status()).isEqualTo(RunStatus.COMPLETED);
-        List<Entry> entries = session.entries(0);
+        List<Entry> entries = session.entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
                 RUN_FINISHED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT, RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
@@ -274,7 +275,8 @@ public abstract class AbstractOneTurnRunContract {
         RunOutcome secondOutcome = finished(second);
 
         assertThat(firstOutcome.status()).isEqualTo(RunStatus.COMPLETED);
-        List<Entry> entries = kernel.open(SessionSpec.resume(firstOutcome.sessionId(), CALLER)).entries(0);
+        List<Entry> entries = kernel.open(SessionSpec.resume(firstOutcome.sessionId(), CALLER))
+                .entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
                 RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
@@ -304,7 +306,7 @@ public abstract class AbstractOneTurnRunContract {
 
         assertThat(reopened.sessionId()).isEqualTo(session.sessionId());
         assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
-        List<Entry> entries = session.entries(0);
+        List<Entry> entries = session.entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
                 RUN_FINISHED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT, RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
@@ -321,7 +323,7 @@ public abstract class AbstractOneTurnRunContract {
 
         executor.runAll();
 
-        EntrySequences.assertSequence(session.entries(0), SESSION_CREATED, RUN_STARTED, MESSAGE_USER);
+        EntrySequences.assertSequence(session.entries(FROM_START), SESSION_CREATED, RUN_STARTED, MESSAGE_USER);
         assertThat(decorated().commits()).as("被拒之后不再提交").isEqualTo(SECOND_COMMIT);
         assertThatThrownBy(() -> handle.outcome().toCompletableFuture().join())
                 .hasCauseInstanceOf(IllegalStateException.class);

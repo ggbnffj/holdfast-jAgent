@@ -32,9 +32,6 @@ public enum FinishCause {
     /** 写操作被拒绝后结束。 */
     REJECTED,
 
-    /** 等待用户输入超时。 */
-    INPUT_TIMEOUT,
-
     /** 不可重放的写调用结果未知，等人工对账。 */
     RECONCILIATION_REQUIRED,
 

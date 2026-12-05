@@ -53,6 +53,7 @@ class ConcurrencyCapTest {
     private static final long TOKEN_BUDGET = 40000L;
     private static final Duration WALL_CLOCK = Duration.ofMinutes(5);
     private static final int ONE_PERMIT = 1;
+    private static final long FROM_START = 0L;
     private static final long FIRST_SEQ = 1L;
     private static final long TIMEOUT_SECONDS = 10L;
 
@@ -108,10 +109,10 @@ class ConcurrencyCapTest {
         assertThat(first.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(second.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(third.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
-        EntrySequences.assertSequence(session.entries(0), SESSION_CREATED, RUN_STARTED, MESSAGE_USER,
+        EntrySequences.assertSequence(session.entries(FROM_START), SESSION_CREATED, RUN_STARTED, MESSAGE_USER,
                 MESSAGE_ASSISTANT, RUN_FINISHED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT, RUN_FINISHED,
                 RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT, RUN_FINISHED);
-        EntrySequences.assertContiguous(session.entries(0), FIRST_SEQ);
+        EntrySequences.assertContiguous(session.entries(FROM_START), FIRST_SEQ);
     }
 
     @Test
