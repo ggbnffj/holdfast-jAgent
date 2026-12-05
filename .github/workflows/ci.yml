@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    name: JDK ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 编译目标是 Java 17，但 JDK 17 与 21 都要能构建并通过测试
+        java: ['17', '21']
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      # 各适配器的测试依赖内核的测试包，所以跑完整的生命周期，而不是只跑到 test
+      - name: Build and test
+        run: mvn -B verify

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>holdfast-bom</artifactId>
+    <packaging>pom</packaging>
+
+    <name>holdfast-bom</name>
+    <description>holdfast 制品的统一版本清单，宿主在 dependencyManagement 里导入它</description>
+
+    <!--
+        本制品只有版本清单，没有任何代码与依赖。
+        清单来自父 POM 的 dependencyManagement，即除 bom 自身外的六个制品；不要在这里加别的内容。
+    -->
+</project>

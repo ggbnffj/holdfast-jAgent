@@ -22,6 +22,9 @@ node_modules/
 *.log
 logs/
 
+# 工单与规格区（本地 markdown tracker），默认不入库
+.scratch/
+
 # 操作系统
 .DS_Store
 Thumbs.db

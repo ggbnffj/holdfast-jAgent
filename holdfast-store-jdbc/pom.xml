@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>holdfast-store-jdbc</artifactId>
+
+    <name>holdfast-store-jdbc</name>
+    <description>执行存储的 JDBC 适配：会话、运行、条目、收件箱、台账、配置快照，以及执行权的获取、过闸、续租与释放</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-core</artifactId>
+        </dependency>
+
+        <!-- 以下全部是测试范围 -->
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-core</artifactId>
+            <version>${project.version}</version>
+            <classifier>tests</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

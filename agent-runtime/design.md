@@ -1871,7 +1871,7 @@ flowchart LR
 | D6 | 是否内置 Web 端点 | 内置，默认关闭，宿主显式开启；一期只做 Servlet 栈 |
 | D7 | 依赖策略 | 核心零依赖；JSON 经一个很小的端口由适配器实现；模型适配器用 JDK 自带的 HTTP 客户端，不引第三方 |
 | D8 | 会话排队默认策略 | 跟进；繁忙策略由调用方按次指定；不设等待时限，过载由队列长度上限来挡 |
-| D9 | 模块名、包名、groupId | 模块名 holdfast，制品名以 holdfast- 开头，配置前缀 holdfast；Java 公开类型沿用领域词，如 AgentClient；groupId 待定，形式为 io.github.<账号> |
+| D9 | 模块名、包名、groupId | 模块名 holdfast，制品名以 holdfast- 开头，配置前缀 holdfast；Java 公开类型沿用领域词，如 AgentClient；groupId 为 io.github.ggbnffj（2026-12-05 确认，形式为 io.github.<账号>，取仓库远端账号） |
 
 除九项之外，九轮问答还定了一批横跨各章的机制，各自的决策记录如下：
 
