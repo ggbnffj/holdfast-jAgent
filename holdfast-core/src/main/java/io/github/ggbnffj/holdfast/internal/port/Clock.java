@@ -23,4 +23,11 @@ public interface Clock {
      * @return 当前时间
      */
     Instant now();
+
+    /**
+     * 单调时钟的纳秒读数，只用于测量间隔，不表示时刻。
+     *
+     * @return 单调递增的纳秒数
+     */
+    long nanoTime();
 }

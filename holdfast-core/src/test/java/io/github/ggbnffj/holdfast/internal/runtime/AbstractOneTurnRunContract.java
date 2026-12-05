@@ -96,6 +96,7 @@ public abstract class AbstractOneTurnRunContract {
     private static final Usage USAGE = new Usage(3, 5);
     private static final String NO_SUCH_SESSION = "no-such-session";
     private static final String EVENT_SEPARATOR = ":";
+    private static final Duration EVENT_WAIT = Duration.ofSeconds(5);
 
     protected final VirtualClock clock = new VirtualClock();
     protected final ManualExecutor executor = new ManualExecutor();
@@ -188,12 +189,18 @@ public abstract class AbstractOneTurnRunContract {
         EntryPayload runFinished = new EntryPayload.RunFinished(RunStatus.COMPLETED, FinishCause.GOAL_REACHED, USAGE);
         assertThat(entries.get(FIRST_RUN_ENTRIES - 1).payload()).isEqualTo(runFinished);
 
+        assertThat(events.awaitTerminated(EVENT_WAIT)).as("事件流已经收尾").isTrue();
         assertThat(events.completed()).isTrue();
-        assertThat(events.typeNames()).containsExactly("RunStarted", "MessageCompleted", "RunCompleted");
-        assertThat(events.events()).extracting(AgentEvent::seq)
+        assertThat(events.typeNames()).containsExactly("RunStarted", "MessageDelta", "MessageCompleted",
+                "RunCompleted");
+        assertThat(events.events())
+                .filteredOn(event -> event instanceof AgentEvent.Persistent)
+                .extracting(event -> ((AgentEvent.Persistent) event).seq())
                 .containsExactly(STARTED_SEQ, ASSISTANT_SEQ, FINISHED_SEQ);
+        assertThat(events.events().get(1)).isEqualTo(new AgentEvent.MessageDelta(session.sessionId(),
+                handle.runId(), ANSWER));
         String startedId = session.sessionId().value() + EVENT_SEPARATOR + STARTED_SEQ;
-        assertThat(events.events().get(0).eventId()).isEqualTo(startedId);
+        assertThat(((AgentEvent.Persistent) events.events().get(0)).eventId()).isEqualTo(startedId);
 
         assertThat(model.requests()).hasSize(1);
         ModelRequest request = model.requests().get(0);
@@ -231,6 +238,7 @@ public abstract class AbstractOneTurnRunContract {
         List<Entry> entries = session.entries(FROM_START);
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, RUN_FINISHED);
         EntrySequences.assertContiguous(entries, FIRST_SEQ);
+        assertThat(events.awaitTerminated(EVENT_WAIT)).as("事件流已经收尾").isTrue();
         assertThat(events.typeNames()).containsExactly("RunStarted", "RunFailed");
         boolean reclaimable = store.acquire(session.sessionId(), handle.runId(), HolderToken.issue(), LEASE);
         assertThat(reclaimable).as("运行结束后执行权已释放").isTrue();
@@ -332,7 +340,7 @@ public abstract class AbstractOneTurnRunContract {
     }
 
     @Test
-    void shouldDeliverEveryEventToASubscriberThatArrivesLate() {
+    void shouldDeliverEveryPersistentEventToASubscriberThatArrivesLate() {
         model.willReply(ANSWER);
         AgentSession session = openSession();
         RunHandle handle = session.send(Message.of(QUESTION));
@@ -340,8 +348,11 @@ public abstract class AbstractOneTurnRunContract {
 
         EventCollector late = EventCollector.subscribe(handle.events());
 
+        assertThat(late.awaitTerminated(EVENT_WAIT)).as("晚订阅的流已经收尾").isTrue();
         assertThat(late.completed()).isTrue();
-        assertThat(late.typeNames()).containsExactly("RunStarted", "MessageCompleted", "RunCompleted");
+        assertThat(late.typeNames()).as("文本增量不补发").containsExactly("RunStarted", "MessageCompleted",
+                "RunCompleted");
+        assertThat(late.events()).filteredOn(event -> event instanceof AgentEvent.MessageDelta).isEmpty();
     }
 
     @Test

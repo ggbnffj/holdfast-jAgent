@@ -58,7 +58,7 @@ class SchemaVersionTest {
 
         database.store(UPGRADE_PREFIX, true);
 
-        assertThat(database.schemaVersion(UPGRADE_PREFIX)).isEqualTo(1);
+        assertThat(database.schemaVersion(UPGRADE_PREFIX)).isEqualTo(2);
     }
 
     @Test
@@ -67,11 +67,11 @@ class SchemaVersionTest {
         database.store(NEWER_PREFIX, true);
         database.execute("DELETE FROM " + NEWER_PREFIX + "_schema_version");
         database.execute("INSERT INTO " + NEWER_PREFIX + "_schema_version (version, applied_at)"
-                + " VALUES (2, CURRENT_TIMESTAMP(6))");
+                + " VALUES (3, CURRENT_TIMESTAMP(6))");
 
         assertThatThrownBy(() -> database.store(NEWER_PREFIX, false))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("比内核支持的 1 新");
+                .hasMessageContaining("比内核支持的 2 新");
     }
 
     @Test
@@ -86,6 +86,6 @@ class SchemaVersionTest {
 
         database.store(OLDER_PREFIX, true);
 
-        assertThat(database.schemaVersion(OLDER_PREFIX)).isEqualTo(1);
+        assertThat(database.schemaVersion(OLDER_PREFIX)).isEqualTo(2);
     }
 }

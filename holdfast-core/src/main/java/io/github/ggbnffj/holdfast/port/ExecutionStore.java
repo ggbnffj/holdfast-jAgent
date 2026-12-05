@@ -82,6 +82,14 @@ public interface ExecutionStore {
     Optional<RunRecord> run(RunId runId);
 
     /**
+     * 读运行上暂存的生成中文本。它是模型还在输出时的进度，不是条目；回合完成后由助手条目取代并清除。
+     *
+     * @param runId 运行标识
+     * @return 暂存文本，没有时为空
+     */
+    Optional<String> progress(RunId runId);
+
+    /**
      * 取会话里最早受理的、仍在排队中的运行。
      *
      * @param sessionId 会话标识
@@ -124,7 +132,7 @@ public interface ExecutionStore {
     /**
      * 一次提交里的一条写入。
      */
-    sealed interface Write permits AppendEntry, UpdateRun, ReleaseExecutionRight {
+    sealed interface Write permits AppendEntry, UpdateRun, ReleaseExecutionRight, UpdateProgress {
     }
 
     /**
@@ -147,5 +155,22 @@ public interface ExecutionStore {
      * 释放执行权：清掉会话行上的当前运行、持有者令牌与租约。
      */
     record ReleaseExecutionRight() implements Write {
+    }
+
+    /**
+     * 更新运行上暂存的生成中文本：只改动进度，不碰状态、计数与结束信息。空串表示清除。
+     *
+     * 只有仅包含这一条写入的提交才允许延迟，写条目、改运行状态、放行写工具的提交都不得延迟。
+     *
+     * @param text 暂存文本，空串表示清除
+     */
+    record UpdateProgress(String text) implements Write {
+
+        /**
+         * 校验暂存文本存在。
+         */
+        public UpdateProgress {
+            Objects.requireNonNull(text, "暂存文本不能为空");
+        }
     }
 }

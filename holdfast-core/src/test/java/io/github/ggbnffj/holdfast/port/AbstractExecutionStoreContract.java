@@ -3,6 +3,7 @@ package io.github.ggbnffj.holdfast.port;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendEntry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.ReleaseExecutionRight;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.RunDraft;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateProgress;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.Write;
 import org.junit.jupiter.api.Test;
 
@@ -275,6 +276,39 @@ public abstract class AbstractExecutionStoreContract {
         assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
                 List.of(new AppendEntry(first)))).isInstanceOf(IllegalStateException.class);
         assertThat(store().entries(session.sessionId(), 0)).extracting(Entry::seq).containsExactly(FIRST_SEQ);
+    }
+
+    @Test
+    void shouldPersistProgressThroughAFencedCommit() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        assertThat(store().progress(run.runId())).isEmpty();
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new UpdateProgress("第一段")))).isTrue();
+
+        assertThat(store().progress(run.runId())).contains("第一段");
+        assertThat(store().run(run.runId())).as("进度不改运行行").contains(run);
+        assertThat(store().entries(session.sessionId(), 0)).as("进度不是条目").isEmpty();
+
+        assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new UpdateProgress("")))).isTrue();
+
+        assertThat(store().progress(run.runId())).isEmpty();
+    }
+
+    @Test
+    void shouldRejectAProgressUpdateFromAForeignHolder() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE);
+
+        assertThat(store().commit(session.sessionId(), run.runId(), HolderToken.issue(), LEASE,
+                List.of(new UpdateProgress("伪造")))).isFalse();
+
+        assertThat(store().progress(run.runId())).isEmpty();
     }
 
     @Test

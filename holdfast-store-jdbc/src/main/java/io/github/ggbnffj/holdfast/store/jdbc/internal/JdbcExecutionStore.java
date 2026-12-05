@@ -80,6 +80,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 读运行失败。 */
     private static final String READ_RUN_FAILED = "读取运行失败";
 
+    /** 读运行上暂存的生成中文本失败。 */
+    private static final String READ_PROGRESS_FAILED = "读取运行上暂存的生成中文本失败";
+
     /** 读排队运行失败。 */
     private static final String READ_QUEUE_FAILED = "读取排队中的运行失败";
 
@@ -314,6 +317,30 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 读运行上暂存的生成中文本。
+     *
+     * @param runId 运行标识
+     * @return 暂存文本，没有时为空
+     */
+    @Override
+    public Optional<String> progress(RunId runId) {
+        String sql = "SELECT progress_text FROM " + runTable + " WHERE id = ?";
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.ofNullable(result.getString("progress_text")) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_PROGRESS_FAILED, exception);
+        }
+    }
+
+    /**
      * 取会话里最早受理的、仍在排队中的运行。
      *
      * @param sessionId 会话标识
@@ -416,6 +443,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
             update(connection, run);
         } else if (write instanceof ReleaseExecutionRight) {
             release(connection, sessionId, runId, token);
+        } else if (write instanceof UpdateProgress update) {
+            updateProgress(connection, runId, update.text());
         } else {
             throw new IllegalArgumentException("不认识的写入类型：" + write.getClass().getName());
         }
@@ -463,6 +492,25 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setObject(6, run.finishedAt() == null ? null : local(run.finishedAt()));
             statement.setLong(7, requiredId(run.runId()));
             statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 更新运行上暂存的生成中文本：只碰这一列，空串写成空值。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param text       暂存文本
+     * @throws SQLException 执行失败
+     */
+    private void updateProgress(Connection connection, RunId runId, String text) throws SQLException {
+        String sql = "UPDATE " + runTable + " SET progress_text = ? WHERE id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, text.isEmpty() ? null : text);
+            statement.setLong(2, requiredId(runId));
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("更新生成中文本失败：运行不存在，整批回滚");
+            }
         }
     }
 

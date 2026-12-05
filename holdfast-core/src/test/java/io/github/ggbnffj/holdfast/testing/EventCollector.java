@@ -2,28 +2,31 @@ package io.github.ggbnffj.holdfast.testing;
 
 import io.github.ggbnffj.holdfast.AgentEvent;
 
-import java.util.ArrayList;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
  * 事件收集器：订阅一个运行的事件流，把收到的事件按顺序记下来，供测试断言。
  *
  * 职责说明：
- * 实现了响应式流的订阅者，一订阅就申请全部事件，不做背压。测试在运行结束后直接读列表。
+ * 实现了响应式流的订阅者，一订阅就申请全部事件，不做背压。事件在分发线程上异步到达，
+ * 所以测试在运行结束后要用等待方法确认流已经收尾，再读列表。列表本身线程安全。
  *
  * @author liushuo
  * @date 2026/12/05
  */
 public final class EventCollector implements Flow.Subscriber<AgentEvent> {
 
-    private static final int LIST_CAPACITY = 16;
-
-    private final List<AgentEvent> events = new ArrayList<>(LIST_CAPACITY);
-    private final List<Throwable> failures = new ArrayList<>(1);
-    private Flow.Subscription subscription;
-    private boolean completed;
+    private final List<AgentEvent> events = new CopyOnWriteArrayList<>();
+    private final List<Throwable> failures = new CopyOnWriteArrayList<>();
+    private final CountDownLatch terminated = new CountDownLatch(1);
+    private final Object eventLock = new Object();
+    private volatile boolean completed;
 
     /**
      * 订阅一个事件流。
@@ -39,27 +42,36 @@ public final class EventCollector implements Flow.Subscriber<AgentEvent> {
 
     /**
      * 一订阅就申请全部事件。
+     *
+     * @param newSubscription 订阅凭证
      */
     @Override
     public void onSubscribe(Flow.Subscription newSubscription) {
-        subscription = newSubscription;
-        subscription.request(Long.MAX_VALUE);
+        newSubscription.request(Long.MAX_VALUE);
     }
 
     /**
      * 把事件记到列表里。
+     *
+     * @param event 事件
      */
     @Override
     public void onNext(AgentEvent event) {
-        events.add(event);
+        synchronized (eventLock) {
+            events.add(event);
+            eventLock.notifyAll();
+        }
     }
 
     /**
-     * 把异常记下来。
+     * 把异常记下来并结束等待。
+     *
+     * @param throwable 异常
      */
     @Override
     public void onError(Throwable throwable) {
         failures.add(throwable);
+        terminated.countDown();
     }
 
     /**
@@ -68,6 +80,7 @@ public final class EventCollector implements Flow.Subscriber<AgentEvent> {
     @Override
     public void onComplete() {
         completed = true;
+        terminated.countDown();
     }
 
     /**
@@ -104,5 +117,46 @@ public final class EventCollector implements Flow.Subscriber<AgentEvent> {
      */
     public List<Throwable> failures() {
         return List.copyOf(failures);
+    }
+
+    /**
+     * 等至少收到指定数量的事件。
+     *
+     * @param count   事件数量
+     * @param timeout 最长等待时间
+     * @return 在时限内收够时为 true
+     */
+    public boolean awaitEventCount(int count, Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (eventLock) {
+            while (events.size() < count) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    return false;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(eventLock, remaining);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * 等事件流收尾，无论正常完成还是出错。
+     *
+     * @param timeout 最长等待时间
+     * @return 在时限内收尾时为 true
+     */
+    public boolean awaitTerminated(Duration timeout) {
+        try {
+            return terminated.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 }

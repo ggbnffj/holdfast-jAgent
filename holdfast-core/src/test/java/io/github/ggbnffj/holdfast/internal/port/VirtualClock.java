@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.port;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -18,6 +19,7 @@ public final class VirtualClock implements Clock {
     private static final String START = "2026-01-01T00:00:00Z";
 
     private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse(START));
+    private final AtomicLong nanoTime = new AtomicLong();
 
     /**
      * 取当前时间。
@@ -30,11 +32,22 @@ public final class VirtualClock implements Clock {
     }
 
     /**
-     * 让时间走过指定的长度。
+     * 单调时钟的纳秒读数。接口说明见时钟端口。
+     *
+     * @return 单调递增的纳秒数
+     */
+    @Override
+    public long nanoTime() {
+        return nanoTime.get();
+    }
+
+    /**
+     * 让时间走过指定的长度，墙钟与单调时钟一起前进。
      *
      * @param duration 要走过的长度
      */
     public void advance(Duration duration) {
         now.updateAndGet(current -> current.plus(duration));
+        nanoTime.addAndGet(duration.toNanos());
     }
 }

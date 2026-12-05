@@ -56,6 +56,9 @@ final class Kernel implements AgentClient {
     /** 持有者每次提交顺带续租的默认时长。 */
     private static final Duration DEFAULT_LEASE = Duration.ofSeconds(30);
 
+    /** 生成中文本的默认落库间隔。 */
+    private static final Duration DEFAULT_PROGRESS_PERSIST_INTERVAL = Duration.ofSeconds(1);
+
     /** 内存映射的初始容量，避免按默认值反复扩容。 */
     private static final int INITIAL_CAPACITY = 16;
 
@@ -80,6 +83,9 @@ final class Kernel implements AgentClient {
 
     /** 租约时长不是正数。 */
     private static final String LEASE_INVALID = "租约时长必须为正数";
+
+    /** 增量落库间隔为负数。 */
+    private static final String PROGRESS_INTERVAL_INVALID = "增量落库间隔不能为负数";
 
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
@@ -108,6 +114,9 @@ final class Kernel implements AgentClient {
     /** 持有者每次提交顺带续租的时长。 */
     private final Duration lease;
 
+    /** 生成中文本的落库间隔，零表示只推不存。 */
+    private final Duration progressPersistInterval;
+
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
 
@@ -131,15 +140,17 @@ final class Kernel implements AgentClient {
      * @param clock 时钟
      * @param runs  实例级运行执行器
      * @param lease 租约时长
+     * @param progressPersistInterval 生成中文本的落库间隔
      * @param channels 模型渠道到模型端口的映射
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
+            Duration progressPersistInterval, Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
         this.lease = lease;
+        this.progressPersistInterval = progressPersistInterval;
         this.channels = channels;
         this.agents = agents;
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
@@ -362,6 +373,15 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 生成中文本的落库间隔。
+     *
+     * @return 落库间隔，零表示只推不存
+     */
+    Duration progressPersistInterval() {
+        return progressPersistInterval;
+    }
+
+    /**
      * 内核的构建器：登记部件与智能体定义，构建时校验它们凑得齐。
      */
     public static final class Builder {
@@ -389,6 +409,9 @@ final class Kernel implements AgentClient {
 
         /** 租约时长。 */
         private Duration leaseTtl = DEFAULT_LEASE;
+
+        /** 生成中文本的落库间隔，零表示只推不存。 */
+        private Duration progressPersistInterval = DEFAULT_PROGRESS_PERSIST_INTERVAL;
 
         /**
          * 由内核创建构建器。
@@ -500,6 +523,22 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定生成中文本的落库间隔，不指定就取默认的一秒；零表示只推不存。
+         *
+         * @param interval 落库间隔
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 间隔为负数
+         */
+        public Builder progressPersistInterval(Duration interval) {
+            Objects.requireNonNull(interval, "增量落库间隔不能为空");
+            if (interval.isNegative()) {
+                throw new IllegalArgumentException(PROGRESS_INTERVAL_INVALID);
+            }
+            this.progressPersistInterval = interval;
+            return this;
+        }
+
+        /**
          * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
          *
          * @return 内核
@@ -519,7 +558,8 @@ final class Kernel implements AgentClient {
                 }
             }
             RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
-            return new Kernel(executionStore, clock, runs, leaseTtl, Map.copyOf(channels), Map.copyOf(agents));
+            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, Map.copyOf(channels),
+                    Map.copyOf(agents));
         }
     }
 }

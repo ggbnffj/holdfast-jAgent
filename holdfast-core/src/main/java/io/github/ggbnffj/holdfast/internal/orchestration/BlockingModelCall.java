@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 阻塞式模型调用：在运行的线程上把一次流式对话收完，汇总成回复或失败。
@@ -18,6 +19,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * 职责说明：
  * 模型端口给的是响应式流的发布者，运行循环是同步推进的。这里订阅它、申请全部片段、在运行线程上逐个等待，
  * 把文本增量拼成完整回复；流以完成片段结束时带回回复，以错误终止时按错误类别带回失败。
+ * 每收到一段增量都把文本交给观察者推送，模型暂时没有输出时按观察者给的周期醒来看一次进度是否需要落库。
  *
  * 约束说明：
  * 适配器必须把错误归到九类之一。没有归类的异常按响应无法解析处理，并记一条带堆栈的错误日志。
@@ -52,12 +54,13 @@ final class BlockingModelCall {
     /**
      * 发起一次流式对话并等到它结束。
      *
-     * @param model   模型端口
-     * @param request 模型输入
+     * @param model    模型端口
+     * @param request  模型输入
+     * @param observer 实时增量与空闲时刻的观察者
      * @return 回复，或带错误类别的失败
      * @throws IllegalStateException 等待期间线程被中断
      */
-    static TurnResult call(ModelPort model, ModelRequest request) {
+    static TurnResult call(ModelPort model, ModelRequest request, ModelStreamObserver observer) {
         BlockingQueue<Object> signals = new LinkedBlockingQueue<>();
         try {
             model.stream(request).subscribe(new ChunkSubscriber(signals));
@@ -66,12 +69,18 @@ final class BlockingModelCall {
         }
         StringBuilder text = new StringBuilder();
         while (true) {
-            Object signal = await(signals);
+            Object signal = await(signals, observer);
+            if (signal == null) {
+                observer.onIdle();
+                continue;
+            }
             if (signal == END_OF_STREAM) {
                 return new TurnResult.Failed(ModelErrorCategory.UNPARSEABLE_RESPONSE, STREAM_ENDED);
             }
             if (signal instanceof ModelChunk.TextDelta delta) {
                 text.append(delta.text());
+                observer.onDelta(delta.text());
+                observer.onIdle();
             } else if (signal instanceof ModelChunk.Completed completed) {
                 return new TurnResult.Replied(text.toString(), completed.usage());
             } else if (signal instanceof ModelException failure) {
@@ -83,15 +92,17 @@ final class BlockingModelCall {
     }
 
     /**
-     * 取走下一个信号，没有就等。
+     * 取走下一个信号；观察者给了空闲周期时最多等这么久，超时返回空。
      *
-     * @param signals 订阅者转交片段与终止信号的队列
-     * @return 片段、错误或流结束的记号
+     * @param signals  订阅者转交片段与终止信号的队列
+     * @param observer 实时增量与空闲时刻的观察者
+     * @return 片段、错误或流结束的记号；空闲超时时为空
      * @throws IllegalStateException 等待期间线程被中断
      */
-    private static Object await(BlockingQueue<Object> signals) {
+    private static Object await(BlockingQueue<Object> signals, ModelStreamObserver observer) {
         try {
-            return signals.take();
+            long idle = observer.idleMillis();
+            return idle <= 0 ? signals.take() : signals.poll(idle, TimeUnit.MILLISECONDS);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(INTERRUPTED, exception);

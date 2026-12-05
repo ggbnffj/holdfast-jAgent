@@ -99,6 +99,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
 
         private final Map<SessionId, SessionRow> sessions = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<RunId, RunRecord> runs = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<RunId, String> progress = new HashMap<>(MAP_CAPACITY);
         private final Map<SessionId, List<Entry>> entries = new HashMap<>(MAP_CAPACITY);
         private final Map<IdempotencyKey, RunId> idempotency = new LinkedHashMap<>(MAP_CAPACITY);
 
@@ -106,6 +107,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             State next = new State();
             next.sessions.putAll(sessions);
             next.runs.putAll(runs);
+            next.progress.putAll(progress);
             next.idempotency.putAll(idempotency);
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
@@ -198,6 +200,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                 updateRun(next, runId, update.run());
             } else if (write instanceof ReleaseExecutionRight) {
                 next.sessions.put(sessionId, next.sessions.get(sessionId).release());
+            } else if (write instanceof UpdateProgress update) {
+                updateProgress(next, sessionId, runId, update.text());
             }
         }
     }
@@ -224,6 +228,19 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         next.runs.put(runId, run);
     }
 
+    private void updateProgress(State next, SessionId sessionId, RunId runId, String text) {
+        RunRecord current = next.runs.get(runId);
+        boolean foreign = current == null || !current.sessionId().equals(sessionId);
+        if (foreign) {
+            throw new IllegalArgumentException("运行记录不存在，或不属于本次提交的会话");
+        }
+        if (text.isEmpty()) {
+            next.progress.remove(runId);
+        } else {
+            next.progress.put(runId, text);
+        }
+    }
+
     /**
      * 按标识读会话。接口说明见执行存储端口。
      */
@@ -242,6 +259,16 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     public Optional<RunRecord> run(RunId runId) {
         synchronized (lock) {
             return Optional.ofNullable(state.runs.get(runId));
+        }
+    }
+
+    /**
+     * 读运行上暂存的生成中文本。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<String> progress(RunId runId) {
+        synchronized (lock) {
+            return Optional.ofNullable(state.progress.get(runId));
         }
     }
 

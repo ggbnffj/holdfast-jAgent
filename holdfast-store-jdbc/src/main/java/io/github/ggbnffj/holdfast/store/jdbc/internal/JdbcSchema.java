@@ -32,7 +32,7 @@ import java.util.List;
 final class JdbcSchema {
 
     /** 内核支持的模式版本。 */
-    static final int CURRENT_VERSION = 1;
+    static final int CURRENT_VERSION = 2;
 
     /** 脚本所在的类路径根目录。 */
     private static final String RESOURCE_ROOT = "holdfast/store/";
@@ -47,7 +47,8 @@ final class JdbcSchema {
     private static final String COMMENT_PREFIX = "--";
 
     /** 逐版本的模式脚本。 */
-    private static final List<Migration> MIGRATIONS = List.of(new Migration(1, "V1__init.sql"));
+    private static final List<Migration> MIGRATIONS = List.of(new Migration(1, "V1__init.sql"),
+            new Migration(2, "V2__progress.sql"));
 
     /** 数据源。 */
     private final DataSource dataSource;

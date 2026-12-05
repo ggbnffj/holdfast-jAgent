@@ -3,12 +3,15 @@ package io.github.ggbnffj.holdfast;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.SessionId;
 
+import java.util.Objects;
+
 /**
- * 运行事件：订阅者从事件流里收到的持久事件。
+ * 运行事件：订阅者从事件流里收到的东西。
  *
  * 职责说明：
- * 每个事件对应一条已落库的条目，事件标识是会话标识冒号顺序号，可以直接当断线续传的游标。
- * 持久事件至少一次投递，所以订阅者要能容忍重复。
+ * 事件分两类。持久事件对应一条已落库的条目，事件标识是会话标识冒号顺序号，可以直接当断线续传的游标，
+ * 至少一次投递，所以订阅者要能容忍重复。文本增量是尽力而为的实时信号，不落库、不带顺序号，
+ * 晚订阅的订阅者不会补收，最终文本以完成事件里的全文为准。
  *
  * @author liushuo
  * @date 2026/12/05
@@ -23,13 +26,6 @@ public sealed interface AgentEvent {
     SessionId sessionId();
 
     /**
-     * 对应条目的顺序号。
-     *
-     * @return 顺序号
-     */
-    long seq();
-
-    /**
      * 发出事件的运行。
      *
      * @return 运行标识
@@ -37,12 +33,52 @@ public sealed interface AgentEvent {
     RunId runId();
 
     /**
-     * 事件标识：会话标识冒号顺序号。
+     * 持久事件：对应一条已落库的条目，带顺序号，可以按标识去重与续传。
      *
-     * @return 事件标识
+     * @author liushuo
+     * @date 2026/12/05
      */
-    default String eventId() {
-        return sessionId().value() + ":" + seq();
+    sealed interface Persistent extends AgentEvent {
+
+        /**
+         * 对应条目的顺序号。
+         *
+         * @return 顺序号
+         */
+        long seq();
+
+        /**
+         * 事件标识：会话标识冒号顺序号。
+         *
+         * @return 事件标识
+         */
+        default String eventId() {
+            return sessionId().value() + ":" + seq();
+        }
+    }
+
+    /**
+     * 模型输出文本增量，尽力而为。流式生成期间实时到达，不属于持久事件。
+     *
+     * @param sessionId 会话标识
+     * @param runId     运行标识
+     * @param text      这一段的文本
+     * @author liushuo
+     * @date 2026/12/05
+     */
+    record MessageDelta(SessionId sessionId, RunId runId, String text) implements AgentEvent {
+
+        /** 文本增量缺失时报告的原因。 */
+        private static final String TEXT_REQUIRED = "文本增量不能为空";
+
+        /**
+         * 校验文本存在。
+         */
+        public MessageDelta {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(text, TEXT_REQUIRED);
+        }
     }
 
     /**
@@ -52,7 +88,7 @@ public sealed interface AgentEvent {
      * @param seq       顺序号
      * @param runId     运行标识
      */
-    record RunStarted(SessionId sessionId, long seq, RunId runId) implements AgentEvent {
+    record RunStarted(SessionId sessionId, long seq, RunId runId) implements Persistent {
     }
 
     /**
@@ -63,7 +99,7 @@ public sealed interface AgentEvent {
      * @param runId     运行标识
      * @param text      回复的完整文本
      */
-    record MessageCompleted(SessionId sessionId, long seq, RunId runId, String text) implements AgentEvent {
+    record MessageCompleted(SessionId sessionId, long seq, RunId runId, String text) implements Persistent {
     }
 
     /**
@@ -74,7 +110,7 @@ public sealed interface AgentEvent {
      * @param runId     运行标识
      * @param outcome   最终结果
      */
-    record RunCompleted(SessionId sessionId, long seq, RunId runId, RunOutcome outcome) implements AgentEvent {
+    record RunCompleted(SessionId sessionId, long seq, RunId runId, RunOutcome outcome) implements Persistent {
     }
 
     /**
@@ -85,6 +121,6 @@ public sealed interface AgentEvent {
      * @param runId     运行标识
      * @param outcome   最终结果
      */
-    record RunFailed(SessionId sessionId, long seq, RunId runId, RunOutcome outcome) implements AgentEvent {
+    record RunFailed(SessionId sessionId, long seq, RunId runId, RunOutcome outcome) implements Persistent {
     }
 }

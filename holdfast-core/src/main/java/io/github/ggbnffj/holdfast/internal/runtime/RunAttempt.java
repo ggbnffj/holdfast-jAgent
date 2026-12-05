@@ -159,8 +159,12 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.RunStarted(sessionId, started.seq(), runId));
 
+        ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
+                ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
+        RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress);
         TurnResult turn = kernel.strategy(definition.mode())
-                .run(definition, state.entries(), kernel.model(definition.modelChannel()));
+                .run(definition, state.entries(), kernel.model(definition.modelChannel()), observer);
+        progress.stop();
         if (turn instanceof TurnResult.Replied replied) {
             reply(run, state, holder, replied);
         } else {
@@ -194,7 +198,7 @@ final class RunAttempt {
         Entry assistant = state.propose(runId, FIRST_TURN,
                 new EntryPayload.AssistantMessage(replied.text(), replied.usage()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(assistant),
-                new ExecutionStore.UpdateRun(counted.record())))) {
+                new ExecutionStore.UpdateRun(counted.record()), new ExecutionStore.UpdateProgress("")))) {
             lost();
             return;
         }
@@ -218,7 +222,7 @@ final class RunAttempt {
         Entry entry = state.propose(runId, OUTSIDE_TURNS,
                 new EntryPayload.RunFinished(record.status(), cause, record.usage()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry), new ExecutionStore.UpdateRun(record),
-                new ExecutionStore.ReleaseExecutionRight()))) {
+                new ExecutionStore.UpdateProgress(""), new ExecutionStore.ReleaseExecutionRight()))) {
             lost();
             return;
         }

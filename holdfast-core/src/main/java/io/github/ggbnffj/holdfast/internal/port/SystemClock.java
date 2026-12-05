@@ -28,4 +28,14 @@ public final class SystemClock implements Clock {
     public Instant now() {
         return Instant.now();
     }
+
+    /**
+     * 操作系统的单调时钟。接口说明见时钟端口。
+     *
+     * @return 单调递增的纳秒数
+     */
+    @Override
+    public long nanoTime() {
+        return System.nanoTime();
+    }
 }
