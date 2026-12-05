@@ -3,6 +3,7 @@ package io.github.ggbnffj.holdfast.internal.orchestration;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.ToolSpec;
 
 import java.util.List;
 
@@ -25,7 +26,9 @@ public interface RunStrategy {
      * @param entries    已落库的条目，按顺序号升序
      * @param model      定义所指渠道的模型端口
      * @param observer   实时增量与空闲时刻的观察者
+     * @param tools      模型可见的工具描述
      * @return 这个回合的结果
      */
-    TurnResult run(AgentDefinition definition, List<Entry> entries, ModelPort model, ModelStreamObserver observer);
+    TurnResult run(AgentDefinition definition, List<Entry> entries, ModelPort model, ModelStreamObserver observer,
+            List<ToolSpec> tools);
 }

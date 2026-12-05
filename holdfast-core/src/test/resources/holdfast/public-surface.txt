@@ -17,6 +17,7 @@ class io.github.ggbnffj.holdfast.AgentClient
 class io.github.ggbnffj.holdfast.AgentDefinition
 class io.github.ggbnffj.holdfast.AgentEvent
 class io.github.ggbnffj.holdfast.AgentSession
+class io.github.ggbnffj.holdfast.AgentTool
 class io.github.ggbnffj.holdfast.Budget
 class io.github.ggbnffj.holdfast.Message
 class io.github.ggbnffj.holdfast.OrchestrationMode
@@ -24,6 +25,7 @@ class io.github.ggbnffj.holdfast.RunHandle
 class io.github.ggbnffj.holdfast.RunOutcome
 class io.github.ggbnffj.holdfast.RunSpec
 class io.github.ggbnffj.holdfast.SessionSpec
+class io.github.ggbnffj.holdfast.ToolParam
 
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
@@ -32,6 +34,7 @@ class io.github.ggbnffj.holdfast.port.EntryPayload
 class io.github.ggbnffj.holdfast.port.EntryType
 class io.github.ggbnffj.holdfast.port.ExecutionStore
 class io.github.ggbnffj.holdfast.port.FinishCause
+class io.github.ggbnffj.holdfast.port.FinishReason
 class io.github.ggbnffj.holdfast.port.HolderToken
 class io.github.ggbnffj.holdfast.port.IdempotencyKey
 class io.github.ggbnffj.holdfast.port.JsonCodec
@@ -41,11 +44,15 @@ class io.github.ggbnffj.holdfast.port.ModelException
 class io.github.ggbnffj.holdfast.port.ModelMessage
 class io.github.ggbnffj.holdfast.port.ModelPort
 class io.github.ggbnffj.holdfast.port.ModelRequest
+class io.github.ggbnffj.holdfast.port.RiskLevel
 class io.github.ggbnffj.holdfast.port.RunId
 class io.github.ggbnffj.holdfast.port.RunRecord
 class io.github.ggbnffj.holdfast.port.RunStatus
 class io.github.ggbnffj.holdfast.port.SessionId
 class io.github.ggbnffj.holdfast.port.SessionRecord
+class io.github.ggbnffj.holdfast.port.ToolCall
+class io.github.ggbnffj.holdfast.port.ToolSpec
+class io.github.ggbnffj.holdfast.port.ToolStatus
 class io.github.ggbnffj.holdfast.port.Usage
 
 # 执行器配置：由 spring-boot-starter 绑定。线程模式默认 platform，虚拟线程需要 JDK 21 及以上；
@@ -56,6 +63,10 @@ property holdfast.executor.max-concurrent-runs
 # 生成中文本的落库间隔：默认 1 秒，0 表示只推不存。
 property holdfast.progress.persist-interval
 
+# 工具：单次调用超时默认 30 秒；结果落库内联上限默认 256 KB。
+property holdfast.tools.timeout
+property holdfast.tools.result-max-bytes
+
 # JDBC 存储适配：宿主经装配入口提供数据源与 JSON 编解码器。
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStores
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
@@ -65,4 +76,6 @@ entry session.created
 entry run.started
 entry message.user
 entry message.assistant
+entry tool.call
+entry tool.result
 entry run.finished

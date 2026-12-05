@@ -4,6 +4,7 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.ToolSpec;
 
 import java.util.List;
 
@@ -38,11 +39,12 @@ public final class ReActStrategy implements RunStrategy {
      * @param entries    已落库的条目，按顺序号升序
      * @param model      定义所指渠道的模型端口
      * @param observer   实时增量与空闲时刻的观察者
+     * @param tools      模型可见的工具描述
      * @return 这个回合的结果
      */
     @Override
     public TurnResult run(AgentDefinition definition, List<Entry> entries, ModelPort model,
-            ModelStreamObserver observer) {
-        return BlockingModelCall.call(model, assembler.assemble(definition, entries), observer);
+            ModelStreamObserver observer, List<ToolSpec> tools) {
+        return BlockingModelCall.call(model, assembler.assemble(definition, entries, tools), observer);
     }
 }

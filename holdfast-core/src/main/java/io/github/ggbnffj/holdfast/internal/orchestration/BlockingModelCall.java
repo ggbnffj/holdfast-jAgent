@@ -5,9 +5,12 @@ import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelException;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
+import io.github.ggbnffj.holdfast.port.ToolCall;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -18,8 +21,9 @@ import java.util.concurrent.TimeUnit;
  *
  * 职责说明：
  * 模型端口给的是响应式流的发布者，运行循环是同步推进的。这里订阅它、申请全部片段、在运行线程上逐个等待，
- * 把文本增量拼成完整回复；流以完成片段结束时带回回复，以错误终止时按错误类别带回失败。
- * 每收到一段增量都把文本交给观察者推送，模型暂时没有输出时按观察者给的周期醒来看一次进度是否需要落库。
+ * 把文本增量拼成完整回复、把拼好的工具调用收集起来；流以完成片段结束时带回回复与结束原因，
+ * 以错误终止时按错误类别带回失败。每收到一段增量都把文本交给观察者推送，模型暂时没有输出时按观察者给的周期
+ * 醒来看一次进度是否需要落库。
  *
  * 约束说明：
  * 适配器必须把错误归到九类之一。没有归类的异常按响应无法解析处理，并记一条带堆栈的错误日志。
@@ -41,6 +45,9 @@ final class BlockingModelCall {
 
     /** 等待模型输出时线程被中断。 */
     private static final String INTERRUPTED = "等待模型输出时线程被中断";
+
+    /** 一次响应通常不带很多工具调用，列表按这个容量起步。 */
+    private static final int TOOL_CALL_CAPACITY = 2;
 
     /** 订阅者放在队列末尾的记号，表示模型流已经正常结束。 */
     private static final Object END_OF_STREAM = new Object();
@@ -68,6 +75,7 @@ final class BlockingModelCall {
             return unclassified(exception);
         }
         StringBuilder text = new StringBuilder();
+        List<ToolCall> toolCalls = new ArrayList<>(TOOL_CALL_CAPACITY);
         while (true) {
             Object signal = await(signals, observer);
             if (signal == null) {
@@ -81,8 +89,10 @@ final class BlockingModelCall {
                 text.append(delta.text());
                 observer.onDelta(delta.text());
                 observer.onIdle();
+            } else if (signal instanceof ModelChunk.ToolCallRequest toolCall) {
+                toolCalls.add(toolCall.call());
             } else if (signal instanceof ModelChunk.Completed completed) {
-                return new TurnResult.Replied(text.toString(), completed.usage());
+                return new TurnResult.Replied(text.toString(), completed.usage(), toolCalls, completed.reason());
             } else if (signal instanceof ModelException failure) {
                 return new TurnResult.Failed(failure.category(), String.valueOf(failure.getMessage()));
             } else {

@@ -1,10 +1,12 @@
 package io.github.ggbnffj.holdfast.internal.port;
 
+import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.ModelChunk;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelException;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
+import io.github.ggbnffj.holdfast.port.ToolCall;
 import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.util.ArrayDeque;
@@ -52,7 +54,61 @@ public final class ScriptedFakeModel implements ModelPort {
      * @return 自身，便于链式排脚本
      */
     public ScriptedFakeModel willReply(String text, Usage usage) {
-        List<ModelChunk> chunks = List.of(new ModelChunk.TextDelta(text), new ModelChunk.Completed(usage));
+        return respond(text, List.of(), usage, FinishReason.STOP);
+    }
+
+    /**
+     * 排一步回复，并指定结束原因。
+     *
+     * @param text   回复文本
+     * @param usage  用量
+     * @param reason 结束原因
+     * @return 自身，便于链式排脚本
+     */
+    public ScriptedFakeModel willReply(String text, Usage usage, FinishReason reason) {
+        return respond(text, List.of(), usage, reason);
+    }
+
+    /**
+     * 排一步工具调用：没有文本，结束原因为工具调用。
+     *
+     * @param calls 工具调用
+     * @param usage 用量
+     * @return 自身，便于链式排脚本
+     */
+    public ScriptedFakeModel willCallTools(List<ToolCall> calls, Usage usage) {
+        return respond("", calls, usage, FinishReason.TOOL_CALLS);
+    }
+
+    /**
+     * 排一步被长度截断的工具调用：内核不得执行整批调用。
+     *
+     * @param calls 工具调用
+     * @param usage 用量
+     * @return 自身，便于链式排脚本
+     */
+    public ScriptedFakeModel willCallToolsAndTruncate(List<ToolCall> calls, Usage usage) {
+        return respond("", calls, usage, FinishReason.LENGTH);
+    }
+
+    /**
+     * 排一步响应：可选的文本、若干工具调用与一个带结束原因的完成片段。
+     *
+     * @param text   文本，空串表示没有文本
+     * @param calls  工具调用
+     * @param usage  用量
+     * @param reason 结束原因
+     * @return 自身，便于链式排脚本
+     */
+    public ScriptedFakeModel respond(String text, List<ToolCall> calls, Usage usage, FinishReason reason) {
+        List<ModelChunk> chunks = new ArrayList<>(calls.size() + 2);
+        if (!text.isEmpty()) {
+            chunks.add(new ModelChunk.TextDelta(text));
+        }
+        for (ToolCall call : calls) {
+            chunks.add(new ModelChunk.ToolCallRequest(call));
+        }
+        chunks.add(new ModelChunk.Completed(usage, reason));
         steps.addLast(new Step(chunks, null));
         return this;
     }

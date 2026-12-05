@@ -1,7 +1,11 @@
 package io.github.ggbnffj.holdfast.internal.orchestration;
 
+import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
+import io.github.ggbnffj.holdfast.port.ToolCall;
 import io.github.ggbnffj.holdfast.port.Usage;
+
+import java.util.List;
 
 /**
  * 一个回合的结果：模型要么给了回复，要么调用失败。
@@ -15,12 +19,32 @@ import io.github.ggbnffj.holdfast.port.Usage;
 public sealed interface TurnResult permits TurnResult.Replied, TurnResult.Failed {
 
     /**
-     * 模型给了回复。
+     * 模型给了回复，可以带工具调用。
      *
-     * @param text  回复的完整文本
-     * @param usage 这次响应的用量
+     * @param text         回复的完整文本
+     * @param usage        这次响应的用量
+     * @param toolCalls    模型发起的工具调用，按到达顺序
+     * @param finishReason 结束原因，长度截断时带工具调用的整批调用不得执行
      */
-    record Replied(String text, Usage usage) implements TurnResult {
+    record Replied(String text, Usage usage, List<ToolCall> toolCalls, FinishReason finishReason)
+            implements TurnResult {
+
+        /**
+         * 冻结工具调用列表。
+         */
+        public Replied {
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+        }
+
+        /**
+         * 不带工具调用、正常结束的回复。
+         *
+         * @param text  回复文本
+         * @param usage 用量
+         */
+        public Replied(String text, Usage usage) {
+            this(text, usage, List.of(), FinishReason.STOP);
+        }
     }
 
     /**

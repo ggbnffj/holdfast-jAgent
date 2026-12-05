@@ -7,6 +7,8 @@ import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
+import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
 import io.github.ggbnffj.holdfast.internal.orchestration.RunStrategy;
 import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
@@ -14,7 +16,9 @@ import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
@@ -24,8 +28,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -59,6 +65,12 @@ final class Kernel implements AgentClient {
     /** 生成中文本的默认落库间隔。 */
     private static final Duration DEFAULT_PROGRESS_PERSIST_INTERVAL = Duration.ofSeconds(1);
 
+    /** 工具调用的默认超时。 */
+    private static final Duration DEFAULT_TOOL_TIMEOUT = Duration.ofSeconds(30);
+
+    /** 工具结果落库的默认字节上限，256 KB。 */
+    private static final int DEFAULT_TOOL_RESULT_MAX_BYTES = 256 * 1024;
+
     /** 内存映射的初始容量，避免按默认值反复扩容。 */
     private static final int INITIAL_CAPACITY = 16;
 
@@ -86,6 +98,15 @@ final class Kernel implements AgentClient {
 
     /** 增量落库间隔为负数。 */
     private static final String PROGRESS_INTERVAL_INVALID = "增量落库间隔不能为负数";
+
+    /** 注册了工具却没有 JSON 编解码器。 */
+    private static final String CODEC_REQUIRED = "注册了工具就必须提供 JSON 编解码器";
+
+    /** 工具超时不是正数。 */
+    private static final String TOOL_TIMEOUT_INVALID = "工具超时必须是正数";
+
+    /** 工具结果上限不是正数。 */
+    private static final String TOOL_RESULT_MAX_INVALID = "工具结果上限必须是正数";
 
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
@@ -117,6 +138,9 @@ final class Kernel implements AgentClient {
     /** 生成中文本的落库间隔，零表示只推不存。 */
     private final Duration progressPersistInterval;
 
+    /** 工具注册表与执行入口。 */
+    private final ToolCatalog tools;
+
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
 
@@ -141,16 +165,19 @@ final class Kernel implements AgentClient {
      * @param runs  实例级运行执行器
      * @param lease 租约时长
      * @param progressPersistInterval 生成中文本的落库间隔
+     * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Duration progressPersistInterval, Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
+            Duration progressPersistInterval, ToolCatalog tools, Map<String, ModelPort> channels,
+            Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
         this.lease = lease;
         this.progressPersistInterval = progressPersistInterval;
+        this.tools = tools;
         this.channels = channels;
         this.agents = agents;
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
@@ -382,6 +409,25 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 工具注册表与执行入口。
+     *
+     * @return 工具注册表
+     */
+    ToolCatalog tools() {
+        return tools;
+    }
+
+    /**
+     * 一个智能体可见的工具描述。
+     *
+     * @param definition 智能体定义
+     * @return 工具描述，按工具名排序
+     */
+    List<ToolSpec> toolSpecs(AgentDefinition definition) {
+        return tools.specs(definition.tools());
+    }
+
+    /**
      * 内核的构建器：登记部件与智能体定义，构建时校验它们凑得齐。
      */
     public static final class Builder {
@@ -412,6 +458,18 @@ final class Kernel implements AgentClient {
 
         /** 生成中文本的落库间隔，零表示只推不存。 */
         private Duration progressPersistInterval = DEFAULT_PROGRESS_PERSIST_INTERVAL;
+
+        /** 注解方法所属的工具对象。 */
+        private final List<Object> toolBeans = new ArrayList<>();
+
+        /** JSON 编解码端口，注册了工具时必须提供。 */
+        private JsonCodec jsonCodec;
+
+        /** 工具调用的全局超时。 */
+        private Duration toolTimeout = DEFAULT_TOOL_TIMEOUT;
+
+        /** 工具结果落库的字节上限。 */
+        private int toolResultMaxBytes = DEFAULT_TOOL_RESULT_MAX_BYTES;
 
         /**
          * 由内核创建构建器。
@@ -539,6 +597,61 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 登记注解了工具方法的对象，构建时扫描。
+         *
+         * @param beans 工具对象
+         * @return 自身，便于链式调用
+         */
+        public Builder tools(Object... beans) {
+            for (Object bean : beans) {
+                toolBeans.add(Objects.requireNonNull(bean, "工具对象不能为空"));
+            }
+            return this;
+        }
+
+        /**
+         * 指定 JSON 编解码端口。注册了工具时必须提供。
+         *
+         * @param codec JSON 编解码端口
+         * @return 自身，便于链式调用
+         */
+        public Builder jsonCodec(JsonCodec codec) {
+            this.jsonCodec = Objects.requireNonNull(codec, "JSON 编解码器不能为空");
+            return this;
+        }
+
+        /**
+         * 指定工具调用的全局超时，不指定就用 30 秒。
+         *
+         * @param timeout 超时
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 超时不是正数
+         */
+        public Builder toolTimeout(Duration timeout) {
+            Objects.requireNonNull(timeout, TOOL_TIMEOUT_INVALID);
+            if (timeout.isZero() || timeout.isNegative()) {
+                throw new IllegalArgumentException(TOOL_TIMEOUT_INVALID);
+            }
+            this.toolTimeout = timeout;
+            return this;
+        }
+
+        /**
+         * 指定工具结果落库的字节上限，不指定就用 256 KB。
+         *
+         * @param maxBytes 字节上限
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 上限不是正数
+         */
+        public Builder toolResultMaxBytes(int maxBytes) {
+            if (maxBytes < 1) {
+                throw new IllegalArgumentException(TOOL_RESULT_MAX_INVALID);
+            }
+            this.toolResultMaxBytes = maxBytes;
+            return this;
+        }
+
+        /**
          * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
          *
          * @return 内核
@@ -558,8 +671,19 @@ final class Kernel implements AgentClient {
                 }
             }
             RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
-            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, Map.copyOf(channels),
-                    Map.copyOf(agents));
+            ToolCatalog tools = new ToolCatalog(jsonCodec, new ToolExecutor(maxConcurrentRuns), toolTimeout,
+                    toolResultMaxBytes);
+            for (Object bean : toolBeans) {
+                tools.register(bean);
+            }
+            if (!tools.isEmpty() && jsonCodec == null) {
+                throw new IllegalStateException(CODEC_REQUIRED);
+            }
+            for (AgentDefinition definition : agents.values()) {
+                tools.specs(definition.tools());
+            }
+            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, tools,
+                    Map.copyOf(channels), Map.copyOf(agents));
         }
     }
 }

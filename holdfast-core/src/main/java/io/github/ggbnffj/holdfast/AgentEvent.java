@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast;
 
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 
 import java.util.Objects;
 
@@ -100,6 +101,34 @@ public sealed interface AgentEvent {
      * @param text      回复的完整文本
      */
     record MessageCompleted(SessionId sessionId, long seq, RunId runId, String text) implements Persistent {
+    }
+
+    /**
+     * 工具开始。对应 tool.call 条目。
+     *
+     * @param sessionId 会话标识
+     * @param seq       顺序号
+     * @param runId     运行标识
+     * @param callId    调用标识
+     * @param toolName  工具名
+     * @param status    状态，开始事件是运行中
+     */
+    record ToolStarted(SessionId sessionId, long seq, RunId runId, String callId, String toolName, ToolStatus status)
+            implements Persistent {
+    }
+
+    /**
+     * 工具结束。对应 tool.result 条目。
+     *
+     * @param sessionId 会话标识
+     * @param seq       顺序号
+     * @param runId     运行标识
+     * @param callId    调用标识
+     * @param toolName  工具名
+     * @param status    终态
+     */
+    record ToolCompleted(SessionId sessionId, long seq, RunId runId, String callId, String toolName, ToolStatus status)
+            implements Persistent {
     }
 
     /**

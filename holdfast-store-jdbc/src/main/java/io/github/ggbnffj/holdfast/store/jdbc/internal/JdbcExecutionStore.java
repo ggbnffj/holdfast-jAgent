@@ -459,8 +459,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     private void append(Connection connection, Entry entry) throws SQLException {
         String sql = "INSERT INTO " + entryTable
-                + " (session_id, run_id, seq, turn_no, schema_version, type, payload, created_at)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?, " + dialect.now() + ")";
+                + " (session_id, run_id, seq, turn_no, schema_version, type, payload, call_id, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, " + dialect.now() + ")";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(entry.sessionId()));
             statement.setLong(2, requiredId(entry.runId()));
@@ -469,8 +469,25 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setInt(5, ENTRY_SCHEMA_VERSION);
             statement.setString(6, entry.type().code());
             statement.setString(7, codec.encode(entry.payload()));
+            statement.setString(8, callId(entry.payload()));
             statement.executeUpdate();
         }
+    }
+
+    /**
+     * 工具调用与工具结果条目上的调用标识，其他条目为空。
+     *
+     * @param payload 条目内容
+     * @return 调用标识或空
+     */
+    private static String callId(EntryPayload payload) {
+        if (payload instanceof EntryPayload.ToolCallRequest call) {
+            return call.callId();
+        }
+        if (payload instanceof EntryPayload.ToolResult result) {
+            return result.callId();
+        }
+        return null;
     }
 
     /**
@@ -604,6 +621,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
             case RUN_STARTED -> EntryPayload.RunStarted.class;
             case MESSAGE_USER -> EntryPayload.UserMessage.class;
             case MESSAGE_ASSISTANT -> EntryPayload.AssistantMessage.class;
+            case TOOL_CALL -> EntryPayload.ToolCallRequest.class;
+            case TOOL_RESULT -> EntryPayload.ToolResult.class;
             case RUN_FINISHED -> EntryPayload.RunFinished.class;
             default -> throw new IllegalArgumentException("没有这个条目类型：" + type);
         };

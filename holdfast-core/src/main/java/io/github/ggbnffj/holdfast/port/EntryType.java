@@ -24,6 +24,12 @@ public enum EntryType {
     /** 助手的完整回复与用量。 */
     MESSAGE_ASSISTANT("message.assistant"),
 
+    /** 模型发起的一次工具调用。 */
+    TOOL_CALL("tool.call"),
+
+    /** 一次工具调用的结果。 */
+    TOOL_RESULT("tool.result"),
+
     /** 运行结束，记录终态与结束原因。 */
     RUN_FINISHED("run.finished");
 

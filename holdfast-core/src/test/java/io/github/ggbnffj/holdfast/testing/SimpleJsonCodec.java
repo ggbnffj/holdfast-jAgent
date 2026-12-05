@@ -3,8 +3,11 @@ package io.github.ggbnffj.holdfast.testing;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.util.ArrayList;
@@ -78,13 +81,22 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (type == EntryPayload.UserMessage.class) {
             decoded = new EntryPayload.UserMessage(text(object, "text"));
         } else if (type == EntryPayload.AssistantMessage.class) {
-            decoded = new EntryPayload.AssistantMessage(text(object, "text"), usage(object));
+            decoded = new EntryPayload.AssistantMessage(text(object, "text"), usage(object), finishReason(object));
+        } else if (type == EntryPayload.ToolCallRequest.class) {
+            decoded = new EntryPayload.ToolCallRequest(text(object, "callId"), text(object, "toolName"),
+                    text(object, "arguments"), RiskLevel.valueOf(text(object, "riskLevel")));
+        } else if (type == EntryPayload.ToolResult.class) {
+            decoded = new EntryPayload.ToolResult(text(object, "callId"),
+                    ToolStatus.valueOf(text(object, "status")), text(object, "content"),
+                    bool(object, "truncated"));
         } else if (type == EntryPayload.RunFinished.class) {
             RunStatus status = RunStatus.valueOf(text(object, "status"));
             FinishCause cause = FinishCause.valueOf(text(object, "cause"));
             decoded = new EntryPayload.RunFinished(status, cause, usage(object));
         } else if (type == Usage.class) {
             decoded = usage(object);
+        } else if (type == Map.class) {
+            decoded = object;
         } else {
             throw new IllegalArgumentException(UNSUPPORTED + type.getName());
         }
@@ -108,6 +120,17 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (payload instanceof EntryPayload.AssistantMessage message) {
             fields.add(field("text", message.text()));
             fields.add("\"usage\":" + encodeUsage(message.usage()));
+            fields.add(field("finishReason", message.finishReason().name()));
+        } else if (payload instanceof EntryPayload.ToolCallRequest call) {
+            fields.add(field("callId", call.callId()));
+            fields.add(field("toolName", call.toolName()));
+            fields.add(field("arguments", call.arguments()));
+            fields.add(field("riskLevel", call.riskLevel().name()));
+        } else if (payload instanceof EntryPayload.ToolResult result) {
+            fields.add(field("callId", result.callId()));
+            fields.add(field("status", result.status().name()));
+            fields.add(field("content", result.content()));
+            fields.add("\"truncated\":" + result.truncated());
         } else if (payload instanceof EntryPayload.RunFinished finished) {
             fields.add(field("status", finished.status().name()));
             fields.add(field("cause", finished.cause().name()));
@@ -190,6 +213,32 @@ public final class SimpleJsonCodec implements JsonCodec {
             return string;
         }
         throw new IllegalArgumentException(INVALID + "缺少字符串字段 " + key);
+    }
+
+    /**
+     * 从对象里取结束原因；旧数据没有这个字段时按正常结束。
+     *
+     * @param object 对象
+     * @return 结束原因
+     */
+    private static FinishReason finishReason(Map<String, Object> object) {
+        Object value = object.get("finishReason");
+        return value instanceof String name ? FinishReason.valueOf(name) : FinishReason.STOP;
+    }
+
+    /**
+     * 从对象里取布尔字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 布尔值
+     */
+    private static boolean bool(Map<String, Object> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Boolean flag) {
+            return flag;
+        }
+        throw new IllegalArgumentException(INVALID + "缺少布尔字段 " + key);
     }
 
     /**

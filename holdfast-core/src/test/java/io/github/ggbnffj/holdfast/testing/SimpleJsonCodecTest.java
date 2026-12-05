@@ -3,7 +3,10 @@ package io.github.ggbnffj.holdfast.testing;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.FinishReason;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 import org.junit.jupiter.api.Test;
 
@@ -11,7 +14,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 轻量 JSON 编解码器的规则测试：五类条目内容往返、转义与不支持的类型。
+ * 轻量 JSON 编解码器的规则测试：条目内容往返、转义与不支持的类型。
  *
  * 测试接缝说明：
  * 这个编解码器随测试包导出给各适配器使用，往返结果必须与输入完全相等，否则存储契约会误判。
@@ -34,8 +37,12 @@ class SimpleJsonCodecTest {
         roundTrip(new EntryPayload.SessionCreated(AGENT_KEY), EntryPayload.SessionCreated.class);
         roundTrip(new EntryPayload.RunStarted(new ConfigSnapshotHash(HASH)), EntryPayload.RunStarted.class);
         roundTrip(new EntryPayload.UserMessage(TEXT), EntryPayload.UserMessage.class);
-        roundTrip(new EntryPayload.AssistantMessage(TEXT, new Usage(INPUT_TOKENS, OUTPUT_TOKENS)),
-                EntryPayload.AssistantMessage.class);
+        roundTrip(new EntryPayload.AssistantMessage(TEXT, new Usage(INPUT_TOKENS, OUTPUT_TOKENS),
+                FinishReason.TOOL_CALLS), EntryPayload.AssistantMessage.class);
+        roundTrip(new EntryPayload.ToolCallRequest("c1", "echo", "{\"text\":\"你好\"}", RiskLevel.READ_ONLY),
+                EntryPayload.ToolCallRequest.class);
+        roundTrip(new EntryPayload.ToolResult("c1", ToolStatus.SUCCEEDED, TEXT, true),
+                EntryPayload.ToolResult.class);
         roundTrip(new EntryPayload.RunFinished(RunStatus.COMPLETED, FinishCause.GOAL_REACHED,
                 new Usage(INPUT_TOKENS, OUTPUT_TOKENS)), EntryPayload.RunFinished.class);
     }

@@ -4,6 +4,7 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
+import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
 import io.github.ggbnffj.holdfast.internal.state.Run;
 import io.github.ggbnffj.holdfast.internal.state.SessionState;
@@ -11,12 +12,16 @@ import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,10 +33,12 @@ import java.util.Objects;
  * 一次运行尝试：取得执行权，以持有者的身份把一问一答从头走到尾。
  *
  * 职责说明：
- * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后一问一答是三次过闸提交：
- * 第一次写会话创建、运行开始与用户条目，并把运行流转到运行中；第二次写助手条目并累计回合；
- * 第三次写结束条目、把运行流转到终态并让出执行权。每次提交成功之后才发布对应的事件、确认内存视图。
- * 让出执行权、归还并发许可之后由内核接力，去找这个会话下一个排队中的运行。
+ * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后一问一答从一次过闸提交开始：
+ * 写会话创建、运行开始与用户条目，并把运行流转到运行中。之后每个回合调用一次模型：
+ * 模型给出结论就写助手条目并收尾；模型发起工具调用就把助手条目与全部工具调用条目一次提交，
+ * 再逐个执行只读工具、各写一条工具结果条目，然后进入下一个回合。收尾时写结束条目、进入终态并让出执行权。
+ * 每次提交成功之后才发布对应的事件、确认内存视图。让出执行权、归还并发许可之后由内核接力，
+ * 去找这个会话下一个排队中的运行。
  *
  * 约束说明：
  * 过闸被拒意味着本实例已经失去执行权，立刻停在安全点：不再提交，也不释放别人的执行权。
@@ -48,8 +55,13 @@ final class RunAttempt {
     /** 不属于任何回合的条目所用的回合序号。 */
     private static final int OUTSIDE_TURNS = 0;
 
-    /** 一问一答只有第一个回合。 */
+    /** 第一个回合的序号。 */
     private static final int FIRST_TURN = 1;
+
+    /** 助手回合提交里除工具调用条目之外的写入数：助手条目、运行计数与清除进度。 */
+    private static final int ASSISTANT_COMMIT_WRITES = 3;
+
+
 
     /** 第一次提交最多有四个写入。 */
     private static final int OPENING_CAPACITY = 4;
@@ -159,18 +171,35 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.RunStarted(sessionId, started.seq(), runId));
 
-        ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
-                ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
-        RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress);
-        TurnResult turn = kernel.strategy(definition.mode())
-                .run(definition, state.entries(), kernel.model(definition.modelChannel()), observer);
-        progress.stop();
-        if (turn instanceof TurnResult.Replied replied) {
-            reply(run, state, holder, replied);
-        } else {
-            TurnResult.Failed failed = (TurnResult.Failed) turn;
-            LOGGER.warn("{}：类别 {}，{}", MODEL_FAILED, failed.category(), failed.detail());
-            settle(run, state, holder, FinishCause.CALL_FAILED, "");
+        int turnNo = FIRST_TURN;
+        while (true) {
+            ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
+                    ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
+            RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress);
+            TurnResult turn = kernel.strategy(definition.mode())
+                    .run(definition, state.entries(), kernel.model(definition.modelChannel()), observer,
+                            kernel.toolSpecs(definition));
+            progress.stop();
+            if (!(turn instanceof TurnResult.Replied replied)) {
+                TurnResult.Failed failed = (TurnResult.Failed) turn;
+                LOGGER.warn("{}：类别 {}，{}", MODEL_FAILED, failed.category(), failed.detail());
+                settle(run, state, holder, FinishCause.CALL_FAILED, "");
+                return;
+            }
+            if (replied.toolCalls().isEmpty()) {
+                reply(run, state, holder, turnNo, replied);
+                return;
+            }
+            ToolTurn toolTurn = assistantWithCalls(run, state, holder, turnNo, replied);
+            if (toolTurn == null) {
+                return;
+            }
+            run = toolTurn.run();
+            if (!callTools(toolTurn, definition, holder, state, turnNo,
+                    replied.finishReason() == FinishReason.LENGTH)) {
+                return;
+            }
+            turnNo++;
         }
     }
 
@@ -186,17 +215,18 @@ final class RunAttempt {
     }
 
     /**
-     * 回合有回复：写助手条目并累计回合，然后以目标完成收尾。
+     * 回合有最终回复：写助手条目并累计回合，然后以目标完成收尾。
      *
      * @param run     运行中的运行
      * @param state   会话状态
      * @param holder  持有者
+     * @param turnNo  这个回合的序号
      * @param replied 这个回合的回复
      */
-    private void reply(Run run, SessionState state, Holder holder, TurnResult.Replied replied) {
+    private void reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied) {
         Run counted = run.recordTurn(replied.usage());
-        Entry assistant = state.propose(runId, FIRST_TURN,
-                new EntryPayload.AssistantMessage(replied.text(), replied.usage()));
+        Entry assistant = state.propose(runId, turnNo,
+                new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(assistant),
                 new ExecutionStore.UpdateRun(counted.record()), new ExecutionStore.UpdateProgress("")))) {
             lost();
@@ -205,6 +235,75 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
         settle(counted, state, holder, FinishCause.GOAL_REACHED, replied.text());
+    }
+
+    /**
+     * 回合发起了工具调用：写助手条目与全部工具调用条目，累计回合，并发出完成事件。
+     *
+     * @param run     运行中的运行
+     * @param state   会话状态
+     * @param holder  持有者
+     * @param turnNo  这个回合的序号
+     * @param replied 这个回合的回复
+     * @return 写好的回合，过闸被拒时为空
+     */
+    private ToolTurn assistantWithCalls(Run run, SessionState state, Holder holder, int turnNo,
+            TurnResult.Replied replied) {
+        Run counted = run.recordTurn(replied.usage());
+        Entry assistant = state.propose(runId, turnNo,
+                new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
+        List<ExecutionStore.Write> writes = new ArrayList<>(
+                replied.toolCalls().size() + ASSISTANT_COMMIT_WRITES);
+        writes.add(new ExecutionStore.AppendEntry(assistant));
+        List<Entry> calls = new ArrayList<>(replied.toolCalls().size());
+        for (ToolCall call : replied.toolCalls()) {
+            RiskLevel risk = kernel.tools().riskOf(call.toolName()).orElse(RiskLevel.READ_ONLY);
+            Entry entry = state.propose(runId, turnNo, new EntryPayload.ToolCallRequest(call.callId(),
+                    call.toolName(), call.arguments(), risk));
+            calls.add(entry);
+            writes.add(new ExecutionStore.AppendEntry(entry));
+        }
+        writes.add(new ExecutionStore.UpdateRun(counted.record()));
+        writes.add(new ExecutionStore.UpdateProgress(""));
+        if (!holder.commit(writes)) {
+            lost();
+            return null;
+        }
+        state.confirm();
+        signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
+        return new ToolTurn(counted, calls);
+    }
+
+    /**
+     * 逐个执行这个回合的工具调用：先发开始事件，再把失败的或成功的结论各写成一条结果条目。
+     *
+     * @param toolTurn   写好的回合
+     * @param definition 运行钉住的智能体定义
+     * @param holder     持有者
+     * @param state      会话状态
+     * @param turnNo     这个回合的序号
+     * @param truncated  模型输出是否被长度截断，截断时整批调用不执行
+     * @return 全部结果写完时为 true，过闸被拒时为 false
+     */
+    private boolean callTools(ToolTurn toolTurn, AgentDefinition definition, Holder holder, SessionState state,
+            int turnNo, boolean truncated) {
+        for (Entry callEntry : toolTurn.calls()) {
+            EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) callEntry.payload();
+            signals.publish(new AgentEvent.ToolStarted(sessionId, callEntry.seq(), runId, call.callId(),
+                    call.toolName(), ToolStatus.RUNNING));
+            ToolInvocation invocation = kernel.tools().invoke(call.toolName(), call.arguments(),
+                    definition.tools(), truncated);
+            Entry result = state.propose(runId, turnNo, new EntryPayload.ToolResult(call.callId(),
+                    invocation.status(), invocation.content(), invocation.truncated()));
+            if (!holder.commit(List.of(new ExecutionStore.AppendEntry(result)))) {
+                lost();
+                return false;
+            }
+            state.confirm();
+            signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
+                    call.toolName(), invocation.status()));
+        }
+        return true;
     }
 
     /**
@@ -256,5 +355,16 @@ final class RunAttempt {
      */
     private void lost() {
         signals.fail(new IllegalStateException(RIGHT_LOST));
+    }
+
+    /**
+     * 一次工具调用回合写好的事实：累计回合后的运行与工具调用条目。
+     *
+     * @param run   累计回合后的运行
+     * @param calls 工具调用条目，按模型给出的顺序
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    private record ToolTurn(Run run, List<Entry> calls) {
     }
 }
