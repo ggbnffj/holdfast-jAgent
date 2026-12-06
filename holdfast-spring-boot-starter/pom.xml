@@ -13,12 +13,29 @@
     <artifactId>holdfast-spring-boot-starter</artifactId>
 
     <name>holdfast-spring-boot-starter</name>
-    <description>Spring Boot 装配：自动装配、配置属性绑定、工具 Bean 扫描、生命周期管理、JSON 端口适配</description>
+    <description>自动装配、配置属性绑定、工具 Bean 扫描、JSON 端口的 Jackson 适配与执行器装配</description>
 
     <dependencies>
         <dependency>
             <groupId>io.github.ggbnffj</groupId>
             <artifactId>holdfast-core</artifactId>
+        </dependency>
+
+        <!-- 自动装配与 Jackson 适配：宿主在 Spring Boot 3.2 及以上使用 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <version>3.2.5</version>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.15.4</version>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
+            <version>2.15.4</version>
         </dependency>
 
         <!-- 以下全部是测试范围 -->
@@ -29,10 +46,47 @@
             <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
+        <!-- 端到端装配验证需要真实适配器；只在测试范围出现，运行时不依赖具体适配器。 -->
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-store-jdbc</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-model-openai</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <version>3.2.5</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-jdbc</artifactId>
+            <version>6.1.6</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <version>${assertj.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>${mysql-connector.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>

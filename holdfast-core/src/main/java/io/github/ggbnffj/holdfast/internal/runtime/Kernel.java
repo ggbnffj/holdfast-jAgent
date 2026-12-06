@@ -79,7 +79,7 @@ import java.util.function.Function;
  * @author liushuo
  * @date 2026/12/05
  */
-final class Kernel implements AgentClient {
+public final class Kernel implements AgentClient {
 
     /** 内核的日志记录器，只记接力失败这类诊断信息。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(Kernel.class);
@@ -760,7 +760,7 @@ final class Kernel implements AgentClient {
      *
      * 执行权是主动交出的，别的实例在下一个巡检周期就能接手，不需要等租约过期。重复调用无副作用。
      */
-    void shutdown() {
+    public void shutdown() {
         if (!shuttingDown.compareAndSet(false, true)) {
             return;
         }

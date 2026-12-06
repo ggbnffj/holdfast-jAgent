@@ -31,6 +31,7 @@ final class ModuleBoundaries {
     static final String ROOT_ARTIFACT_ID = "holdfast";
     static final String BOM_ARTIFACT_ID = "holdfast-bom";
     static final String CORE_ARTIFACT_ID = RepoLayout.CORE_MODULE;
+    static final String STARTER_ARTIFACT_ID = "holdfast-spring-boot-starter";
     static final String LOGGING_FACADE = "org.slf4j:slf4j-api";
     static final String TEST_JAR_CLASSIFIER = "tests";
 
@@ -198,8 +199,11 @@ final class ModuleBoundaries {
                 boolean coreJar = isCore && dependency.classifier().isEmpty() && !TEST_SCOPE.equals(dependency.scope());
                 boolean coreTests = isCore && TEST_JAR_CLASSIFIER.equals(dependency.classifier())
                         && TEST_SCOPE.equals(dependency.scope());
-                expect(violations, coreJar || coreTests, "制品 " + module + " 只能依赖 holdfast-core"
-                        + "（测试范围还可以依赖它的测试包），适配器彼此不依赖，发现：" + dependency);
+                boolean starterTestIntegration = STARTER_ARTIFACT_ID.equals(module)
+                        && TEST_SCOPE.equals(dependency.scope()) && JAR.equals(dependency.type());
+                expect(violations, coreJar || coreTests || starterTestIntegration, "制品 " + module
+                        + " 只能依赖 holdfast-core（测试范围还可以依赖它的测试包；starter 的测试范围可以引入"
+                        + "其他制品做端到端装配验证），适配器彼此不依赖，发现：" + dependency);
             }
         }
         return violations;

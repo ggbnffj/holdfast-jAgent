@@ -1,0 +1,179 @@
+package io.github.ggbnffj.holdfast.springboot;
+
+import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.AgentSession;
+import io.github.ggbnffj.holdfast.RunHandle;
+import io.github.ggbnffj.holdfast.RunSpec;
+import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
+import io.github.ggbnffj.holdfast.internal.port.SystemClock;
+import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.JsonCodec;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * 自动装配的边界契约：配置绑定、JSON 端口、自定义存储、缺存储拒绝启动与虚拟线程的 JDK 约束。
+ *
+ * 测试接缝说明：
+ * 用 ApplicationContextRunner 只跑自动配置；模型地址指向不可达的回环端口，装配阶段不会发起请求。
+ * 自定义存储用内存实现，避免在装配测试里依赖数据库。
+ *
+ * @author liushuo
+ * @date 2026/12/06
+ */
+class HoldfastAutoConfigurationTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
+            .withUserConfiguration(StoreConfiguration.class);
+
+    @Test
+    void shouldBindConfigurationAndExposeAgentClient() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(AgentClient.class);
+            assertThat(context).hasSingleBean(JsonCodec.class);
+            HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+            assertThat(properties.models().get("default").maxConcurrentCalls()).isEqualTo(7);
+            assertThat(properties.models().get("default").contextWindow()).isEqualTo(1024);
+            assertThat(properties.models().get("default").endpoints()).hasSize(1);
+            assertThat(properties.executor().maxConcurrentRuns()).isEqualTo(3);
+            assertThat(properties.agents().get("assistant").budget().maxTurns()).isEqualTo(3);
+            assertThat(properties.agents().get("assistant").systemPrompt()).isEqualTo("你是助理。");
+        });
+    }
+
+    @Test
+    void shouldBackOffWhenTheHostProvidesItsOwnAgentClient() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
+                .withBean(AgentClient.class, NoopAgentClient::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(AgentClient.class);
+                    assertThat(context).doesNotHaveBean(ExecutionStore.class);
+                });
+    }
+
+    @Test
+    void shouldRefuseToStartWithoutAStorageAdapter() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
+                .withPropertyValues(modelAndAgent())
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("holdfast-store-jdbc")
+                            .hasStackTraceContaining("spring.datasource.url");
+                });
+    }
+
+    @Test
+    void shouldRefuseToStartWithoutModels() {
+        runner.withPropertyValues(
+                        "holdfast.agents.assistant.model=default",
+                        "holdfast.agents.assistant.budget.max-turns=3",
+                        "holdfast.agents.assistant.budget.max-tokens=1000")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("holdfast.models");
+                });
+    }
+
+    @Test
+    void shouldRefuseToStartWithoutAgents() {
+        runner.withPropertyValues(
+                        "holdfast.models.default.base-url=http://127.0.0.1:1/v1",
+                        "holdfast.models.default.model=fake-model")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("holdfast.agents");
+                });
+    }
+
+    @Test
+    void virtualThreadsShouldFollowTheRunningJdk() {
+        runner.withPropertyValues(modelAndAgent())
+                .withPropertyValues("holdfast.executor.mode=virtual")
+                .run(context -> {
+                    if (Runtime.version().feature() < 21) {
+                        assertThat(context).hasFailed();
+                        assertThat(context.getStartupFailure())
+                                .hasStackTraceContaining("虚拟线程模式需要 JDK 21");
+                    } else {
+                        assertThat(context).hasNotFailed();
+                        assertThat(context).hasSingleBean(AgentClient.class);
+                    }
+                });
+    }
+
+    private static String[] modelAndAgent() {
+        return new String[] {
+                "holdfast.models.default.provider=openai-compatible",
+                "holdfast.models.default.base-url=http://127.0.0.1:1/v1",
+                "holdfast.models.default.model=fake-model",
+                "holdfast.models.default.max-concurrent-calls=7",
+                "holdfast.models.default.context-window=1024",
+                "holdfast.models.default.endpoints[0]=http://127.0.0.1:1/v1",
+                "holdfast.executor.max-concurrent-runs=3",
+                "holdfast.agents.assistant.system-prompt=你是助理。",
+                "holdfast.agents.assistant.model=default",
+                "holdfast.agents.assistant.mode=react",
+                "holdfast.agents.assistant.budget.max-turns=3",
+                "holdfast.agents.assistant.budget.max-tool-calls=2",
+                "holdfast.agents.assistant.budget.max-tokens=1000",
+                "holdfast.agents.assistant.budget.max-wall-clock=2m"
+        };
+    }
+
+    /**
+     * 一个不执行任何操作的宿主门面，用来验证自动装配退让。
+     */
+    static final class NoopAgentClient implements AgentClient {
+
+        /**
+         * 不支持打开会话。
+         *
+         * @param spec 会话规格
+         * @return 不会返回
+         */
+        @Override
+        public AgentSession open(SessionSpec spec) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+
+        /**
+         * 不支持一次性运行。
+         *
+         * @param spec 运行规格
+         * @return 不会返回
+         */
+        @Override
+        public RunHandle start(RunSpec spec) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+    }
+
+    /**
+     * 提供一个内存执行存储，避免装配测试依赖数据库。
+     */
+    @Configuration(proxyBeanMethods = false)
+    static class StoreConfiguration {
+
+        /**
+         * 内存执行存储。
+         *
+         * @return 执行存储
+         */
+        @Bean
+        ExecutionStore executionStore() {
+            return new InMemoryExecutionStore(new SystemClock());
+        }
+    }
+}

@@ -10,7 +10,7 @@ package io.github.ggbnffj.holdfast.internal.runtime;
  * @author liushuo
  * @date 2026/12/05
  */
-enum ThreadMode {
+public enum ThreadMode {
 
     /** 平台线程模式，默认值。 */
     PLATFORM,
