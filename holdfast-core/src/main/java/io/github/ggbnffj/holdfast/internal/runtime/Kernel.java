@@ -15,6 +15,7 @@ import io.github.ggbnffj.holdfast.SessionSpec;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallLimits;
 import io.github.ggbnffj.holdfast.internal.orchestration.RunStrategy;
 import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
@@ -31,6 +32,7 @@ import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.ModelPriceTable;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
@@ -102,6 +104,15 @@ final class Kernel implements AgentClient {
 
     /** 取消之后等待在途工具退出的默认宽限时间。 */
     private static final Duration DEFAULT_CANCEL_GRACE = Duration.ofSeconds(5);
+
+    /** 模型调用首字超时的默认值。 */
+    private static final Duration DEFAULT_MODEL_FIRST_TOKEN_TIMEOUT = ModelCallLimits.DEFAULT_FIRST_TOKEN;
+
+    /** 模型调用空闲超时的默认值。 */
+    private static final Duration DEFAULT_MODEL_IDLE_TIMEOUT = ModelCallLimits.DEFAULT_IDLE;
+
+    /** 模型调用总超时的默认值。 */
+    private static final Duration DEFAULT_MODEL_TOTAL_TIMEOUT = ModelCallLimits.DEFAULT_TOTAL;
 
     /** 每会话排队运行数的默认上限。 */
     private static final int DEFAULT_QUEUE_LIMIT = 8;
@@ -190,6 +201,9 @@ final class Kernel implements AgentClient {
     /** 取消宽限时间为负数。 */
     private static final String CANCEL_GRACE_INVALID = "取消宽限时间不能为负数";
 
+    /** 模型调用超时不是正数。 */
+    private static final String MODEL_TIMEOUT_INVALID = "模型调用的超时必须是正数";
+
     /** 每会话排队上限为负数。 */
     private static final String QUEUE_LIMIT_INVALID = "每会话排队运行数上限不能为负数";
 
@@ -268,6 +282,12 @@ final class Kernel implements AgentClient {
     /** 取消之后等待在途工具退出的宽限时间。 */
     private final Duration cancelGrace;
 
+    /** 模型调用的三种超时。 */
+    private final ModelCallLimits modelCallLimits;
+
+    /** 模型调用的单价表。 */
+    private final ModelPriceTable modelPriceTable;
+
     /** 运行遥测。 */
     private final RunTelemetry telemetry;
 
@@ -324,6 +344,8 @@ final class Kernel implements AgentClient {
      * @param leaseRenewInterval 续租巡检周期，零表示不自动巡检
      * @param progressPersistInterval 生成中文本的落库间隔
      * @param cancelGrace 取消之后等待在途工具退出的宽限时间
+     * @param modelCallLimits 模型调用的三种超时
+     * @param modelPriceTable 模型调用的单价表
      * @param telemetry 运行遥测
      * @param admissionPolicy 受理权限策略
      * @param queueLimit 每会话排队运行数上限
@@ -336,7 +358,8 @@ final class Kernel implements AgentClient {
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
+            Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace,
+            ModelCallLimits modelCallLimits, ModelPriceTable modelPriceTable, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
             int restartLimit, ToolCatalog tools, Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
             Map<String, AgentDefinition> agents) {
@@ -346,6 +369,8 @@ final class Kernel implements AgentClient {
         this.lease = lease;
         this.progressPersistInterval = progressPersistInterval;
         this.cancelGrace = cancelGrace;
+        this.modelCallLimits = modelCallLimits;
+        this.modelPriceTable = modelPriceTable;
         this.telemetry = telemetry;
         this.admissionPolicy = admissionPolicy;
         this.queueLimit = queueLimit;
@@ -1044,6 +1069,24 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 模型调用的三种超时。
+     *
+     * @return 超时配置
+     */
+    ModelCallLimits modelCallLimits() {
+        return modelCallLimits;
+    }
+
+    /**
+     * 模型调用的单价表。
+     *
+     * @return 单价表
+     */
+    ModelPriceTable modelPriceTable() {
+        return modelPriceTable;
+    }
+
+    /**
      * 被崩溃打断次数的上限。
      *
      * @return 次数上限
@@ -1111,6 +1154,18 @@ final class Kernel implements AgentClient {
 
         /** 取消之后等待在途工具退出的宽限时间。 */
         private Duration cancelGrace = DEFAULT_CANCEL_GRACE;
+
+        /** 模型调用首字超时。 */
+        private Duration modelFirstTokenTimeout = DEFAULT_MODEL_FIRST_TOKEN_TIMEOUT;
+
+        /** 模型调用空闲超时。 */
+        private Duration modelIdleTimeout = DEFAULT_MODEL_IDLE_TIMEOUT;
+
+        /** 模型调用总超时。 */
+        private Duration modelTotalTimeout = DEFAULT_MODEL_TOTAL_TIMEOUT;
+
+        /** 模型调用的单价表。 */
+        private ModelPriceTable modelPriceTable = ModelPriceTable.NONE;
 
         /** 运行遥测，默认写日志。 */
         private RunTelemetry telemetry = new LoggingRunTelemetry();
@@ -1321,6 +1376,67 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定模型调用的首字超时，不指定就用 30 秒。内核用单调时钟计量，HTTP 客户端自带的超时只作兜底。
+         *
+         * @param timeout 超时
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 超时不是正数
+         */
+        public Builder modelFirstTokenTimeout(Duration timeout) {
+            this.modelFirstTokenTimeout = requireModelTimeout(timeout);
+            return this;
+        }
+
+        /**
+         * 指定模型调用的空闲超时，不指定就用 60 秒。收到一个片段之后重新计时。
+         *
+         * @param timeout 超时
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 超时不是正数
+         */
+        public Builder modelIdleTimeout(Duration timeout) {
+            this.modelIdleTimeout = requireModelTimeout(timeout);
+            return this;
+        }
+
+        /**
+         * 指定模型调用的总超时，不指定就用 300 秒。
+         *
+         * @param timeout 超时
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 超时不是正数
+         */
+        public Builder modelTotalTimeout(Duration timeout) {
+            this.modelTotalTimeout = requireModelTimeout(timeout);
+            return this;
+        }
+
+        /**
+         * 指定模型调用的单价表，不指定就按零成本计算。单价表随适配器提供，宿主可以覆盖。
+         *
+         * @param table 单价表
+         * @return 自身，便于链式调用
+         */
+        public Builder modelPriceTable(ModelPriceTable table) {
+            this.modelPriceTable = Objects.requireNonNull(table, "单价表不能为空");
+            return this;
+        }
+
+        /**
+         * 校验模型调用的超时是正数。
+         *
+         * @param timeout 超时
+         * @return 原值
+         */
+        private static Duration requireModelTimeout(Duration timeout) {
+            Objects.requireNonNull(timeout, MODEL_TIMEOUT_INVALID);
+            if (timeout.isZero() || timeout.isNegative()) {
+                throw new IllegalArgumentException(MODEL_TIMEOUT_INVALID);
+            }
+            return timeout;
+        }
+
+        /**
          * 指定运行遥测，不指定就把三个时刻与遗留写进日志。
          *
          * @param sink 运行遥测
@@ -1501,9 +1617,12 @@ final class Kernel implements AgentClient {
             for (AgentDefinition definition : agents.values()) {
                 tools.specs(definition.tools());
             }
+            ModelCallLimits callLimits = new ModelCallLimits(modelFirstTokenTimeout, modelIdleTimeout,
+                    modelTotalTimeout);
             return new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval, progressPersistInterval,
-                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, recoveryEnabled,
-                    restartLimit, tools, Map.copyOf(channels), Map.copyOf(contextWindows), Map.copyOf(agents));
+                    cancelGrace, callLimits, modelPriceTable, telemetry, admissionPolicy, sessionQueueLimit,
+                    scanInterval, recoveryEnabled, restartLimit, tools, Map.copyOf(channels),
+                    Map.copyOf(contextWindows), Map.copyOf(agents));
         }
     }
 }

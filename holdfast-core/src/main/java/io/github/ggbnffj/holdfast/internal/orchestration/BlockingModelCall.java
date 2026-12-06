@@ -6,6 +6,7 @@ import io.github.ggbnffj.holdfast.port.ModelException;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
 import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.Usage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +44,15 @@ final class BlockingModelCall {
     /** 模型流在没有完成片段的情况下结束。 */
     private static final String STREAM_ENDED = "模型流在没有完成片段的情况下结束";
 
+    /** 首字超时的说明。 */
+    private static final String FIRST_TOKEN_TIMEOUT = "模型调用首字超时";
+
+    /** 空闲超时的说明。 */
+    private static final String IDLE_TIMEOUT = "模型调用空闲超时";
+
+    /** 总超时的说明。 */
+    private static final String TOTAL_TIMEOUT = "模型调用总超时";
+
     /** 等待模型输出时线程被中断。 */
     private static final String INTERRUPTED = "等待模型输出时线程被中断";
 
@@ -77,42 +87,130 @@ final class BlockingModelCall {
         if (observer.cancelled()) {
             return new TurnResult.Cancelled();
         }
+        ModelCallLimits limits = observer.limits();
+        long startNanos = observer.nanoTime();
+        long firstChunkNanos = 0L;
+        long lastChunkNanos = startNanos;
         BlockingQueue<Object> signals = new LinkedBlockingQueue<>();
         ChunkSubscriber subscriber = new ChunkSubscriber(signals);
         try {
             model.stream(request).subscribe(subscriber);
+        } catch (ModelException failure) {
+            LOGGER.warn(UNCLASSIFIED + "：{}", failure.category());
+            return report(observer, new TurnResult.Failed(failure.category(), String.valueOf(failure.getMessage())),
+                    Usage.NONE, startNanos, firstChunkNanos, ModelCallStatus.FAILED, failure.category());
         } catch (RuntimeException exception) {
-            return unclassified(exception);
+            return report(observer, unclassified(exception), Usage.NONE, startNanos, firstChunkNanos,
+                    ModelCallStatus.FAILED, ModelErrorCategory.UNPARSEABLE_RESPONSE);
         }
         StringBuilder text = new StringBuilder();
         List<ToolCall> toolCalls = new ArrayList<>(TOOL_CALL_CAPACITY);
         while (true) {
+            if (observer.cancelled()) {
+                subscriber.cancel();
+                return report(observer, new TurnResult.Cancelled(), Usage.NONE, startNanos, firstChunkNanos,
+                        ModelCallStatus.CANCELLED, null);
+            }
+            String timeout = timeoutReason(limits, startNanos, firstChunkNanos, lastChunkNanos, observer.nanoTime());
+            if (timeout != null) {
+                subscriber.cancel();
+                return report(observer, new TurnResult.Failed(ModelErrorCategory.TIMEOUT, timeout), Usage.NONE,
+                        startNanos, firstChunkNanos, ModelCallStatus.TIMED_OUT, ModelErrorCategory.TIMEOUT);
+            }
             Object signal = await(signals, observer);
+            long receivedNanos = observer.nanoTime();
             if (signal == CANCELLED) {
                 subscriber.cancel();
-                return new TurnResult.Cancelled();
+                return report(observer, new TurnResult.Cancelled(), Usage.NONE, startNanos, firstChunkNanos,
+                        ModelCallStatus.CANCELLED, null);
             }
             if (signal == null) {
                 observer.onIdle();
                 continue;
             }
             if (signal == END_OF_STREAM) {
-                return new TurnResult.Failed(ModelErrorCategory.UNPARSEABLE_RESPONSE, STREAM_ENDED);
+                return report(observer, new TurnResult.Failed(ModelErrorCategory.UNPARSEABLE_RESPONSE, STREAM_ENDED),
+                        Usage.NONE, startNanos, firstChunkNanos, ModelCallStatus.FAILED,
+                        ModelErrorCategory.UNPARSEABLE_RESPONSE);
             }
             if (signal instanceof ModelChunk.TextDelta delta) {
+                firstChunkNanos = firstChunk(firstChunkNanos, receivedNanos);
+                lastChunkNanos = receivedNanos;
                 text.append(delta.text());
                 observer.onDelta(delta.text());
                 observer.onIdle();
             } else if (signal instanceof ModelChunk.ToolCallRequest toolCall) {
+                firstChunkNanos = firstChunk(firstChunkNanos, receivedNanos);
+                lastChunkNanos = receivedNanos;
                 toolCalls.add(toolCall.call());
             } else if (signal instanceof ModelChunk.Completed completed) {
-                return new TurnResult.Replied(text.toString(), completed.usage(), toolCalls, completed.reason());
+                firstChunkNanos = firstChunk(firstChunkNanos, receivedNanos);
+                lastChunkNanos = receivedNanos;
+                return report(observer, new TurnResult.Replied(text.toString(), completed.usage(), toolCalls,
+                                completed.reason()), completed.usage(), startNanos, firstChunkNanos,
+                        ModelCallStatus.COMPLETED, null);
             } else if (signal instanceof ModelException failure) {
-                return new TurnResult.Failed(failure.category(), String.valueOf(failure.getMessage()));
+                return report(observer, new TurnResult.Failed(failure.category(), String.valueOf(failure.getMessage())),
+                        Usage.NONE, startNanos, firstChunkNanos, ModelCallStatus.FAILED, failure.category());
             } else {
-                return unclassified((Throwable) signal);
+                return report(observer, unclassified((Throwable) signal), Usage.NONE, startNanos, firstChunkNanos,
+                        ModelCallStatus.FAILED, ModelErrorCategory.UNPARSEABLE_RESPONSE);
             }
         }
+    }
+
+    /**
+     * 判断三种超时里有没有已经命中的，总超时优先，其次首字，最后空闲。
+     *
+     * @param limits          三种超时
+     * @param startNanos      发起时的单调时钟读数
+     * @param firstChunkNanos 第一个片段的读数，没有片段时为零
+     * @param lastChunkNanos  最近一个片段的读数
+     * @param nowNanos        当前读数
+     * @return 命中的说明，都没有命中时为空
+     */
+    private static String timeoutReason(ModelCallLimits limits, long startNanos, long firstChunkNanos,
+            long lastChunkNanos, long nowNanos) {
+        if (nowNanos - startNanos >= limits.total().toNanos()) {
+            return TOTAL_TIMEOUT;
+        }
+        if (firstChunkNanos == 0L) {
+            return nowNanos - startNanos >= limits.firstToken().toNanos() ? FIRST_TOKEN_TIMEOUT : null;
+        }
+        return nowNanos - lastChunkNanos >= limits.idle().toNanos() ? IDLE_TIMEOUT : null;
+    }
+
+    /**
+     * 记下第一个片段的时刻，已经有值时保持不变。
+     *
+     * @param firstChunkNanos 已有的第一个片段读数
+     * @param receivedNanos   这次收到片段的读数
+     * @return 第一个片段的读数
+     */
+    private static long firstChunk(long firstChunkNanos, long receivedNanos) {
+        return firstChunkNanos == 0L ? receivedNanos : firstChunkNanos;
+    }
+
+    /**
+     * 发出一次尝试记账并原样返回结果。
+     *
+     * @param observer        观察者
+     * @param result          这次调用的结果
+     * @param usage           这次尝试的用量
+     * @param startNanos      发起时的单调时钟读数
+     * @param firstChunkNanos 第一个片段的读数
+     * @param status          尝试结局
+     * @param failure         错误类别
+     * @return 原样返回的结果
+     */
+    private static TurnResult report(ModelStreamObserver observer, TurnResult result, Usage usage, long startNanos,
+            long firstChunkNanos, ModelCallStatus status, ModelErrorCategory failure) {
+        long nowNanos = observer.nanoTime();
+        long elapsedMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(nowNanos - startNanos));
+        long firstTokenMillis = firstChunkNanos == 0L ? 0L
+                : Math.max(0L, TimeUnit.NANOSECONDS.toMillis(firstChunkNanos - startNanos));
+        observer.attemptFinished(new ModelCallReport(usage, elapsedMillis, firstTokenMillis, status, failure));
+        return result;
     }
 
     /**
@@ -140,7 +238,7 @@ final class BlockingModelCall {
                 if (observer.cancelled()) {
                     return CANCELLED;
                 }
-                if (idle > 0 && System.nanoTime() >= idleDeadline) {
+                if (idle <= 0 || System.nanoTime() >= idleDeadline) {
                     return null;
                 }
             }

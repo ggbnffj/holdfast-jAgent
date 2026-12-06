@@ -37,9 +37,11 @@ class io.github.ggbnffj.holdfast.UnknownOutcome
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
 class io.github.ggbnffj.holdfast.port.AdmissionResult
 class io.github.ggbnffj.holdfast.port.CancellationToken
+class io.github.ggbnffj.holdfast.port.ConfigCredentials
 class io.github.ggbnffj.holdfast.port.ConfigSnapshot
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
 class io.github.ggbnffj.holdfast.port.ContextSource
+class io.github.ggbnffj.holdfast.port.CredentialProvider
 class io.github.ggbnffj.holdfast.port.Entry
 class io.github.ggbnffj.holdfast.port.EntryPayload
 class io.github.ggbnffj.holdfast.port.EntryType
@@ -54,6 +56,7 @@ class io.github.ggbnffj.holdfast.port.ModelErrorCategory
 class io.github.ggbnffj.holdfast.port.ModelException
 class io.github.ggbnffj.holdfast.port.ModelMessage
 class io.github.ggbnffj.holdfast.port.ModelPort
+class io.github.ggbnffj.holdfast.port.ModelPriceTable
 class io.github.ggbnffj.holdfast.port.ModelRequest
 class io.github.ggbnffj.holdfast.port.RiskLevel
 class io.github.ggbnffj.holdfast.port.RunId
@@ -70,6 +73,12 @@ class io.github.ggbnffj.holdfast.port.ToolLedgerStatus
 class io.github.ggbnffj.holdfast.port.ToolSpec
 class io.github.ggbnffj.holdfast.port.ToolStatus
 class io.github.ggbnffj.holdfast.port.Usage
+
+# 模型调用治理：首字、空闲与总三种超时由内核用单调时钟计量，HTTP 客户端自带的超时只作兜底。
+# 初始值分别是 30 秒、60 秒与 300 秒。
+property holdfast.model.first-token-timeout
+property holdfast.model.idle-timeout
+property holdfast.model.total-timeout
 
 # 执行器配置：由 spring-boot-starter 绑定。线程模式默认 platform，虚拟线程需要 JDK 21 及以上；
 # 每实例并发运行上限默认 500。
@@ -111,6 +120,7 @@ class io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics
 class io.github.ggbnffj.holdfast.model.openai.ModelLeniency
 class io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel
 class io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig
+class io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable
 
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created

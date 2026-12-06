@@ -19,6 +19,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
 
 /**
@@ -31,6 +32,8 @@ import java.util.concurrent.Flow;
  *
  * 约束说明：
  * 属于内核内部，不在公开面上。终端信号只发一次；取消之后不再推送任何片段。
+ * 取消时按是否已经收到响应头决定遗留判定：响应头之前取消的，若底层在时限内没有完成就记一条遗留；
+ * 响应头之后取消的，取消响应体并立即视为这次调用已经退出。
  *
  * @author liushuo
  * @date 2026/12/06
@@ -66,6 +69,15 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
 
     /** 下游订阅者。 */
     private final Flow.Subscriber<? super ModelChunk> subscriber;
+
+    /** 在途调用与遗留判定。 */
+    private final ModelCallTracker calls;
+
+    /** 这次调用的句柄，第一次发起 HTTP 时创建。 */
+    private volatile ModelCallTracker.Call call;
+
+    /** 是否已经收到响应头。 */
+    private boolean responseObserved;
 
     /** 事件流解析器。 */
     private final SseEventParser parser = new SseEventParser();
@@ -109,16 +121,19 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
      * @param client       HTTP 客户端
      * @param request      聊天补全请求
      * @param codec        JSON 编解码端口
-     * @param diagnostics  宽容事件接收方
+     * @param diagnostics  诊断与调用事件接收方
      * @param subscriber   下游订阅者
+     * @param calls        在途调用与遗留判定
      */
     public OpenAiChatSubscription(HttpClient client, HttpRequest request, JsonCodec codec,
-            ModelDiagnostics diagnostics, Flow.Subscriber<? super ModelChunk> subscriber) {
+            ModelDiagnostics diagnostics, Flow.Subscriber<? super ModelChunk> subscriber,
+            ModelCallTracker calls) {
         this.client = Objects.requireNonNull(client, "HTTP 客户端不能为空");
         this.request = Objects.requireNonNull(request, "聊天补全请求不能为空");
         this.codec = Objects.requireNonNull(codec, "JSON 编解码端口不能为空");
-        this.diagnostics = Objects.requireNonNull(diagnostics, "宽容事件接收方不能为空");
+        this.diagnostics = Objects.requireNonNull(diagnostics, "诊断事件接收方不能为空");
         this.subscriber = Objects.requireNonNull(subscriber, "下游订阅者不能为空");
+        this.calls = Objects.requireNonNull(calls, "在途调用计数不能为空");
         this.normalizer = new OpenAiChunkNormalizer(codec, diagnostics);
     }
 
@@ -157,6 +172,8 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     @Override
     public void cancel() {
         Flow.Subscription body;
+        boolean headersArrived;
+        ModelCallTracker.Call current;
         synchronized (lock) {
             if (cancelled) {
                 return;
@@ -164,17 +181,38 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             cancelled = true;
             pending.clear();
             body = bodySubscription;
+            headersArrived = responseObserved;
+            current = call;
         }
         if (body != null) {
             body.cancel();
         }
+        if (current != null) {
+            current.cancelled();
+            if (headersArrived) {
+                current.finished();
+            }
+        }
     }
 
     /**
-     * 发起异步 HTTP 调用。
+     * 发起异步 HTTP 调用，并记一次调用开始。
      */
     private void startHttp() {
-        client.sendAsync(request, HttpResponse.BodyHandlers.ofPublisher()).whenComplete(this::responseArrived);
+        synchronized (lock) {
+            if (cancelled) {
+                return;
+            }
+            call = calls.start();
+        }
+        try {
+            CompletableFuture<HttpResponse<Flow.Publisher<List<ByteBuffer>>>> response =
+                    client.sendAsync(request, HttpResponse.BodyHandlers.ofPublisher());
+            response.whenComplete(this::responseArrived);
+        } catch (RuntimeException exception) {
+            finishCall();
+            fail(OpenAiErrors.transport(exception));
+        }
     }
 
     /**
@@ -185,11 +223,16 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
      */
     private void responseArrived(HttpResponse<Flow.Publisher<List<ByteBuffer>>> response, Throwable failure) {
         if (failure != null) {
+            finishCall();
             fail(OpenAiErrors.transport(failure));
             return;
         }
+        synchronized (lock) {
+            responseObserved = true;
+        }
         if (isStopped()) {
             cancelPublisher(response.body());
+            finishCall();
             return;
         }
         int status = response.statusCode();
@@ -327,6 +370,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         if (body != null) {
             body.cancel();
         }
+        finishCall();
         subscriber.onComplete();
     }
 
@@ -348,6 +392,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         if (body != null) {
             body.cancel();
         }
+        finishCall();
         subscriber.onError(failure);
     }
 
@@ -362,7 +407,18 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             terminal = true;
             pending.clear();
         }
+        finishCall();
         subscriber.onError(new IllegalArgumentException(INVALID_DEMAND));
+    }
+
+    /**
+     * 记一次底层调用已经退出；没有发起过调用时什么也不做。
+     */
+    private void finishCall() {
+        ModelCallTracker.Call current = call;
+        if (current != null) {
+            current.finished();
+        }
     }
 
     /**
@@ -447,6 +503,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     bodyCompleted = true;
                 }
                 cancelBody();
+                finishCall();
             }
             queue(chunks);
             drain();
@@ -466,6 +523,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     return;
                 }
             }
+            finishCall();
             if (normalizer.canCompleteAfterBreak()) {
                 queue(normalizer.finishAfterBreak());
                 drain();
@@ -486,6 +544,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     return;
                 }
             }
+            finishCall();
             List<ModelChunk> chunks = new ArrayList<>(1);
             try {
                 for (String payload : parser.finish()) {

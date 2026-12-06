@@ -10,6 +10,7 @@ import io.github.ggbnffj.holdfast.port.ToolSpec;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,6 +56,9 @@ public final class OpenAiChatRequestFactory {
 
     /** 鉴权头的前缀。 */
     private static final String BEARER = "Bearer ";
+
+    /** HTTP 客户端请求超时的兜底值，内核的首字、空闲与总超时才是主计时。 */
+    private static final Duration REQUEST_TIMEOUT = Duration.ofMinutes(10);
 
     /** 模型字段。 */
     private static final String MODEL_FIELD = "model";
@@ -149,9 +153,11 @@ public final class OpenAiChatRequestFactory {
      * @param config  渠道配置
      * @param codec   JSON 编解码端口
      * @param request 模型输入
+     * @param apiKey  这次请求使用的密钥，为空时不带鉴权头
      * @return HTTP 请求
      */
-    public static HttpRequest build(OpenAiModelConfig config, JsonCodec codec, ModelRequest request) {
+    public static HttpRequest build(OpenAiModelConfig config, JsonCodec codec, ModelRequest request,
+            String apiKey) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put(MODEL_FIELD, config.model());
         body.put(STREAM_FIELD, true);
@@ -169,11 +175,12 @@ public final class OpenAiChatRequestFactory {
             body.put(USER_FIELD, request.sessionId().value());
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint(config))
+                .timeout(REQUEST_TIMEOUT)
                 .header(CONTENT_TYPE, JSON_TYPE)
                 .header(ACCEPT, EVENT_STREAM_TYPE)
                 .POST(HttpRequest.BodyPublishers.ofString(codec.encode(body), StandardCharsets.UTF_8));
-        if (config.apiKey() != null && !config.apiKey().isBlank()) {
-            builder.header(AUTHORIZATION, BEARER + config.apiKey());
+        if (apiKey != null && !apiKey.isBlank()) {
+            builder.header(AUTHORIZATION, BEARER + apiKey);
         }
         return builder.build();
     }

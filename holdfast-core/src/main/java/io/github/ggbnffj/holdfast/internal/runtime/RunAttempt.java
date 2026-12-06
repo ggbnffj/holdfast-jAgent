@@ -11,6 +11,8 @@ import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecution;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.ContextCompactor;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallLimits;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallReport;
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelStreamObserver;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
@@ -881,7 +883,8 @@ final class RunAttempt {
             }
             ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
-            RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation);
+            RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation,
+                    monitor(definition));
             TurnResult turn = kernel.strategy(definition.mode())
                     .run(definition, sessionId, state.entries(), kernel.model(definition.modelChannel()), observer,
                             kernel.toolSpecs(definition), assembler);
@@ -1061,6 +1064,17 @@ final class RunAttempt {
     }
 
     /**
+     * 这次运行的模型尝试记账：正常回合与压缩摘要共用渠道、超时、单价表与遥测。
+     *
+     * @param definition 运行钉住的智能体定义
+     * @return 记账接缝
+     */
+    private ModelAttemptMonitor monitor(AgentDefinition definition) {
+        return new ModelAttemptMonitor(runId, definition.modelChannel(), kernel.modelCallLimits(),
+                kernel.modelPriceTable(), kernel.telemetry(), kernel.clock());
+    }
+
+    /**
      * 生成摘要条目：每条摘要与它的用量在同一次提交里落库，原文不删除；失败时已经生成的摘要照样落库。
      *
      * @param run             运行中的运行
@@ -1075,7 +1089,7 @@ final class RunAttempt {
             ModelInputAssembler assembler, int retentionTokens) {
         ContextCompactor.Outcome outcome = ContextCompactor.compact(kernel.model(definition.modelChannel()),
                 assembler, definition, sessionId, state.entries(), kernel.toolSpecs(definition), retentionTokens,
-                new QuietObserver(cancellation));
+                new QuietObserver(cancellation, monitor(definition)));
         Run current = run;
         for (EntryPayload.SummaryCompaction summary : outcome.summaries()) {
             Run counted = current.recordUsage(summary.usage());
@@ -1782,13 +1796,18 @@ final class RunAttempt {
         /** 这个运行的取消令牌。 */
         private final CancellationToken cancellation;
 
+        /** 模型尝试的记账接缝。 */
+        private final ModelAttemptMonitor monitor;
+
         /**
-         * 用取消令牌构造。
+         * 用取消令牌与尝试记账构造。
          *
          * @param cancellation 取消令牌
+         * @param monitor      模型尝试的记账接缝
          */
-        QuietObserver(CancellationToken cancellation) {
+        QuietObserver(CancellationToken cancellation, ModelAttemptMonitor monitor) {
             this.cancellation = cancellation;
+            this.monitor = monitor;
         }
 
         /**
@@ -1825,6 +1844,36 @@ final class RunAttempt {
         @Override
         public boolean cancelled() {
             return cancellation.isCancelled();
+        }
+
+        /**
+         * 这一次模型调用的三种超时。接口说明见模型流观察者。
+         *
+         * @return 超时配置
+         */
+        @Override
+        public ModelCallLimits limits() {
+            return monitor.limits();
+        }
+
+        /**
+         * 内核的单调时钟读数。接口说明见模型流观察者。
+         *
+         * @return 纳秒数
+         */
+        @Override
+        public long nanoTime() {
+            return monitor.nanoTime();
+        }
+
+        /**
+         * 一次模型尝试结束。接口说明见模型流观察者。
+         *
+         * @param report 尝试记账
+         */
+        @Override
+        public void attemptFinished(ModelCallReport report) {
+            monitor.attemptFinished(report);
         }
     }
 }

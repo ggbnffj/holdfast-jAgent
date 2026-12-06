@@ -1,6 +1,9 @@
 package io.github.ggbnffj.holdfast.internal.runtime;
 
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallStatus;
+import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.time.Instant;
 
@@ -105,5 +108,21 @@ public interface RunTelemetry {
      * @param limit 次数上限
      */
     default void restartLimitReached(RunId runId, int limit) {
+    }
+
+    /**
+     * 一次模型尝试结束：带用量、成本、耗时与结局。失败与中止的尝试用量为零。默认什么也不做。
+     *
+     * @param runId            运行标识
+     * @param channel          模型渠道
+     * @param usage            这次尝试的用量
+     * @param costMicros       按单价表折算的成本，货币的百万分之一
+     * @param elapsedMillis    从发起到结束的毫秒数
+     * @param firstTokenMillis 从发起到第一个片段的毫秒数，没有片段时为零
+     * @param status           尝试结局
+     * @param failure          错误类别，正常完成与取消时为空
+     */
+    default void modelAttempt(RunId runId, String channel, Usage usage, long costMicros, long elapsedMillis,
+            long firstTokenMillis, ModelCallStatus status, ModelErrorCategory failure) {
     }
 }

@@ -42,4 +42,30 @@ public interface ModelStreamObserver {
     default boolean cancelled() {
         return false;
     }
+
+    /**
+     * 这一次模型调用的三种超时。默认取设计里的初始值；运行层按内核配置返回。
+     *
+     * @return 超时配置
+     */
+    default ModelCallLimits limits() {
+        return ModelCallLimits.DEFAULT;
+    }
+
+    /**
+     * 单调时钟读数，只用于计量超时。默认读系统单调时钟；运行层返回内核时钟，便于测试拨动。
+     *
+     * @return 单调递增的纳秒数
+     */
+    default long nanoTime() {
+        return System.nanoTime();
+    }
+
+    /**
+     * 一次模型尝试结束。默认什么也不做；运行层据此发遥测事件与折算成本。
+     *
+     * @param report 尝试记账
+     */
+    default void attemptFinished(ModelCallReport report) {
+    }
 }

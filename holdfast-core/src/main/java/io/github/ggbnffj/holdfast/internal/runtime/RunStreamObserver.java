@@ -1,6 +1,8 @@
 package io.github.ggbnffj.holdfast.internal.runtime;
 
 import io.github.ggbnffj.holdfast.AgentEvent;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallLimits;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallReport;
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelStreamObserver;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -39,22 +41,27 @@ final class RunStreamObserver implements ModelStreamObserver {
     /** 这个运行的取消令牌。 */
     private final CancellationToken cancellation;
 
+    /** 模型尝试的记账接缝。 */
+    private final ModelAttemptMonitor monitor;
+
     /**
-     * 用信号、会话、运行、进度与取消令牌构造。
+     * 用信号、会话、运行、进度、取消令牌与尝试记账构造。
      *
      * @param signals      运行句柄持有的信号
      * @param sessionId    会话标识
      * @param runId        运行标识
      * @param progress     生成中文本的延迟落库
      * @param cancellation 取消令牌
+     * @param monitor      模型尝试的记账接缝
      */
     RunStreamObserver(RunSignals signals, SessionId sessionId, RunId runId, ProgressPersistence progress,
-            CancellationToken cancellation) {
+            CancellationToken cancellation, ModelAttemptMonitor monitor) {
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
         this.sessionId = Objects.requireNonNull(sessionId, "会话标识不能为空");
         this.runId = Objects.requireNonNull(runId, "运行标识不能为空");
         this.progress = Objects.requireNonNull(progress, "进度不能为空");
         this.cancellation = Objects.requireNonNull(cancellation, "取消令牌不能为空");
+        this.monitor = Objects.requireNonNull(monitor, "尝试记账不能为空");
     }
 
     /**
@@ -101,5 +108,35 @@ final class RunStreamObserver implements ModelStreamObserver {
     @Override
     public boolean cancelled() {
         return cancellation.isCancelled();
+    }
+
+    /**
+     * 这一次模型调用的三种超时。接口说明见模型流观察者。
+     *
+     * @return 超时配置
+     */
+    @Override
+    public ModelCallLimits limits() {
+        return monitor.limits();
+    }
+
+    /**
+     * 内核的单调时钟读数。接口说明见模型流观察者。
+     *
+     * @return 纳秒数
+     */
+    @Override
+    public long nanoTime() {
+        return monitor.nanoTime();
+    }
+
+    /**
+     * 一次模型尝试结束。接口说明见模型流观察者。
+     *
+     * @param report 尝试记账
+     */
+    @Override
+    public void attemptFinished(ModelCallReport report) {
+        monitor.attemptFinished(report);
     }
 }

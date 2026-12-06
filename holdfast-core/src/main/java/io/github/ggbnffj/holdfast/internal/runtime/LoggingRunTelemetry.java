@@ -1,6 +1,9 @@
 package io.github.ggbnffj.holdfast.internal.runtime;
 
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallStatus;
+import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.Usage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -123,5 +126,25 @@ final class LoggingRunTelemetry implements RunTelemetry {
     @Override
     public void restartLimitReached(RunId runId, int limit) {
         LOGGER.warn("run.restart-limit runId={} limit={}", runId.value(), limit);
+    }
+
+    /**
+     * 一次模型尝试结束。接口说明见运行遥测。
+     *
+     * @param runId            运行标识
+     * @param channel          模型渠道
+     * @param usage            这次尝试的用量
+     * @param costMicros       成本，货币的百万分之一
+     * @param elapsedMillis    耗时毫秒数
+     * @param firstTokenMillis 首字毫秒数
+     * @param status           尝试结局
+     * @param failure          错误类别
+     */
+    @Override
+    public void modelAttempt(RunId runId, String channel, Usage usage, long costMicros, long elapsedMillis,
+            long firstTokenMillis, ModelCallStatus status, ModelErrorCategory failure) {
+        LOGGER.info("run.model.attempt runId={} channel={} status={} inputTokens={} outputTokens={} costMicros={} "
+                        + "elapsedMillis={} firstTokenMillis={} failure={}", runId.value(), channel, status,
+                usage.inputTokens(), usage.outputTokens(), costMicros, elapsedMillis, firstTokenMillis, failure);
     }
 }
