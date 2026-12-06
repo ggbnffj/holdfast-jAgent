@@ -21,6 +21,7 @@ class io.github.ggbnffj.holdfast.AgentEvent
 class io.github.ggbnffj.holdfast.AgentSession
 class io.github.ggbnffj.holdfast.AgentTool
 class io.github.ggbnffj.holdfast.Budget
+class io.github.ggbnffj.holdfast.BusyPolicy
 class io.github.ggbnffj.holdfast.Message
 class io.github.ggbnffj.holdfast.OrchestrationMode
 class io.github.ggbnffj.holdfast.RunHandle
@@ -54,6 +55,7 @@ class io.github.ggbnffj.holdfast.port.ModelPort
 class io.github.ggbnffj.holdfast.port.ModelRequest
 class io.github.ggbnffj.holdfast.port.RiskLevel
 class io.github.ggbnffj.holdfast.port.RunId
+class io.github.ggbnffj.holdfast.port.RunInputRecord
 class io.github.ggbnffj.holdfast.port.RunRecord
 class io.github.ggbnffj.holdfast.port.RunStatus
 class io.github.ggbnffj.holdfast.port.SessionId
@@ -76,6 +78,9 @@ property holdfast.progress.persist-interval
 
 # 会话受理：每会话排队运行数上限默认 8。
 property holdfast.session.queue-limit
+
+# 默认繁忙策略：follow-up、steer、reject、busy-only，默认 follow-up。
+property holdfast.session.when-busy
 
 # 巡检周期：排队运行兜底推进，默认 1 秒，0 表示不巡检。
 property holdfast.recovery.scan-interval

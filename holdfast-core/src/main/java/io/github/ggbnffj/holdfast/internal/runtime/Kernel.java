@@ -6,6 +6,7 @@ import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
+import io.github.ggbnffj.holdfast.BusyPolicy;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunOutcome;
@@ -178,6 +179,12 @@ final class Kernel implements AgentClient {
 
     /** 会话队列已满的说明。 */
     private static final String QUEUE_FULL = "会话排队运行数达到上限：";
+
+    /** 会话正忙的说明。 */
+    private static final String SESSION_BUSY = "会话正在忙，策略拒绝受理：";
+
+    /** 会话空闲的说明。 */
+    private static final String SESSION_IDLE = "会话空闲，仅忙时接受的策略拒绝受理：";
 
     /** 排队巡检出错时记录的说明。 */
     private static final String SWEEP_FAILED = "排队巡检出错，下一轮重试";
@@ -358,25 +365,53 @@ final class Kernel implements AgentClient {
             }
         }
         SessionRecord session = store.createSession(definition.key(), callerRef, clock.now());
-        return admit(session, spec.input(), spec.requestId());
+        // 一次性运行的私有会话总是空闲的，繁忙策略对它不适用；显式用跟进，避免智能体的默认策略影响它。
+        return admit(session, spec.input(), spec.requestId(), BusyPolicy.FOLLOW_UP);
     }
 
     /**
-     * 受理一次运行：校验调用者与权限，按幂等键与队列上限裁定，建好信号，把一次运行尝试交给执行器。
-     * 命中幂等键时直接返回已有的运行，不再调度；排队的运行只留给接力与巡检推进。
+     * 受理一次运行：校验调用者与权限，先按幂等键查重，再按繁忙策略与队列上限裁定，
+     * 建好信号，把一次运行尝试交给执行器。命中幂等键时直接返回已有的运行，不再调度；
+     * 排队的运行只留给接力与巡检推进。
      *
      * @param session   会话记录，智能体键与归属引用取自这里
      * @param input     用户输入
      * @param requestId 请求标识，不去重时为空
-     * @return 运行句柄，在运行开始之前就返回
+     * @param whenBusy  繁忙策略，为空时取智能体的默认值
+     * @return 运行句柄，在运行开始之前就返回；插话与仅忙时接受返回当前运行的句柄
      * @throws IllegalArgumentException 会话的智能体没有注册
-     * @throws AdmissionRejectedException 调用者无效、权限拒绝、幂等冲突或队列已满
+     * @throws AdmissionRejectedException 调用者无效、权限拒绝、幂等冲突、队列已满、会话忙或空闲
      */
-    RunHandle admit(SessionRecord session, String input, String requestId) {
+    RunHandle admit(SessionRecord session, String input, String requestId, BusyPolicy whenBusy) {
         Objects.requireNonNull(session, "会话记录不能为空");
         String callerRef = requireCaller(session.ownerRef());
         AgentDefinition definition = definition(session.agentKey());
         requirePermitted(callerRef, definition.key(), session.sessionId());
+        RunHandle existing = existingRunHandle(callerRef, definition, input, requestId);
+        if (existing != null) {
+            return existing;
+        }
+        BusyPolicy policy = whenBusy == null ? definition.defaultBusyPolicy() : whenBusy;
+        Optional<RunRecord> active = store.activeRun(session.sessionId());
+        if (active.isPresent()) {
+            RunRecord running = active.get();
+            if (policy == BusyPolicy.REJECT) {
+                throw new AdmissionRejectedException(AdmissionRejectedException.Reason.SESSION_BUSY,
+                        SESSION_BUSY + session.sessionId().value());
+            }
+            if (policy == BusyPolicy.STEER || policy == BusyPolicy.BUSY_ONLY) {
+                if (store.appendRunInput(running.runId(), input, clock.now())) {
+                    return steerHandle(running);
+                }
+                if (policy == BusyPolicy.BUSY_ONLY) {
+                    throw new AdmissionRejectedException(AdmissionRejectedException.Reason.SESSION_BUSY,
+                            SESSION_BUSY + "已进入收尾，不能再并入：" + session.sessionId().value());
+                }
+            }
+        } else if (policy == BusyPolicy.BUSY_ONLY) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.SESSION_IDLE,
+                    SESSION_IDLE + session.sessionId().value());
+        }
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
                 hashes.get(definition.key()), input, clock.now());
         AdmissionResult result = store.admitRun(session.sessionId(), draft, queueLimit);
@@ -404,6 +439,44 @@ final class Kernel implements AgentClient {
         }
         return new DefaultRunHandle(record.runId(), signals, reason -> cancel(record.runId(), reason),
                 result.queuePosition(), duplicate);
+    }
+
+    /**
+     * 幂等查重：带请求标识且已经受理过时返回已有的运行。查重排在繁忙策略之前，重复受理不受会话忙闲影响。
+     *
+     * @param callerRef  调用者标识
+     * @param definition 会话对应的智能体定义
+     * @param input      本次的输入
+     * @param requestId  请求标识，不去重时为空
+     * @return 已有的运行句柄，没有命中的幂等键时为空
+     * @throws AdmissionRejectedException 键相同但内容不同，或调用者无权访问已有运行的会话
+     */
+    private RunHandle existingRunHandle(String callerRef, AgentDefinition definition, String input, String requestId) {
+        if (requestId == null) {
+            return null;
+        }
+        Optional<RunRecord> existing = store.findRun(IdempotencyKey.of(callerRef, requestId));
+        if (existing.isEmpty()) {
+            return null;
+        }
+        RunRecord record = existing.get();
+        if (!record.input().equals(input)) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
+                    ADMISSION_CONFLICT + "已对应运行 " + record.runId().value());
+        }
+        requirePermitted(callerRef, definition.key(), record.sessionId());
+        return duplicateHandle(record);
+    }
+
+    /**
+     * 为插话的当前运行建句柄：沿用或新建信号，不排队，也不标记为重复受理。
+     *
+     * @param running 当前握有执行权的运行
+     * @return 运行句柄
+     */
+    private RunHandle steerHandle(RunRecord running) {
+        RunSignals signals = pending.computeIfAbsent(running.runId(), ignored -> new RunSignals());
+        return new DefaultRunHandle(running.runId(), signals, reason -> cancel(running.runId(), reason), 0, false);
     }
 
     /**

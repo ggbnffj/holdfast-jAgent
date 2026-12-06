@@ -19,6 +19,7 @@ import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
@@ -41,15 +42,17 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * 一次运行尝试：取得执行权，以持有者的身份把一问一答从头走到尾。
+ * 一次运行尝试：取得执行权，以持有者的身份把运行从头走到尾。
  *
  * 职责说明：
- * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后一问一答从一次过闸提交开始：
+ * 获权是一次带条件的更新，拿到令牌后先复核运行仍在排队中。随后从一次过闸提交开始：
  * 写会话创建、运行开始与用户条目，并把运行流转到运行中。之后每个回合调用一次模型：
- * 模型给出结论就写助手条目并收尾；模型发起工具调用就把助手条目与全部工具调用条目一次提交，
- * 再逐个执行工具、各写一条工具结果条目，然后进入下一个回合。收尾时写结束条目、进入终态并让出执行权。
- * 每次提交成功之后才发布对应的事件、确认内存视图。让出执行权、归还并发许可之后由内核接力，
- * 去找这个会话下一个排队中的运行。
+ * 模型给出结论就写助手条目；模型发起工具调用就把助手条目与全部工具调用条目一次提交，
+ * 再逐个执行工具、各写一条工具结果条目，然后进入下一个回合。
+ * 每个回合结束前取走收件箱里的插话，落成标记为插话的用户条目，并在下一回合之前注入模型输入；
+ * 结论回合之后仍有插话时继续下一回合，没有插话才收尾。
+ * 收尾时写结束条目、进入终态并让出执行权。每次提交成功之后才发布对应的事件、确认内存视图。
+ * 让出执行权、归还并发许可之后由内核接力，去找这个会话下一个排队中的运行。
  *
  * 取消协议：
  * 安全点检查内存取消令牌，并顺带读一次运行行上的取消标志，跨实例广播丢失时最晚在下一个安全点发现。
@@ -238,6 +241,9 @@ final class RunAttempt {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
                 return;
             }
+            if (consumeInbox(state, holder, turnNo) == InboxResult.LOST) {
+                return;
+            }
             ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
             RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation);
@@ -260,7 +266,10 @@ final class RunAttempt {
                 return;
             }
             if (replied.toolCalls().isEmpty()) {
-                reply(run, state, holder, turnNo, replied, rejectedWrite);
+                if (reply(run, state, holder, turnNo, replied, rejectedWrite)) {
+                    turnNo++;
+                    continue;
+                }
                 return;
             }
             ToolTurn toolTurn = assistantWithCalls(run, state, holder, turnNo, replied, definition);
@@ -290,7 +299,8 @@ final class RunAttempt {
     }
 
     /**
-     * 回合有最终回复：写助手条目并累计回合，然后收尾。
+     * 回合有最终回复：写助手条目并累计回合。收件箱里有插话时，把这些插话落成条目并在同一次提交里取走，
+     * 然后继续下一回合；没有插话才收尾。
      *
      * 如果上一个工具回合里有写调用被确认策略拒绝，说明这次运行是被拒绝终止的，
      * 结束原因记 REJECTED；否则按目标完成收尾。
@@ -301,22 +311,39 @@ final class RunAttempt {
      * @param turnNo        这个回合的序号
      * @param replied       这个回合的回复
      * @param rejectedWrite 上一个工具回合是否有写调用被拒绝
+     * @return 收件箱里有插话、已经写完并需要继续下一回合时为 true；已经收尾时为 false
      */
-    private void reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
+    private boolean reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
             boolean rejectedWrite) {
         Run counted = run.recordTurn(replied.usage());
         Entry assistant = state.propose(runId, turnNo,
                 new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
-        if (!holder.commit(List.of(new ExecutionStore.AppendEntry(assistant),
-                new ExecutionStore.UpdateRun(counted.record()), new ExecutionStore.UpdateProgress("")))) {
+        List<RunInputRecord> inputs = kernel.store().unconsumedRunInputs(runId);
+        List<Entry> interjections = proposeInterjections(state, turnNo + 1, inputs);
+        List<ExecutionStore.Write> writes = new ArrayList<>(interjections.size() + ASSISTANT_COMMIT_WRITES);
+        writes.add(new ExecutionStore.AppendEntry(assistant));
+        writes.add(new ExecutionStore.UpdateRun(counted.record()));
+        writes.add(new ExecutionStore.UpdateProgress(""));
+        for (Entry interjection : interjections) {
+            writes.add(new ExecutionStore.AppendEntry(interjection));
+        }
+        if (!inputs.isEmpty()) {
+            writes.add(new ExecutionStore.ConsumeRunInputs(inputIds(inputs),
+                    interjections.get(interjections.size() - 1).seq()));
+        }
+        if (!holder.commit(writes)) {
             lost();
-            return;
+            return false;
         }
         state.confirm();
         lastAssistantText = replied.text();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
+        if (!inputs.isEmpty()) {
+            return true;
+        }
         settle(counted, state, holder,
                 rejectedWrite ? FinishCause.REJECTED : FinishCause.GOAL_REACHED, replied.text());
+        return false;
     }
 
     /**
@@ -553,6 +580,64 @@ final class RunAttempt {
     }
 
     /**
+     * 取走收件箱：把全部未取走的输入落成插话用户条目，并在同一次提交里标记已取走。
+     * 取走失败意味着已经失去执行权，运行停在安全点。
+     *
+     * @param state  会话状态
+     * @param holder 持有者
+     * @param turnNo 这些条目所属的回合
+     * @return 取走结果
+     */
+    private InboxResult consumeInbox(SessionState state, Holder holder, int turnNo) {
+        List<RunInputRecord> inputs = kernel.store().unconsumedRunInputs(runId);
+        if (inputs.isEmpty()) {
+            return InboxResult.NONE;
+        }
+        List<Entry> entries = proposeInterjections(state, turnNo, inputs);
+        List<ExecutionStore.Write> writes = new ArrayList<>(entries.size() + 1);
+        for (Entry entry : entries) {
+            writes.add(new ExecutionStore.AppendEntry(entry));
+        }
+        writes.add(new ExecutionStore.ConsumeRunInputs(inputIds(inputs), entries.get(entries.size() - 1).seq()));
+        if (!holder.commit(writes)) {
+            lost();
+            return InboxResult.LOST;
+        }
+        state.confirm();
+        return InboxResult.CONSUMED;
+    }
+
+    /**
+     * 为收件箱里的输入提出用户条目，标记为插话。
+     *
+     * @param state  会话状态
+     * @param turnNo 条目所属的回合
+     * @param inputs 收件箱里的输入
+     * @return 提出的条目，顺序与输入一致
+     */
+    private List<Entry> proposeInterjections(SessionState state, int turnNo, List<RunInputRecord> inputs) {
+        List<Entry> entries = new ArrayList<>(inputs.size());
+        for (RunInputRecord input : inputs) {
+            entries.add(state.propose(runId, turnNo, new EntryPayload.UserMessage(input.text(), true)));
+        }
+        return entries;
+    }
+
+    /**
+     * 收件箱行的标识列表。
+     *
+     * @param inputs 收件箱里的输入
+     * @return 标识列表
+     */
+    private static List<Long> inputIds(List<RunInputRecord> inputs) {
+        List<Long> ids = new ArrayList<>(inputs.size());
+        for (RunInputRecord input : inputs) {
+            ids.add(input.id());
+        }
+        return ids;
+    }
+
+    /**
      * 从单调时钟读出的纳秒间隔换算成毫秒，负数按 0 处理。
      *
      * @param startedNanos 开始时的纳秒读数
@@ -673,5 +758,20 @@ final class RunAttempt {
      * @date 2026/12/06
      */
     private record ToolRound(boolean completed, boolean rejectedWrite) {
+    }
+
+    /**
+     * 取走收件箱的结果。
+     */
+    private enum InboxResult {
+
+        /** 没有待取走的输入。 */
+        NONE,
+
+        /** 取走了输入并落成条目。 */
+        CONSUMED,
+
+        /** 提交被拒，运行停在安全点。 */
+        LOST
     }
 }

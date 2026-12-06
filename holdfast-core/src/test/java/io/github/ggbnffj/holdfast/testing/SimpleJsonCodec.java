@@ -79,7 +79,8 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (type == EntryPayload.RunStarted.class) {
             decoded = new EntryPayload.RunStarted(new ConfigSnapshotHash(text(object, "configHash")));
         } else if (type == EntryPayload.UserMessage.class) {
-            decoded = new EntryPayload.UserMessage(text(object, "text"));
+            decoded = new EntryPayload.UserMessage(text(object, "text"),
+                    Boolean.TRUE.equals(object.get("interjection")));
         } else if (type == EntryPayload.AssistantMessage.class) {
             decoded = new EntryPayload.AssistantMessage(text(object, "text"), usage(object), finishReason(object));
         } else if (type == EntryPayload.ToolCallRequest.class) {
@@ -117,6 +118,7 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add(field("configHash", started.configHash().value()));
         } else if (payload instanceof EntryPayload.UserMessage message) {
             fields.add(field("text", message.text()));
+            fields.add("\"interjection\":" + message.interjection());
         } else if (payload instanceof EntryPayload.AssistantMessage message) {
             fields.add(field("text", message.text()));
             fields.add("\"usage\":" + encodeUsage(message.usage()));

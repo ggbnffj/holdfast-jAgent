@@ -58,7 +58,7 @@ final class DefaultAgentSession implements AgentSession {
     @Override
     public RunHandle send(Message message) {
         Objects.requireNonNull(message, "消息不能为空");
-        return kernel.admit(record, message.text(), message.requestId());
+        return kernel.admit(record, message.text(), message.requestId(), message.whenBusy());
     }
 
     /**

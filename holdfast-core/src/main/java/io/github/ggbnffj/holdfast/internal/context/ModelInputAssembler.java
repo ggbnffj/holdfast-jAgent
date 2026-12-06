@@ -43,6 +43,9 @@ public final class ModelInputAssembler {
     /** 用户输入进入模型输入时的来源标记。 */
     private static final String USER_SOURCE_MARKER = SOURCE_PREFIX + "用户输入" + SOURCE_SUFFIX;
 
+    /** 用户插话进入模型输入时的来源标记。 */
+    private static final String INTERJECTION_SOURCE_MARKER = SOURCE_PREFIX + "用户插话" + SOURCE_SUFFIX;
+
     /** 来源标记与正文之间的换行。 */
     private static final String MARKER_SEPARATOR = "\n";
 
@@ -70,7 +73,8 @@ public final class ModelInputAssembler {
         for (Entry entry : entries) {
             EntryPayload payload = entry.payload();
             if (payload instanceof EntryPayload.UserMessage user) {
-                messages.add(ModelMessage.user(withUserSource(user.text())));
+                messages.add(ModelMessage.user(user.interjection()
+                        ? withInterjectionSource(user.text()) : withUserSource(user.text())));
             } else if (payload instanceof EntryPayload.AssistantMessage assistant) {
                 TurnKey key = new TurnKey(entry.runId(), entry.turnNo());
                 messages.add(ModelMessage.assistant(assistant.text(), callsByTurn.getOrDefault(key, List.of())));
@@ -91,6 +95,16 @@ public final class ModelInputAssembler {
      */
     public static String withUserSource(String text) {
         return USER_SOURCE_MARKER + MARKER_SEPARATOR + text;
+    }
+
+    /**
+     * 给用户插话加上来源标记。
+     *
+     * @param text 插话原文
+     * @return 带来源标记的内容
+     */
+    public static String withInterjectionSource(String text) {
+        return INTERJECTION_SOURCE_MARKER + MARKER_SEPARATOR + text;
     }
 
     /**

@@ -72,6 +72,33 @@ public interface ExecutionStore {
     int queuedPosition(RunId runId);
 
     /**
+     * 会话当前握有执行权的运行。执行权空闲或租约已过期时为空。
+     *
+     * @param sessionId 会话标识
+     * @return 正在运行的运行记录，空闲时为空
+     */
+    Optional<RunRecord> activeRun(SessionId sessionId);
+
+    /**
+     * 往运行的收件箱追加一条输入。每条一行，各写各的，不经过持有者的过闸提交。
+     * 运行正在收尾、已经结束或不存在时不写入；排队中、运行中与重建中的运行接受输入。
+     *
+     * @param runId     运行标识
+     * @param text      输入原文
+     * @param createdAt 写入时间
+     * @return 写入了一行时为 true
+     */
+    boolean appendRunInput(RunId runId, String text, Instant createdAt);
+
+    /**
+     * 读运行收件箱里还没被取走的输入，按写入顺序。
+     *
+     * @param runId 运行标识
+     * @return 未取走的输入，没有时为空列表
+     */
+    List<RunInputRecord> unconsumedRunInputs(RunId runId);
+
+    /**
      * 获取会话的执行权：一条带条件的更新，条件是没有租约，或租约已过期。影响行数为 1 才算获得。
      *
      * @param sessionId 会话标识
@@ -199,7 +226,7 @@ public interface ExecutionStore {
      * 一次提交里的一条写入。
      */
     sealed interface Write permits AppendEntry, AppendToolLedger, PermitToolLedger, FinishToolLedger, UpdateRun,
-            ReleaseExecutionRight, UpdateProgress {
+            ReleaseExecutionRight, UpdateProgress, ConsumeRunInputs {
     }
 
     /**
@@ -275,6 +302,30 @@ public interface ExecutionStore {
      * 释放执行权：清掉会话行上的当前运行、持有者令牌与租约。
      */
     record ReleaseExecutionRight() implements Write {
+    }
+
+    /**
+     * 取走收件箱里的若干行：把它们标记为已取走并记下落成的条目顺序号。
+     * 取走与对应的用户条目追加在同一次提交里；行不存在、不属于本次提交的运行或已经取走时整批作废。
+     *
+     * @param inputIds    收件箱行标识
+     * @param consumedSeq 落成的最后一条用户条目的顺序号
+     */
+    record ConsumeRunInputs(List<Long> inputIds, long consumedSeq) implements Write {
+
+        /**
+         * 校验标识列表存在且非空，顺序号为正数。
+         */
+        public ConsumeRunInputs {
+            Objects.requireNonNull(inputIds, "收件箱行标识不能为空");
+            if (inputIds.isEmpty()) {
+                throw new IllegalArgumentException("收件箱行标识不能为空列表");
+            }
+            inputIds = List.copyOf(inputIds);
+            if (consumedSeq < 1L) {
+                throw new IllegalArgumentException("落成条目的顺序号必须是正数，实际是 " + consumedSeq);
+            }
+        }
     }
 
     /**

@@ -78,11 +78,12 @@ public sealed interface EntryPayload {
     }
 
     /**
-     * 用户输入条目的内容。
+     * 用户输入条目的内容。插话是在运行中补充进来的输入，回合结束时从收件箱取走并落成这种条目。
      *
-     * @param text 用户输入的文本
+     * @param text      用户输入的文本
+     * @param interjection 是否是运行中的插话
      */
-    record UserMessage(String text) implements EntryPayload {
+    record UserMessage(String text, boolean interjection) implements EntryPayload {
 
         /** 用户输入缺失时报告的原因。 */
         private static final String TEXT_REQUIRED = "用户输入不能为空";
@@ -92,6 +93,15 @@ public sealed interface EntryPayload {
          */
         public UserMessage {
             Objects.requireNonNull(text, TEXT_REQUIRED);
+        }
+
+        /**
+         * 一条不是插话的用户输入。
+         *
+         * @param text 用户输入的文本
+         */
+        public UserMessage(String text) {
+            this(text, false);
         }
 
         /**

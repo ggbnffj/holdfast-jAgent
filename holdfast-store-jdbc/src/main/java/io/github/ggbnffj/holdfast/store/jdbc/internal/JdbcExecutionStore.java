@@ -12,6 +12,7 @@ import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
@@ -122,6 +123,15 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 读取消请求失败。 */
     private static final String READ_CANCEL_FAILED = "读取取消请求失败";
 
+    /** 写收件箱失败。 */
+    private static final String APPEND_INPUT_FAILED = "写入收件箱失败";
+
+    /** 读收件箱失败。 */
+    private static final String READ_INPUT_FAILED = "读取收件箱失败";
+
+    /** 取走收件箱行失败。 */
+    private static final String CONSUME_INPUT_FAILED = "取走收件箱行失败，整批回滚";
+
     /** 取消排队中的运行失败。 */
     private static final String CANCEL_QUEUED_FAILED = "取消排队中的运行失败";
 
@@ -149,6 +159,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 工具台账表名。 */
     private final String toolCallTable;
 
+    /** 收件箱表名。 */
+    private final String runInputTable;
+
     /**
      * 用数据源、JSON 编解码器与配置构造，构造时校验模式版本。
      *
@@ -164,6 +177,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         this.runTable = config.tablePrefix() + "_run";
         this.entryTable = config.tablePrefix() + "_entry";
         this.toolCallTable = config.tablePrefix() + "_tool_call";
+        this.runInputTable = config.tablePrefix() + "_run_input";
         this.dialect = detectDialect(dataSource);
         new JdbcSchema(dataSource, config, dialect).verify();
     }
@@ -304,6 +318,95 @@ public final class JdbcExecutionStore implements ExecutionStore {
             return queuedPosition(connection, run);
         } catch (SQLException exception) {
             throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 会话当前握有执行权的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> activeRun(SessionId sessionId) {
+        String sql = "SELECT r.* FROM " + sessionTable + " s JOIN " + runTable + " r ON r.id = s.active_run_id"
+                + " WHERE s.id = ? AND s.lease_until >= " + dialect.now() + " AND r.status NOT IN (?, ?, ?)";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setString(2, RunStatus.COMPLETED.name());
+            statement.setString(3, RunStatus.FAILED.name());
+            statement.setString(4, RunStatus.CANCELLED.name());
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(run(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * 往运行的收件箱追加一条输入；运行已经结束或不存在时不写入。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean appendRunInput(RunId runId, String text, Instant createdAt) {
+        String sql = "INSERT INTO " + runInputTable + " (run_id, payload, created_at)"
+                + " SELECT ?, ?, ? FROM " + runTable + " WHERE id = ? AND status NOT IN (?, ?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setString(2, text);
+            statement.setObject(3, local(createdAt));
+            statement.setLong(4, requiredId(runId));
+            statement.setString(5, RunStatus.FINISHING.name());
+            statement.setString(6, RunStatus.COMPLETED.name());
+            statement.setString(7, RunStatus.FAILED.name());
+            statement.setString(8, RunStatus.CANCELLED.name());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(APPEND_INPUT_FAILED, exception);
+        }
+    }
+
+    /**
+     * 读运行收件箱里还没被取走的输入。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunInputRecord> unconsumedRunInputs(RunId runId) {
+        String sql = "SELECT id, payload FROM " + runInputTable
+                + " WHERE run_id = ? AND consumed_at IS NULL ORDER BY id";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunInputRecord> inputs = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    inputs.add(new RunInputRecord(result.getLong("id"), result.getString("payload")));
+                }
+                return inputs;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_INPUT_FAILED, exception);
+        }
+    }
+
+    /**
+     * 取走收件箱里的若干行：标记已消费并记下落成的条目顺序号，行不存在或已经取走时整批回滚。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param consume    取走写入
+     * @throws SQLException 执行失败
+     */
+    private void consumeInputs(Connection connection, RunId runId, ConsumeRunInputs consume) throws SQLException {
+        String sql = "UPDATE " + runInputTable + " SET consumed_at = " + dialect.now() + ", consumed_seq = ?"
+                + " WHERE id = ? AND run_id = ? AND consumed_at IS NULL";
+        for (Long inputId : consume.inputIds()) {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, consume.consumedSeq());
+                statement.setLong(2, inputId);
+                statement.setLong(3, requiredId(runId));
+                if (statement.executeUpdate() != 1) {
+                    throw new IllegalStateException(CONSUME_INPUT_FAILED);
+                }
+            }
         }
     }
 
@@ -883,6 +986,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
             release(connection, sessionId, runId, token);
         } else if (write instanceof UpdateProgress update) {
             updateProgress(connection, runId, update.text());
+        } else if (write instanceof ConsumeRunInputs consume) {
+            consumeInputs(connection, runId, consume);
         } else {
             throw new IllegalArgumentException("不认识的写入类型：" + write.getClass().getName());
         }

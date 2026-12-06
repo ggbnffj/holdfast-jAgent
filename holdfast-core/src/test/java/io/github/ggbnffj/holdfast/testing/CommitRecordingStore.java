@@ -7,6 +7,7 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore.UpdateProgress;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
@@ -135,6 +136,30 @@ public final class CommitRecordingStore implements ExecutionStore {
     @Override
     public int queuedPosition(RunId runId) {
         return delegate.queuedPosition(runId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> activeRun(SessionId sessionId) {
+        return delegate.activeRun(sessionId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean appendRunInput(RunId runId, String text, Instant createdAt) {
+        return delegate.appendRunInput(runId, text, createdAt);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunInputRecord> unconsumedRunInputs(RunId runId) {
+        return delegate.unconsumedRunInputs(runId);
     }
 
     /**

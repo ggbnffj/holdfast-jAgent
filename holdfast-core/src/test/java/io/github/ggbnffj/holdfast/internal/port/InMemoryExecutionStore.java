@@ -7,6 +7,7 @@ import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
@@ -51,6 +52,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     private final Object lock = new Object();
     private long nextSessionId = FIRST_ID;
     private long nextRunId = FIRST_ID;
+    private long nextInputId = FIRST_ID;
     private State state = new State();
 
     /**
@@ -109,6 +111,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         private final Map<IdempotencyKey, RunId> idempotency = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<ToolIdempotencyKey, ToolLedgerRecord> toolCalls = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<RunId, Instant> cancelRequests = new HashMap<>(MAP_CAPACITY);
+        private final Map<RunId, List<InputRow>> inputs = new HashMap<>(MAP_CAPACITY);
 
         State copy() {
             State next = new State();
@@ -121,8 +124,22 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
             }
+            for (Map.Entry<RunId, List<InputRow>> inbox : inputs.entrySet()) {
+                next.inputs.put(inbox.getKey(), new ArrayList<>(inbox.getValue()));
+            }
             return next;
         }
+    }
+
+    /**
+     * 收件箱里的一行。
+     *
+     * @param id          行标识
+     * @param text        输入原文
+     * @param consumed    是否已经被取走
+     * @param consumedSeq 落成的条目顺序号，未取走时为 0
+     */
+    private record InputRow(long id, String text, boolean consumed, long consumedSeq) {
     }
 
     /**
@@ -241,6 +258,93 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 会话当前握有执行权的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> activeRun(SessionId sessionId) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            if (row == null || !row.leaseActiveAt(clock.now())) {
+                return Optional.empty();
+            }
+            RunRecord run = state.runs.get(row.activeRun());
+            return run == null || run.status().terminal() ? Optional.empty() : Optional.of(run);
+        }
+    }
+
+    /**
+     * 往运行的收件箱追加一条输入。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean appendRunInput(RunId runId, String text, Instant createdAt) {
+        Objects.requireNonNull(text, "输入文本不能为空");
+        Objects.requireNonNull(createdAt, "写入时间不能为空");
+        synchronized (lock) {
+            RunRecord run = state.runs.get(runId);
+            if (run == null || run.status().terminal() || run.status() == RunStatus.FINISHING) {
+                return false;
+            }
+            state.inputs.computeIfAbsent(runId, ignored -> new ArrayList<>())
+                    .add(new InputRow(nextInputId++, text, false, 0L));
+            return true;
+        }
+    }
+
+    /**
+     * 读运行收件箱里还没被取走的输入。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunInputRecord> unconsumedRunInputs(RunId runId) {
+        synchronized (lock) {
+            return state.inputs.getOrDefault(runId, List.of()).stream()
+                    .filter(row -> !row.consumed())
+                    .map(row -> new RunInputRecord(row.id(), row.text()))
+                    .toList();
+        }
+    }
+
+    /**
+     * 取走收件箱里的若干行，标记为已消费。调用方必须处于提交的副本上。
+     *
+     * @param next    提交的副本
+     * @param runId   提交者的运行
+     * @param consume 取走写入
+     */
+    private void consumeInputs(State next, RunId runId, ConsumeRunInputs consume) {
+        List<InputRow> rows = next.inputs.get(runId);
+        if (rows == null) {
+            throw new IllegalArgumentException("收件箱不存在，或不属于本次提交的运行");
+        }
+        for (Long id : consume.inputIds()) {
+            int index = indexOf(rows, id);
+            if (index < 0) {
+                throw new IllegalArgumentException("收件箱行不存在：" + id);
+            }
+            InputRow row = rows.get(index);
+            if (row.consumed()) {
+                throw new IllegalArgumentException("收件箱行已经被取走：" + id);
+            }
+            rows.set(index, new InputRow(row.id(), row.text(), true, consume.consumedSeq()));
+        }
+    }
+
+    /**
+     * 在收件箱里找一行的位置。
+     *
+     * @param rows 收件箱
+     * @param id   行标识
+     * @return 位置，不存在时为 -1
+     */
+    private static int indexOf(List<InputRow> rows, long id) {
+        for (int index = 0; index < rows.size(); index++) {
+            if (rows.get(index).id() == id) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * 取排队中的运行，按受理顺序，跨会话。接口说明见执行存储端口。
      */
     @Override
@@ -335,6 +439,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                 next.sessions.put(sessionId, next.sessions.get(sessionId).release());
             } else if (write instanceof UpdateProgress update) {
                 updateProgress(next, sessionId, runId, update.text());
+            } else if (write instanceof ConsumeRunInputs consume) {
+                consumeInputs(next, runId, consume);
             }
         }
         return true;

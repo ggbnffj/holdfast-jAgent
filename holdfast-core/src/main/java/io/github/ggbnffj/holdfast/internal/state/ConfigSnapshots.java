@@ -68,6 +68,7 @@ public final class ConfigSnapshots {
         append(canonical, String.valueOf(definition.budget().maxToolCalls()));
         append(canonical, String.valueOf(definition.budget().maxTokens()));
         append(canonical, definition.budget().maxWallClock().toString());
+        append(canonical, definition.defaultBusyPolicy().name());
         try {
             byte[] digest = MessageDigest.getInstance(ALGORITHM)
                     .digest(canonical.toString().getBytes(StandardCharsets.UTF_8));

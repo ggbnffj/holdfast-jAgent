@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.port;
 
 import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendEntry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.AppendToolLedger;
+import io.github.ggbnffj.holdfast.port.ExecutionStore.ConsumeRunInputs;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.FinishToolLedger;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.PermitToolLedger;
 import io.github.ggbnffj.holdfast.port.ExecutionStore.ReleaseExecutionRight;
@@ -687,6 +688,88 @@ public abstract class AbstractExecutionStoreContract {
         assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
                 List.of(new UpdateRun(running)))).as("终态不能被覆盖回运行中").isFalse();
         assertThat(store().run(run.runId())).contains(cancelled);
+    }
+
+    @Test
+    void shouldAppendAndReadUnconsumedRunInputs() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+
+        assertThat(store().appendRunInput(run.runId(), "补充一", Instant.EPOCH)).isTrue();
+        assertThat(store().appendRunInput(run.runId(), "补充二", Instant.EPOCH)).isTrue();
+
+        assertThat(store().unconsumedRunInputs(run.runId())).extracting(RunInputRecord::text)
+                .containsExactly("补充一", "补充二");
+    }
+
+    @Test
+    void shouldConsumeRunInputsInTheSameCommitAsEntries() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+        store().appendRunInput(run.runId(), "补充一", Instant.EPOCH);
+        store().appendRunInput(run.runId(), "补充二", Instant.EPOCH);
+        List<RunInputRecord> inputs = store().unconsumedRunInputs(run.runId());
+        List<Long> ids = inputs.stream().map(RunInputRecord::id).toList();
+
+        Entry first = entry(session.sessionId(), run.runId(), FIRST_SEQ);
+        Entry second = entry(session.sessionId(), run.runId(), SECOND_SEQ);
+        assertThat(store().commit(session.sessionId(), run.runId(), token, LEASE,
+                List.of(new AppendEntry(first), new AppendEntry(second),
+                        new ConsumeRunInputs(ids, SECOND_SEQ)))).isTrue();
+
+        assertThat(store().unconsumedRunInputs(run.runId())).isEmpty();
+        assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), token, LEASE,
+                List.of(new ConsumeRunInputs(ids, SECOND_SEQ))))
+                .as("已经取走的行不能再取").isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void shouldRefuseInputForAFinishedRun() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+        RunRecord cancelled = new RunRecord(run.runId(), run.sessionId(), RunStatus.CANCELLED, run.callerRef(),
+                run.requestId(), run.configHash(), run.input(), FinishCause.CANCELLED, run.turnCount(),
+                run.usage(), run.createdAt(), Instant.EPOCH);
+        store().commit(session.sessionId(), run.runId(), token, LEASE, List.of(new UpdateRun(cancelled)));
+
+        assertThat(store().appendRunInput(run.runId(), "补充", Instant.EPOCH)).isFalse();
+        assertThat(store().unconsumedRunInputs(run.runId())).isEmpty();
+    }
+
+    @Test
+    void shouldRefuseInputOnceTheRunIsFinishing() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+        RunRecord finishing = new RunRecord(run.runId(), run.sessionId(), RunStatus.FINISHING, run.callerRef(),
+                run.requestId(), run.configHash(), run.input(), null, run.turnCount(),
+                run.usage(), run.createdAt(), null);
+        store().commit(session.sessionId(), run.runId(), token, LEASE, List.of(new UpdateRun(finishing)));
+
+        assertThat(store().activeRun(session.sessionId())).contains(finishing);
+        assertThat(store().appendRunInput(run.runId(), "补充", Instant.EPOCH)).isFalse();
+        assertThat(store().unconsumedRunInputs(run.runId())).isEmpty();
+    }
+
+    @Test
+    void shouldReportTheActiveRunOnlyWhileTheExecutionRightIsHeld() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        assertThat(store().activeRun(session.sessionId())).isEmpty();
+
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+        assertThat(store().activeRun(session.sessionId())).contains(run);
+
+        store().commit(session.sessionId(), run.runId(), token, LEASE, List.of(new ReleaseExecutionRight()));
+        assertThat(store().activeRun(session.sessionId())).isEmpty();
     }
 
     @Test
