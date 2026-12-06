@@ -106,6 +106,12 @@ property holdfast.tools.result-max-bytes
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStores
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
 
+# OpenAI 兼容模型适配：渠道配置、适配器本体与宽容诊断接口。宽容计数以事件形式发出，指标适配在遥测票落地。
+class io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics
+class io.github.ggbnffj.holdfast.model.openai.ModelLeniency
+class io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel
+class io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig
+
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created
 entry run.started

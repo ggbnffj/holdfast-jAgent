@@ -77,6 +77,19 @@ class SimpleJsonCodecTest {
     }
 
     @Test
+    void genericJsonValuesShouldRoundTrip() {
+        Map<String, Object> body = Map.of(
+                "model", "gpt-test",
+                "stream", true,
+                "messages", List.of(Map.of("role", "user", "content", "你好")),
+                "maxTokens", 128L);
+
+        String json = codec.encode(body);
+
+        assertThat(codec.decode(json, Map.class)).isEqualTo(body);
+    }
+
+    @Test
     void unsupportedTypesShouldBeRejected() {
         assertThatThrownBy(() -> codec.encode(new Object())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> codec.decode("{}", Object.class)).isInstanceOf(IllegalArgumentException.class);

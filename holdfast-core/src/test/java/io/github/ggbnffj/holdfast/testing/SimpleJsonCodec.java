@@ -21,8 +21,9 @@ import java.util.Map;
  * 轻量 JSON 编解码器：只用 JDK，实现条目内容、配置快照与用量的互转，供存储契约测试使用。
  *
  * 职责说明：
- * 实现 JSON 端口。编码支持条目内容、配置快照与用量；解码支持条目内容、配置快照、用量、配置快照哈希、
- * 运行状态与结束原因。解析器只覆盖这些载荷需要的 JSON 子集：对象、数组、字符串、数字、布尔与 null。
+ * 实现 JSON 端口。编码支持条目内容、配置快照、用量，以及键为字符串的对象、数组、字符串、数字、布尔与 null，
+ * 后一组供适配器的协议请求体使用；解码支持条目内容、配置快照、用量、配置快照哈希、运行状态、结束原因与对象。
+ * 解析器只覆盖这些载荷需要的 JSON 子集：对象、数组、字符串、数字、布尔与 null。
  *
  * 约束说明：
  * 这是测试替身，不追求通用性；遇到不支持的类会抛出 IllegalArgumentException 并说明类型。
@@ -46,7 +47,7 @@ public final class SimpleJsonCodec implements JsonCodec {
     private static final char FIELD_SEPARATOR = ',';
 
     /**
-     * 把条目内容、用量或配置快照哈希编码成 JSON 文本。
+     * 把条目内容、用量、配置快照或通用的 JSON 值编码成 JSON 文本。
      *
      * @param value 要编码的对象
      * @return JSON 文本
@@ -63,7 +64,55 @@ public final class SimpleJsonCodec implements JsonCodec {
         if (value instanceof Usage usage) {
             return encodeUsage(usage);
         }
+        return encodeValue(value);
+    }
+
+    /**
+     * 把通用的 JSON 值编码成文本：对象、数组、字符串、数字、布尔与 null。
+     *
+     * @param value 要编码的值
+     * @return JSON 文本
+     * @throws IllegalArgumentException 值的类型不在 JSON 的子集里，或对象的键不是字符串
+     */
+    private static String encodeValue(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof String text) {
+            return quote(text);
+        }
+        if (value instanceof Boolean || value instanceof Number) {
+            return String.valueOf(value);
+        }
+        if (value instanceof Map<?, ?> map) {
+            List<String> fields = new ArrayList<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!(entry.getKey() instanceof String name)) {
+                    throw new IllegalArgumentException(UNSUPPORTED + "对象的键必须是字符串");
+                }
+                fields.add(field(name, entry.getValue()));
+            }
+            return "{" + String.join(",", fields) + "}";
+        }
+        if (value instanceof List<?> list) {
+            List<String> items = new ArrayList<>(list.size());
+            for (Object element : list) {
+                items.add(encodeValue(element));
+            }
+            return "[" + String.join(",", items) + "]";
+        }
         throw new IllegalArgumentException(UNSUPPORTED + value.getClass().getName());
+    }
+
+    /**
+     * 一个键值对，值递归编码。
+     *
+     * @param name  字段名
+     * @param value 字段值
+     * @return JSON 片段
+     */
+    private static String field(String name, Object value) {
+        return quote(name) + ":" + encodeValue(value);
     }
 
     /**
