@@ -14,6 +14,7 @@ import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
+import io.github.ggbnffj.holdfast.port.ContextSource;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
@@ -206,7 +207,11 @@ public abstract class AbstractOneTurnRunContract {
 
         assertThat(model.requests()).hasSize(1);
         ModelRequest request = model.requests().get(0);
-        assertThat(request.systemPrompt()).isEqualTo(SYSTEM_PROMPT);
+        assertThat(request.systemPrompt()).startsWith("【系统指令】")
+                .contains("【人设与规则】\n" + SYSTEM_PROMPT);
+        assertThat(request.sessionId()).isEqualTo(session.sessionId());
+        assertThat(request.sources()).extracting(ContextSource::partition)
+                .containsExactly("system", "persona", "recent_entries");
         assertThat(request.messages()).containsExactly(
                 ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)));
     }

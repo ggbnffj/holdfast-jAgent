@@ -94,6 +94,9 @@ public final class SimpleJsonCodec implements JsonCodec {
             RunStatus status = RunStatus.valueOf(text(object, "status"));
             FinishCause cause = FinishCause.valueOf(text(object, "cause"));
             decoded = new EntryPayload.RunFinished(status, cause, usage(object));
+        } else if (type == EntryPayload.SummaryCompaction.class) {
+            decoded = new EntryPayload.SummaryCompaction(text(object, "text"), number(object, "firstRetainedSeq"),
+                    number(object, "sizeBefore"), usage(object));
         } else if (type == Usage.class) {
             decoded = usage(object);
         } else if (type == Map.class) {
@@ -137,6 +140,11 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add(field("status", finished.status().name()));
             fields.add(field("cause", finished.cause().name()));
             fields.add("\"usage\":" + encodeUsage(finished.usage()));
+        } else if (payload instanceof EntryPayload.SummaryCompaction summary) {
+            fields.add(field("text", summary.text()));
+            fields.add("\"firstRetainedSeq\":" + summary.firstRetainedSeq());
+            fields.add("\"sizeBefore\":" + summary.sizeBefore());
+            fields.add("\"usage\":" + encodeUsage(summary.usage()));
         } else {
             throw new IllegalArgumentException(UNSUPPORTED + payload.getClass().getName());
         }

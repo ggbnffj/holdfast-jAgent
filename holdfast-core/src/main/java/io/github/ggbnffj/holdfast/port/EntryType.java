@@ -31,7 +31,10 @@ public enum EntryType {
     TOOL_RESULT("tool.result"),
 
     /** 运行结束，记录终态与结束原因。 */
-    RUN_FINISHED("run.finished");
+    RUN_FINISHED("run.finished"),
+
+    /** 压缩生成的摘要，记录摘要正文与首个保留条目的位置。 */
+    SUMMARY_COMPACTION("summary.compaction");
 
     /** 条目类型的代码，例如 message.user。 */
     private final String code;

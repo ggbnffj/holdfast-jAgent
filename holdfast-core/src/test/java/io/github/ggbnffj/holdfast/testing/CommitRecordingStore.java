@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 提交记录器：包住一个执行存储，记下每一次成功的过闸提交里有哪些写入。
@@ -38,6 +39,7 @@ public final class CommitRecordingStore implements ExecutionStore {
     private final List<List<Write>> commits = new CopyOnWriteArrayList<>();
     private final List<List<Write>> progressOnly = new CopyOnWriteArrayList<>();
     private final CountDownLatch progressWritten = new CountDownLatch(1);
+    private final AtomicInteger entriesReads = new AtomicInteger();
 
     /**
      * 包住一个执行存储。
@@ -231,7 +233,17 @@ public final class CommitRecordingStore implements ExecutionStore {
      */
     @Override
     public List<Entry> entries(SessionId sessionId, long afterSeq) {
+        entriesReads.incrementAndGet();
         return delegate.entries(sessionId, afterSeq);
+    }
+
+    /**
+     * 从这里读条目存储的次数，用来守住「获权时只读一次」。
+     *
+     * @return 读取次数
+     */
+    public int entriesReads() {
+        return entriesReads.get();
     }
 
     /**

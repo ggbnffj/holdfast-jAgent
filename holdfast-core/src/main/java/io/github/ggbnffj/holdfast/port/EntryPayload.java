@@ -238,6 +238,51 @@ public sealed interface EntryPayload {
     }
 
     /**
+     * 摘要条目的内容：早先对话的摘要，以及从哪一条条目开始保留原文。
+     *
+     * @param text            摘要正文
+     * @param firstRetainedSeq 首个不进入摘要的条目顺序号，近期条目从这里开始
+     * @param sizeBefore      压缩前的估算规模，按字符数计
+     * @param usage           生成这条摘要的模型用量
+     */
+    record SummaryCompaction(String text, long firstRetainedSeq, int sizeBefore, Usage usage)
+            implements EntryPayload {
+
+        /** 摘要正文或用量缺失时报告的原因。 */
+        private static final String REQUIRED = "摘要正文与用量不能为空";
+
+        /** 首个保留条目的顺序号不是正数时报告的原因。 */
+        private static final String SEQ_REQUIRED = "首个保留条目的顺序号必须是正数，实际是 ";
+
+        /** 压缩前规模为负数时报告的原因。 */
+        private static final String SIZE_NEGATIVE = "压缩前的规模不能是负数，实际是 ";
+
+        /**
+         * 校验正文与用量存在，保留位置为正数，规模非负。
+         */
+        public SummaryCompaction {
+            Objects.requireNonNull(text, REQUIRED);
+            Objects.requireNonNull(usage, REQUIRED);
+            if (firstRetainedSeq < 1L) {
+                throw new IllegalArgumentException(SEQ_REQUIRED + firstRetainedSeq);
+            }
+            if (sizeBefore < 0) {
+                throw new IllegalArgumentException(SIZE_NEGATIVE + sizeBefore);
+            }
+        }
+
+        /**
+         * 这条内容对应的条目类型。
+         *
+         * @return 摘要压缩
+         */
+        @Override
+        public EntryType type() {
+            return EntryType.SUMMARY_COMPACTION;
+        }
+    }
+
+    /**
      * 运行结束条目的内容：终态、结束原因与累计用量。
      *
      * @param status 运行的终态

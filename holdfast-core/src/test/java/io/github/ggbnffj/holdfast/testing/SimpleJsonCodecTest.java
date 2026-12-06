@@ -37,6 +37,7 @@ class SimpleJsonCodecTest {
         roundTrip(new EntryPayload.SessionCreated(AGENT_KEY), EntryPayload.SessionCreated.class);
         roundTrip(new EntryPayload.RunStarted(new ConfigSnapshotHash(HASH)), EntryPayload.RunStarted.class);
         roundTrip(new EntryPayload.UserMessage(TEXT), EntryPayload.UserMessage.class);
+        roundTrip(new EntryPayload.UserMessage(TEXT, true), EntryPayload.UserMessage.class);
         roundTrip(new EntryPayload.AssistantMessage(TEXT, new Usage(INPUT_TOKENS, OUTPUT_TOKENS),
                 FinishReason.TOOL_CALLS), EntryPayload.AssistantMessage.class);
         roundTrip(new EntryPayload.ToolCallRequest("c1", "echo", "{\"text\":\"你好\"}", RiskLevel.READ_ONLY),
@@ -45,6 +46,8 @@ class SimpleJsonCodecTest {
                 EntryPayload.ToolResult.class);
         roundTrip(new EntryPayload.RunFinished(RunStatus.COMPLETED, FinishCause.GOAL_REACHED,
                 new Usage(INPUT_TOKENS, OUTPUT_TOKENS)), EntryPayload.RunFinished.class);
+        roundTrip(new EntryPayload.SummaryCompaction(TEXT, 2L, 120, new Usage(INPUT_TOKENS, OUTPUT_TOKENS)),
+                EntryPayload.SummaryCompaction.class);
     }
 
     @Test

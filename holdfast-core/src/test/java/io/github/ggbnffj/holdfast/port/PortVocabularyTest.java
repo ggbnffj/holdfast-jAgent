@@ -49,7 +49,7 @@ class PortVocabularyTest {
                 .toList();
 
         assertThat(codes).containsExactly("session.created", "run.started", "message.user", "message.assistant",
-                "tool.call", "tool.result", "run.finished");
+                "tool.call", "tool.result", "run.finished", "summary.compaction");
         assertThat(codes).as("条目类型是落库的契约，代码与公开面清单必须逐项一致").containsExactlyElementsOf(listed);
     }
 

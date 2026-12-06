@@ -295,6 +295,56 @@ public abstract class AbstractToolLoopContract {
     }
 
     @Test
+    void shouldTruncateLongToolResultsAgainWhenTheyEnterTheModelInput() {
+        model.willCallTools(List.of(call("c1", "longResult", "{\"length\":10000}")), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        EntryPayload.ToolResult stored = toolResult(session, 0);
+        assertThat(stored.truncated()).isFalse();
+        ModelRequest second = model.requests().get(1);
+        ModelMessage toolMessage = second.messages().stream()
+                .filter(message -> message.role() == ModelMessage.Role.TOOL)
+                .findFirst().orElseThrow();
+        assertThat(toolMessage.content()).contains("【已截断：原文 10000 字符，保留头尾】");
+        assertThat(toolMessage.content().length()).isLessThan(stored.content().length());
+        assertThat(second.sources()).filteredOn(source -> source.partition().equals("recent_entries"))
+                .singleElement().satisfies(source -> assertThat(source.truncated()).isTrue());
+    }
+
+    @Test
+    void shouldCarryAStableSessionIdOnEveryModelCall() {
+        model.willCallTools(List.of(call("c1", "echo", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(model.requests()).hasSize(2);
+        assertThat(model.requests().get(0).sessionId()).isEqualTo(session.sessionId());
+        assertThat(model.requests().get(1).sessionId()).isEqualTo(session.sessionId());
+    }
+
+    @Test
+    void shouldReadEntriesOnlyOnceWhenTheRunHoldsTheExecutionRight() {
+        model.willCallTools(List.of(call("c1", "echo", ARGUMENTS)), FIRST_USAGE);
+        model.willReply(ANSWER, SECOND_USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        RunOutcome outcome = finished(handle);
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(recording.entriesReads()).isEqualTo(1);
+    }
+
+    @Test
     void shouldNotExecuteToolCallsWhenTheModelOutputIsTruncated() {
         model.willCallToolsAndTruncate(List.of(call("c1", "echo", ARGUMENTS)), FIRST_USAGE);
         model.willReply(ANSWER, SECOND_USAGE);

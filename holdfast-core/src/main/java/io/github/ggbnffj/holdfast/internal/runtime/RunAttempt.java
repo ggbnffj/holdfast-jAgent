@@ -4,6 +4,7 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecution;
@@ -213,6 +214,7 @@ final class RunAttempt {
     private void run(RunRecord queued, HolderToken token) {
         Run run = Run.acquire(queued);
         SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
+        ModelInputAssembler assembler = new ModelInputAssembler();
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
         AgentDefinition definition = kernel.definition(queued.configHash());
@@ -248,8 +250,8 @@ final class RunAttempt {
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
             RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation);
             TurnResult turn = kernel.strategy(definition.mode())
-                    .run(definition, state.entries(), kernel.model(definition.modelChannel()), observer,
-                            kernel.toolSpecs(definition));
+                    .run(definition, sessionId, state.entries(), kernel.model(definition.modelChannel()), observer,
+                            kernel.toolSpecs(definition), assembler);
             progress.stop();
             if (turn instanceof TurnResult.Cancelled) {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);

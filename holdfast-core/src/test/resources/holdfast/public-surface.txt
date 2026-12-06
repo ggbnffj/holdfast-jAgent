@@ -38,6 +38,7 @@ class io.github.ggbnffj.holdfast.UnknownOutcome
 class io.github.ggbnffj.holdfast.port.AdmissionResult
 class io.github.ggbnffj.holdfast.port.CancellationToken
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
+class io.github.ggbnffj.holdfast.port.ContextSource
 class io.github.ggbnffj.holdfast.port.Entry
 class io.github.ggbnffj.holdfast.port.EntryPayload
 class io.github.ggbnffj.holdfast.port.EntryType
@@ -104,3 +105,4 @@ entry message.assistant
 entry tool.call
 entry tool.result
 entry run.finished
+entry summary.compaction
