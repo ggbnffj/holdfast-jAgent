@@ -84,6 +84,10 @@ property holdfast.session.queue-limit
 # 默认繁忙策略：follow-up、steer、reject、busy-only，默认 follow-up。
 property holdfast.session.when-busy
 
+# 执行权租约：默认 30 秒；心跳续租周期默认 10 秒，0 表示不自动巡检，只靠每次提交顺带续租。
+property holdfast.lease.ttl
+property holdfast.lease.heartbeat
+
 # 巡检周期：排队运行兜底推进，默认 1 秒，0 表示不巡检。
 property holdfast.recovery.scan-interval
 

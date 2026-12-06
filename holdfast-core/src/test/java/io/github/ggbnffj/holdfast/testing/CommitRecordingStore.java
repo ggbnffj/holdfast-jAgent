@@ -56,6 +56,14 @@ public final class CommitRecordingStore implements ExecutionStore {
      * 记下提交内容，再原样转给被包装的存储。接口说明见执行存储端口。
      */
     @Override
+    public boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        return delegate.renew(sessionId, runId, token, lease);
+    }
+
+    /**
+     * 记下提交内容，再原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
     public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
         boolean committed = delegate.commit(sessionId, runId, token, lease, writes);
         if (committed) {

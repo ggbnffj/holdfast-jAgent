@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 一个运行对外的两路信号：事件流与最终结果。
@@ -29,6 +30,9 @@ final class RunSignals {
 
     /** 最终结果，只由运行尝试完成一次。 */
     private final CompletableFuture<RunOutcome> outcome = new CompletableFuture<>();
+
+    /** 实例是否已经请求停机，运行尝试在安全点据此写回排队。 */
+    private final AtomicBoolean shutdownRequested = new AtomicBoolean();
 
     /**
      * 创建一对空的信号。
@@ -71,6 +75,22 @@ final class RunSignals {
      */
     void publish(AgentEvent event) {
         events.publish(event);
+    }
+
+    /**
+     * 请求停机：运行尝试在下一个安全点把运行写回排队并交出执行权。重复调用无副作用。
+     */
+    void requestShutdown() {
+        shutdownRequested.set(true);
+    }
+
+    /**
+     * 实例是否已经请求停机。
+     *
+     * @return 已经请求停机时为 true
+     */
+    boolean shutdownRequested() {
+        return shutdownRequested.get();
     }
 
     /**

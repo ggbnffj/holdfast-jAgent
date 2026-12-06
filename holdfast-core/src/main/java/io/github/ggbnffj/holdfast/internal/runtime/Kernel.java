@@ -56,6 +56,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
@@ -81,6 +82,15 @@ final class Kernel implements AgentClient {
 
     /** 持有者每次提交顺带续租的默认时长。 */
     private static final Duration DEFAULT_LEASE = Duration.ofSeconds(30);
+
+    /** 心跳巡检的默认周期。 */
+    private static final Duration DEFAULT_LEASE_RENEW_INTERVAL = Duration.ofSeconds(10);
+
+    /** 停机时等待在途运行写回排队的额外余量。 */
+    private static final Duration SHUTDOWN_WAIT_MARGIN = Duration.ofSeconds(1);
+
+    /** 停机等待期间的轮询间隔，毫秒。 */
+    private static final long SHUTDOWN_POLL_MILLIS = 5L;
 
     /** 生成中文本的默认落库间隔。 */
     private static final Duration DEFAULT_PROGRESS_PERSIST_INTERVAL = Duration.ofSeconds(1);
@@ -147,6 +157,18 @@ final class Kernel implements AgentClient {
 
     /** 租约时长不是正数。 */
     private static final String LEASE_INVALID = "租约时长必须为正数";
+
+    /** 续租周期为负数。 */
+    private static final String LEASE_RENEW_INTERVAL_INVALID = "续租周期不能为负数";
+
+    /** 续租周期缺失。 */
+    private static final String LEASE_RENEW_INTERVAL_REQUIRED = "续租周期不能为空";
+
+    /** 停机时通知运行写回排队的原因。 */
+    private static final String SHUTDOWN_REASON = "实例正在优雅停机";
+
+    /** 优雅停机期间拒绝新受理的说明。 */
+    private static final String SHUTTING_DOWN_MESSAGE = "实例正在优雅停机，不再接收新的受理";
 
     /** 增量落库间隔为负数。 */
     private static final String PROGRESS_INTERVAL_INVALID = "增量落库间隔不能为负数";
@@ -244,6 +266,12 @@ final class Kernel implements AgentClient {
     /** 排队巡检调度器，周期为零时为空。 */
     private final ScheduledExecutorService sweeper;
 
+    /** 租约心跳，周期为零时只提供显式巡检。 */
+    private final LeaseHeartbeat heartbeat;
+
+    /** 是否已经进入优雅停机。 */
+    private final AtomicBoolean shuttingDown = new AtomicBoolean();
+
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
@@ -273,6 +301,7 @@ final class Kernel implements AgentClient {
      * @param clock 时钟
      * @param runs  实例级运行执行器
      * @param lease 租约时长
+     * @param leaseRenewInterval 续租巡检周期，零表示不自动巡检
      * @param progressPersistInterval 生成中文本的落库间隔
      * @param cancelGrace 取消之后等待在途工具退出的宽限时间
      * @param telemetry 运行遥测
@@ -285,7 +314,7 @@ final class Kernel implements AgentClient {
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
-            Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
+            Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, ToolCatalog tools,
             Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
             Map<String, AgentDefinition> agents) {
@@ -311,6 +340,7 @@ final class Kernel implements AgentClient {
         }
         this.hashes = Map.copyOf(computed);
         this.sweeper = scanInterval.isZero() ? null : startSweeper(scanInterval);
+        this.heartbeat = new LeaseHeartbeat(store, clock, lease, leaseRenewInterval, telemetry);
     }
 
     /**
@@ -356,6 +386,7 @@ final class Kernel implements AgentClient {
      */
     @Override
     public AgentSession open(SessionSpec spec) {
+        requireAccepting();
         Objects.requireNonNull(spec, "会话规格不能为空");
         String callerRef = requireCaller(spec.callerRef());
         if (spec.sessionId() != null) {
@@ -378,6 +409,7 @@ final class Kernel implements AgentClient {
      */
     @Override
     public RunHandle start(RunSpec spec) {
+        requireAccepting();
         Objects.requireNonNull(spec, "运行规格不能为空");
         String callerRef = requireCaller(spec.callerRef());
         AgentDefinition definition = definition(spec.agentKey());
@@ -413,6 +445,7 @@ final class Kernel implements AgentClient {
      * @throws AdmissionRejectedException 调用者无效、权限拒绝、幂等冲突、队列已满、会话忙或空闲
      */
     RunHandle admit(SessionRecord session, String input, String requestId, BusyPolicy whenBusy) {
+        requireAccepting();
         Objects.requireNonNull(session, "会话记录不能为空");
         String callerRef = requireCaller(session.ownerRef());
         AgentDefinition definition = definition(session.agentKey());
@@ -553,6 +586,18 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 校验实例仍在接收受理。优雅停机开始之后，打开会话、发起运行与发消息一律拒绝。
+     *
+     * @throws AdmissionRejectedException 实例正在优雅停机
+     */
+    private void requireAccepting() {
+        if (shuttingDown.get()) {
+            throw new AdmissionRejectedException(AdmissionRejectedException.Reason.SHUTTING_DOWN,
+                    SHUTTING_DOWN_MESSAGE);
+        }
+    }
+
+    /**
      * 受控入口的调用者校验：匿名或空白身份拒绝受理。
      *
      * @param callerRef 调用者标识
@@ -594,6 +639,9 @@ final class Kernel implements AgentClient {
      * 下一轮再试。释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
+        if (shuttingDown.get()) {
+            return;
+        }
         try {
             for (RunRecord queued : store.queuedRuns(runs.capacity())) {
                 runs.execute(queued.runId(), () -> attempt(queued.runId()));
@@ -653,6 +701,58 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 优雅停机：停止接收新受理；通知本实例持有的运行在安全点停下，把运行写回排队并在同一事务里释放执行权；
+     * 协调在途工具清理，最多等到取消宽限时间；然后停止巡检、心跳与执行器。
+     *
+     * 执行权是主动交出的，别的实例在下一个巡检周期就能接手，不需要等租约过期。重复调用无副作用。
+     */
+    void shutdown() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        Instant now = clock.now();
+        for (RunId heldRun : heartbeat.held()) {
+            RunSignals signals = pending.get(heldRun);
+            if (signals != null) {
+                signals.requestShutdown();
+                signals.cancellation().cancel(SHUTDOWN_REASON, now);
+            }
+        }
+        long deadline = System.nanoTime() + cancelGrace.plus(SHUTDOWN_WAIT_MARGIN).toNanos();
+        while (!heartbeat.held().isEmpty() && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(SHUTDOWN_POLL_MILLIS);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (sweeper != null) {
+            sweeper.shutdownNow();
+        }
+        heartbeat.stop();
+        runs.shutdown();
+    }
+
+    /**
+     * 放弃一个已经写回排队的运行在本实例里的信号，由别的实例接手。不完成句柄，结果由新持有者决定。
+     *
+     * @param runId 运行标识
+     */
+    void abandonRun(RunId runId) {
+        pending.remove(runId);
+    }
+
+    /**
+     * 是否已经进入优雅停机。
+     *
+     * @return 已经进入停机时为 true
+     */
+    boolean shuttingDown() {
+        return shuttingDown.get();
+    }
+
+    /**
      * 跑一次运行尝试：运行已经不在排队中就什么都不做，跑完后清理已经结束的信号并归还并发许可。
      *
      * @param runId 运行标识
@@ -660,6 +760,9 @@ final class Kernel implements AgentClient {
     private void attempt(RunId runId) {
         RunAttempt attempt = null;
         try {
+            if (shuttingDown.get()) {
+                return;
+            }
             RunRecord record = store.run(runId).orElse(null);
             if (record == null || record.status() != RunStatus.QUEUED) {
                 return;
@@ -698,6 +801,9 @@ final class Kernel implements AgentClient {
      * @param runId 运行标识
      */
     private void schedule(RunId runId) {
+        if (shuttingDown.get()) {
+            return;
+        }
         runs.execute(runId, () -> attempt(runId));
     }
 
@@ -826,6 +932,15 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 租约心跳。
+     *
+     * @return 心跳调度器
+     */
+    LeaseHeartbeat heartbeat() {
+        return heartbeat;
+    }
+
+    /**
      * 生成中文本的落库间隔。
      *
      * @return 落库间隔，零表示只推不存
@@ -902,6 +1017,9 @@ final class Kernel implements AgentClient {
 
         /** 租约时长。 */
         private Duration leaseTtl = DEFAULT_LEASE;
+
+        /** 心跳巡检周期，零表示不自动巡检。 */
+        private Duration leaseRenewInterval = DEFAULT_LEASE_RENEW_INTERVAL;
 
         /** 生成中文本的落库间隔，零表示只推不存。 */
         private Duration progressPersistInterval = DEFAULT_PROGRESS_PERSIST_INTERVAL;
@@ -1059,6 +1177,23 @@ final class Kernel implements AgentClient {
                 throw new IllegalArgumentException(LEASE_INVALID);
             }
             this.leaseTtl = ttl;
+            return this;
+        }
+
+        /**
+         * 指定心跳巡检周期，不指定就取默认的十秒；零表示不自动巡检，只靠每次提交顺带续租。
+         * 续租调用放在心跳自己的少量工作线程上，并在周期内摊开。
+         *
+         * @param interval 巡检周期
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 周期为负数
+         */
+        public Builder leaseRenewInterval(Duration interval) {
+            Objects.requireNonNull(interval, LEASE_RENEW_INTERVAL_REQUIRED);
+            if (interval.isNegative()) {
+                throw new IllegalArgumentException(LEASE_RENEW_INTERVAL_INVALID);
+            }
+            this.leaseRenewInterval = interval;
             return this;
         }
 
@@ -1249,9 +1384,9 @@ final class Kernel implements AgentClient {
             for (AgentDefinition definition : agents.values()) {
                 tools.specs(definition.tools());
             }
-            return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, cancelGrace, telemetry,
-                    admissionPolicy, sessionQueueLimit, scanInterval, tools, Map.copyOf(channels),
-                    Map.copyOf(contextWindows), Map.copyOf(agents));
+            return new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval, progressPersistInterval,
+                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, tools,
+                    Map.copyOf(channels), Map.copyOf(contextWindows), Map.copyOf(agents));
         }
     }
 }

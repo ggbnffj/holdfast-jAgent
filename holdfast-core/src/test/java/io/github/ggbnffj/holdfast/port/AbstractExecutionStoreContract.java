@@ -424,6 +424,50 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
+    void shouldExtendTheLeaseThroughAFencedRenewal() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        elapse(LEASE.minus(TEN_SECONDS));
+        assertThat(store().renew(session.sessionId(), run.runId(), mine, LEASE)).isTrue();
+
+        elapse(LEASE.minus(TEN_SECONDS));
+        assertThat(executionRightHeld(session.sessionId())).as("续租从续租时刻重新起算").isTrue();
+        elapse(TEN_SECONDS.plusSeconds(1L));
+        assertThat(executionRightHeld(session.sessionId())).isFalse();
+    }
+
+    @Test
+    void shouldRejectARenewalFromAForeignToken() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        assertThat(store().renew(session.sessionId(), run.runId(), HolderToken.issue(), LEASE)).isFalse();
+        assertThat(executionRightHeld(session.sessionId())).as("别人的续租不改变现有租约").isTrue();
+        assertThat(store().renew(session.sessionId(), run.runId(), mine, LEASE)).isTrue();
+    }
+
+    @Test
+    void shouldRejectARenewalAfterTakeover() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        HolderToken theirs = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        elapse(JUST_PAST_LEASE);
+        assertThat(store().acquire(session.sessionId(), run.runId(), theirs, LEASE)).isTrue();
+
+        assertThat(store().renew(session.sessionId(), run.runId(), mine, LEASE))
+                .as("旧持有者的续租被令牌条件挡下").isFalse();
+        assertThat(store().renew(session.sessionId(), run.runId(), theirs, LEASE)).isTrue();
+    }
+
+    @Test
     void shouldRejectAForeignTokenAndWriteNothing() {
         SessionRecord session = newSession();
         RunRecord run = admit(session.sessionId());

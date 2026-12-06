@@ -100,6 +100,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 取执行权失败。 */
     private static final String ACQUIRE_FAILED = "获取执行权失败";
 
+    /** 心跳续租执行失败。 */
+    private static final String RENEW_FAILED = "续租执行权失败";
+
     /** 提交失败。 */
     private static final String COMMIT_FAILED = "过闸提交失败，整批写入已经回滚";
 
@@ -613,6 +616,31 @@ public final class JdbcExecutionStore implements ExecutionStore {
             return statement.executeUpdate() == 1;
         } catch (SQLException exception) {
             throw new IllegalStateException(ACQUIRE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 续租：一条带令牌条件的更新，只有当前运行与令牌都匹配时才把租约从数据库此刻重新起算。
+     *
+     * @param sessionId 会话标识
+     * @param runId     持有者的运行
+     * @param token     持有者令牌
+     * @param lease     续租的时长
+     * @return 租约仍在原持有者手里并成功延长时为 true
+     */
+    @Override
+    public boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        String sql = "UPDATE " + sessionTable + " SET lease_until = " + dialect.addMicros()
+                + " WHERE id = ? AND active_run_id = ? AND owner_token = ?";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, micros(lease));
+            statement.setLong(2, requiredId(sessionId));
+            statement.setLong(3, requiredId(runId));
+            statement.setString(4, token.value());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            throw new IllegalStateException(RENEW_FAILED, exception);
         }
     }
 

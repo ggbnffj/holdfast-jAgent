@@ -38,7 +38,10 @@ public final class AdmissionRejectedException extends RuntimeException {
         SESSION_BUSY,
 
         /** 策略为仅忙时接受，而会话空闲。 */
-        SESSION_IDLE
+        SESSION_IDLE,
+
+        /** 实例正在优雅停机，不再接收新的受理。 */
+        SHUTTING_DOWN
     }
 
     /**

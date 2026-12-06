@@ -108,6 +108,9 @@ final class RunAttempt {
     /** 过闸被拒时报告给句柄的原因。 */
     private static final String RIGHT_LOST = "过闸提交被拒，本实例已经失去执行权，运行停在安全点";
 
+    /** 心跳续租发现执行权已经换人时记录的原因。 */
+    private static final String LEASE_LOST = "心跳续租发现执行权已经换人，本实例立即自停";
+
     /** 获权之后运行已经不在排队中。 */
     private static final String RUN_CHANGED = "取得执行权之后运行已经不在排队中，已让出执行权";
 
@@ -153,6 +156,9 @@ final class RunAttempt {
     /** 这个运行的内存取消令牌。 */
     private final RunCancellation cancellation;
 
+    /** 心跳是否已经报告失去执行权，由心跳线程写、运行线程读。 */
+    private volatile boolean executionRightLost;
+
     /** 最后一条已提交的助手回复文本，取消收尾时放进最终结果。 */
     private String lastAssistantText = "";
 
@@ -193,7 +199,12 @@ final class RunAttempt {
         if (!acquired) {
             return;
         }
+        kernel.heartbeat().hold(runId, sessionId, token, this::leaseLost);
         try {
+            if (kernel.shuttingDown()) {
+                release(token);
+                return;
+            }
             RunRecord current = kernel.store().run(runId).orElse(null);
             if (current == null) {
                 release(token);
@@ -214,6 +225,8 @@ final class RunAttempt {
         } catch (RuntimeException exception) {
             LOGGER.error(ATTEMPT_CRASHED, exception);
             signals.fail(exception);
+        } finally {
+            kernel.heartbeat().release(runId);
         }
     }
 
@@ -265,6 +278,14 @@ final class RunAttempt {
         boolean rejectedWrite = false;
         boolean overflowRetried = false;
         while (true) {
+            if (rightLost()) {
+                stopAfterLost();
+                return;
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(run, holder, null, 0L);
+                return;
+            }
             if (cancelled()) {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
                 return;
@@ -276,6 +297,14 @@ final class RunAttempt {
                     .run(definition, sessionId, state.entries(), kernel.model(definition.modelChannel()), observer,
                             kernel.toolSpecs(definition), assembler);
             progress.stop();
+            if (rightLost()) {
+                stopAfterLost();
+                return;
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(run, holder, null, 0L);
+                return;
+            }
             if (turn instanceof TurnResult.Cancelled) {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
                 return;
@@ -290,6 +319,10 @@ final class RunAttempt {
                     overflowRetried = true;
                     CompactResult compacted = compact(run, state, holder, definition, assembler, retentionTokens);
                     if (compacted.status() == CompactStatus.LOST) {
+                        return;
+                    }
+                    if (signals.shutdownRequested()) {
+                        settleShutdown(compacted.run(), holder, null, 0L);
                         return;
                     }
                     if (compacted.status() == CompactStatus.CANCELLED) {
@@ -336,6 +369,14 @@ final class RunAttempt {
             }
             rejectedWrite = round.rejectedWrite();
             boolean repeatedCall = budget.recordToolTurn(toolTurn.calls(), round.anySucceeded());
+            if (rightLost()) {
+                stopAfterLost();
+                return;
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(run, holder, null, 0L);
+                return;
+            }
             if (cancelled()) {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
                 return;
@@ -377,6 +418,10 @@ final class RunAttempt {
         CompactResult compacted = compactIfNeeded(run, state, holder, definition, assembler, triggerTokens,
                 retentionTokens);
         if (compacted.status() == CompactStatus.LOST) {
+            return new TurnCheck(compacted.run(), false);
+        }
+        if (signals.shutdownRequested()) {
+            settleShutdown(compacted.run(), holder, null, 0L);
             return new TurnCheck(compacted.run(), false);
         }
         if (compacted.status() == CompactStatus.CANCELLED) {
@@ -598,6 +643,14 @@ final class RunAttempt {
         boolean succeeded = false;
         List<Entry> calls = toolTurn.calls();
         for (int index = 0; index < calls.size(); index++) {
+            if (rightLost()) {
+                stopAfterLost();
+                return new ToolRound(false, rejectedWrite, succeeded);
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(toolTurn.run(), holder, null, 0L);
+                return new ToolRound(false, rejectedWrite, succeeded);
+            }
             if (cancelled()) {
                 settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
                 return new ToolRound(false, rejectedWrite, succeeded);
@@ -609,6 +662,14 @@ final class RunAttempt {
             ToolContext context = new ToolContext(callerRef, definition.key(), runId, call.callId(), cancellation);
             ToolCatalog.ToolCallPlan plan = kernel.tools().prepare(context, call.toolName(), call.arguments(),
                     definition.tools(), truncated);
+            if (rightLost()) {
+                stopAfterLost();
+                return new ToolRound(false, rejectedWrite, succeeded);
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(toolTurn.run(), holder, null, 0L);
+                return new ToolRound(false, rejectedWrite, succeeded);
+            }
             if (cancelled()) {
                 settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
                 return new ToolRound(false, rejectedWrite, succeeded);
@@ -624,6 +685,14 @@ final class RunAttempt {
                     lost();
                     return new ToolRound(false, rejectedWrite, succeeded);
                 }
+                if (rightLost()) {
+                    stopAfterLost();
+                    return new ToolRound(false, rejectedWrite, succeeded);
+                }
+                if (signals.shutdownRequested()) {
+                    settleShutdown(toolTurn.run(), holder, null, 0L);
+                    return new ToolRound(false, rejectedWrite, succeeded);
+                }
                 if (cancelled()) {
                     settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
                     return new ToolRound(false, rejectedWrite, succeeded);
@@ -632,6 +701,14 @@ final class RunAttempt {
                 ToolExecution execution = kernel.tools().execute(plan, cancellation);
                 durationMillis = elapsedMillis(started);
                 if (execution.cancelled()) {
+                    if (rightLost()) {
+                        stopAfterLost();
+                        return new ToolRound(false, rejectedWrite, succeeded);
+                    }
+                    if (signals.shutdownRequested()) {
+                        settleShutdown(toolTurn.run(), holder, execution, durationMillis);
+                        return new ToolRound(false, rejectedWrite, succeeded);
+                    }
                     settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, execution, durationMillis);
                     return new ToolRound(false, rejectedWrite, succeeded);
                 }
@@ -906,6 +983,60 @@ final class RunAttempt {
             return true;
         }
         return false;
+    }
+
+    /**
+     * 是否已经在心跳里失去执行权。
+     *
+     * @return 已经失去时为 true
+     */
+    private boolean rightLost() {
+        return executionRightLost;
+    }
+
+    /**
+     * 心跳报告失去执行权：置标志并取消内存令牌，让模型流与工具循环尽快在安全点退出。
+     */
+    private void leaseLost() {
+        executionRightLost = true;
+        cancellation.cancel(LEASE_LOST, kernel.clock().now());
+    }
+
+    /**
+     * 失去执行权后自停：不再提交，只把句柄以异常结束。运行行保持已经落库的状态，由接管方处理。
+     */
+    private void stopAfterLost() {
+        if (!signals.terminal()) {
+            signals.fail(new IllegalStateException(RIGHT_LOST));
+        }
+    }
+
+    /**
+     * 优雅停机收尾：等在途工具在宽限时间内退出，把运行写回排队并在同一事务里释放执行权，然后交还并发许可。
+     * 不写终态、不接力，运行由别的实例在下一个巡检周期接手。
+     *
+     * @param run            运行中的运行
+     * @param holder         持有者
+     * @param inFlight       刚被中断的在途调用，没有时为空
+     * @param inFlightMillis 在途调用已经执行的毫秒数
+     */
+    private void settleShutdown(Run run, Holder holder, ToolExecution inFlight, long inFlightMillis) {
+        if (inFlight != null && !awaitExit(inFlight.exit())) {
+            kernel.telemetry().toolLeftBehind(runId, inFlight.callId(), inFlightMillis);
+        }
+        List<ExecutionStore.Write> writes;
+        if (run.record().status() == RunStatus.RUNNING) {
+            writes = List.of(new ExecutionStore.UpdateRun(run.requeue().record()),
+                    new ExecutionStore.ReleaseExecutionRight());
+        } else {
+            writes = List.of(new ExecutionStore.ReleaseExecutionRight());
+        }
+        if (!holder.commit(writes)) {
+            lost();
+            return;
+        }
+        kernel.abandonRun(runId);
+        kernel.releaseRun(runId);
     }
 
     /**

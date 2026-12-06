@@ -78,4 +78,13 @@ public interface RunTelemetry {
      */
     default void noProgress(RunId runId, int idleTurns, boolean repeatedCall) {
     }
+
+    /**
+     * 续租失败：心跳发现令牌已经不属于本实例，或续租调用本身出错。默认什么也不做。
+     *
+     * @param runId 运行标识
+     * @param at    失败时刻
+     */
+    default void leaseRenewalFailed(RunId runId, Instant at) {
+    }
 }

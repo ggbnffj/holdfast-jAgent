@@ -110,6 +110,18 @@ public interface ExecutionStore {
     boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease);
 
     /**
+     * 续租：一条带令牌条件的更新，只有当前运行与令牌都匹配时才把租约从此刻重新起算。
+     * 心跳调度器用它续租本实例持有的运行；影响行数为 0 说明执行权已经不属于这个令牌。
+     *
+     * @param sessionId 会话标识
+     * @param runId     持有者的运行
+     * @param token     持有者令牌
+     * @param lease     续租的时长
+     * @return 租约仍在原持有者手里并成功延长时为 true
+     */
+    boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease);
+
+    /**
      * 过闸提交：事务的第一句是带令牌条件的更新并顺带续租，然后按顺序应用全部写入。
      * 令牌不匹配时影响行数为 0，整批写入作废，返回 false；写入违反约束时抛出异常，整批同样作废。
      *

@@ -385,6 +385,21 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 续租：只有当前运行与令牌都匹配时才把租约从此刻重新起算。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        synchronized (lock) {
+            SessionRow row = state.sessions.get(sessionId);
+            if (row == null || !row.heldBy(runId, token)) {
+                return false;
+            }
+            state.sessions.put(sessionId, row.renew(clock.now().plus(lease)));
+            return true;
+        }
+    }
+
+    /**
      * 这个运行是不是会话里最早排队的运行。后来的运行不能越过前面的排队者取得执行权。
      *
      * @param sessionId 会话标识

@@ -58,6 +58,17 @@ public final class Run {
     }
 
     /**
+     * 主动写回排队：优雅停机在安全点把运行交回队列，由别的实例接手。计数与用量原样保留。
+     *
+     * @return 排队中的运行
+     * @throws IllegalStateException 运行不在运行中
+     */
+    public Run requeue() {
+        RunStatusMachine.requireTransition(record.status(), RunStatus.QUEUED);
+        return new Run(withStatus(record, RunStatus.QUEUED));
+    }
+
+    /**
      * 结果已定：从运行中流转到收尾中，等自己拥有的在途工作退出。
      *
      * @return 收尾中的运行
