@@ -56,6 +56,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -506,6 +507,19 @@ public final class Kernel implements AgentClient {
         Objects.requireNonNull(runId, "运行标识不能为空");
         return store.run(runId)
                 .orElseThrow(() -> new NoSuchElementException(RUN_ABSENT + runId.value()));
+    }
+
+    /**
+     * 订阅一个运行的事件流。本实例还在跟踪这个运行时返回实时事件流，否则返回立即结束的空流。
+     *
+     * @param runId 运行标识
+     * @return 事件流
+     */
+    @Override
+    public Flow.Publisher<AgentEvent> events(RunId runId) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        RunSignals signals = pending.get(runId);
+        return signals == null ? CompletedAgentEvents.INSTANCE : signals.events();
     }
 
     /**

@@ -6,6 +6,8 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 
+import java.util.concurrent.Flow;
+
 /**
  * 门面：宿主进入内核的唯一入口，用来打开会话或发起一次性运行，并查看会话、运行与取消运行。
  *
@@ -73,4 +75,16 @@ public interface AgentClient {
      * @throws NoSuchElementException 运行记录不存在
      */
     RunStatus cancel(RunId runId, String reason);
+
+    /**
+     * 订阅一个运行的事件流。
+     *
+     * 本实例还在跟踪这个运行时返回实时事件流：先补发本实例内存里已经发生的持久事件，再接实时事件与文本增量。
+     * 运行在别的实例上、已经结束但本实例不再保留信号，或标识不存在时，返回一个立即正常结束的空流；
+     * 这时调用方要靠条目存储轮询补发持久事件，文本增量可以丢。
+     *
+     * @param runId 运行标识
+     * @return 事件流
+     */
+    Flow.Publisher<AgentEvent> events(RunId runId);
 }

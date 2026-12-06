@@ -18,6 +18,7 @@ import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.web.CallerResolver;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -35,6 +36,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.Locale;
@@ -63,6 +65,9 @@ public final class AgentEndpoints {
 
     /** 幂等键的请求头。 */
     private static final String IDEMPOTENCY_HEADER = "Idempotency-Key";
+
+    /** 断线续传游标的请求头。 */
+    private static final String LAST_EVENT_ID_HEADER = "Last-Event-ID";
 
     /** 匿名或无效调用者的说明。 */
     private static final String CALLER_INVALID = "调用者匿名或无效";
@@ -94,15 +99,20 @@ public final class AgentEndpoints {
     /** 调用者解析扩展点。 */
     private final CallerResolver callers;
 
+    /** SSE 连接入口。 */
+    private final SseStreams streams;
+
     /**
-     * 用门面与调用者解析构造端点。
+     * 用门面、调用者解析与 SSE 入口构造端点。
      *
      * @param client  内核门面
      * @param callers 调用者解析
+     * @param streams SSE 连接入口
      */
-    public AgentEndpoints(AgentClient client, CallerResolver callers) {
+    public AgentEndpoints(AgentClient client, CallerResolver callers, SseStreams streams) {
         this.client = Objects.requireNonNull(client, "内核门面不能为空");
         this.callers = Objects.requireNonNull(callers, "调用者解析不能为空");
+        this.streams = Objects.requireNonNull(streams, "SSE 连接入口不能为空");
     }
 
     /**
@@ -219,6 +229,26 @@ public final class AgentEndpoints {
     }
 
     /**
+     * 订阅一个运行的事件流，支持 Last-Event-ID 断线续传。
+     *
+     * @param runId       运行标识
+     * @param lastEventId 上次收到的事件标识，格式为会话标识:顺序号
+     * @param request     当前请求，用来解析调用者
+     * @param response    流式响应
+     * @throws IOException 写出失败，通常是客户端断开
+     */
+    @GetMapping("/runs/{runId}/events")
+    public void events(@PathVariable("runId") String runId,
+            @RequestHeader(name = LAST_EVENT_ID_HEADER, required = false) String lastEventId,
+            HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String caller = caller(request);
+        RunRecord record = client.run(new RunId(runId));
+        AgentSession session = openSession(record.sessionId().value(), caller);
+        long afterSeq = afterSeq(lastEventId, record.sessionId());
+        streams.stream(client, session, record, afterSeq, response);
+    }
+
+    /**
      * 取消一次运行；重复取消返回当前状态。
      *
      * @param runId   运行标识
@@ -292,6 +322,35 @@ public final class AgentEndpoints {
     public ResponseEntity<ErrorBody> mismatchedArgument(MethodArgumentTypeMismatchException exception) {
         return ResponseEntity.badRequest()
                 .body(new ErrorBody("INVALID_REQUEST", "参数类型不对：" + exception.getName()));
+    }
+
+    /**
+     * 解析断线续传游标。
+     *
+     * @param lastEventId 事件标识，为空表示从头读
+     * @param sessionId   当前会话
+     * @return 只补发顺序号大于它的条目
+     */
+    private static long afterSeq(String lastEventId, SessionId sessionId) {
+        if (lastEventId == null || lastEventId.isBlank()) {
+            return 0L;
+        }
+        int colon = lastEventId.lastIndexOf(':');
+        if (colon <= 0 || colon == lastEventId.length() - 1) {
+            throw new IllegalArgumentException("Last-Event-ID 的格式应为会话标识:顺序号");
+        }
+        if (!lastEventId.substring(0, colon).equals(sessionId.value())) {
+            throw new IllegalArgumentException("Last-Event-ID 不属于这个会话");
+        }
+        try {
+            long seq = Long.parseLong(lastEventId.substring(colon + 1));
+            if (seq < 0) {
+                throw new NumberFormatException();
+            }
+            return seq;
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException("Last-Event-ID 的顺序号不合法", exception);
+        }
     }
 
     /**

@@ -25,6 +25,7 @@ import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolCall;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.testing.EntrySequences;
+import io.github.ggbnffj.holdfast.testing.EventCollector;
 import io.github.ggbnffj.holdfast.testing.FakeTools;
 import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.Test;
@@ -301,6 +302,23 @@ class AdmissionTest {
                 .isInstanceOf(NoSuchElementException.class);
         assertThatThrownBy(() -> kernel.run(new RunId("missing")))
                 .isInstanceOf(NoSuchElementException.class);
+    }
+
+    @Test
+    void shouldExposeLiveEventsByRunId() {
+        model.willReply(ANSWER);
+        Kernel kernel = kernel(AdmissionPermissionPolicy.allowAll(), DEFAULT_QUEUE_LIMIT);
+        AgentSession session = open(kernel);
+        RunHandle run = session.send(Message.of(QUESTION));
+        EventCollector live = EventCollector.subscribe(kernel.events(run.runId()));
+        EventCollector missing = EventCollector.subscribe(kernel.events(new RunId("missing")));
+
+        executor.runAll();
+
+        assertThat(live.awaitTerminated(Duration.ofSeconds(5))).isTrue();
+        assertThat(live.typeNames()).contains("RunStarted", "MessageCompleted", "RunCompleted");
+        assertThat(missing.awaitTerminated(Duration.ofSeconds(5))).isTrue();
+        assertThat(missing.events()).as("本实例不认识的运行返回空流").isEmpty();
     }
 
     /**

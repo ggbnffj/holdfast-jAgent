@@ -26,8 +26,10 @@ class WebEndpointsDisabledTest {
 
     @Test
     void shouldNotRegisterAnyEndpointWhenDisabled() {
-        ResponseEntity<String> response = rest.getForEntity("/agent/sessions/s1", String.class);
+        ResponseEntity<String> sessions = rest.getForEntity("/agent/sessions/s1", String.class);
+        ResponseEntity<String> events = rest.getForEntity("/agent/runs/r1/events", String.class);
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(sessions.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(events.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
     }
 }

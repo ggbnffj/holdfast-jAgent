@@ -142,6 +142,7 @@ class io.github.ggbnffj.holdfast.web.CallerResolver
 class io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration
 property holdfast.web.enabled
 property holdfast.web.base-path
+property holdfast.events.poll-interval
 path POST /agent/sessions
 path GET /agent/sessions/{id}
 path GET /agent/sessions/{id}/entries
@@ -149,6 +150,7 @@ path POST /agent/sessions/{id}/messages
 path POST /agent/runs
 path GET /agent/runs/{runId}
 path POST /agent/runs/{runId}/cancel
+path GET /agent/runs/{runId}/events
 
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created

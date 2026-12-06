@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.springboot;
 
 import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
@@ -19,6 +20,8 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.util.concurrent.Flow;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -195,6 +198,17 @@ class HoldfastAutoConfigurationTest {
          */
         @Override
         public RunStatus cancel(RunId runId, String reason) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+
+        /**
+         * 不支持订阅事件。
+         *
+         * @param runId 运行标识
+         * @return 不会返回
+         */
+        @Override
+        public Flow.Publisher<AgentEvent> events(RunId runId) {
             throw new UnsupportedOperationException("测试替身");
         }
     }
