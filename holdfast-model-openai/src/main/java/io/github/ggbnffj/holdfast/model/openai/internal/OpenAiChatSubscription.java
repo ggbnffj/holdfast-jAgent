@@ -1,14 +1,11 @@
 package io.github.ggbnffj.holdfast.model.openai.internal;
 
-import io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics;
 import io.github.ggbnffj.holdfast.model.openai.ModelLeniency;
-import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelChunk;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelException;
 
 import java.io.ByteArrayOutputStream;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -21,19 +18,21 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * 一次流式对话的订阅：把下游的申请量转成对 HTTP 响应体的申请量。
+ * 一次流式对话的订阅：把下游的申请量转成对 HTTP 响应体的申请量，并在首个增量之前按错误类别重试。
  *
  * 职责说明：
  * 下游申请多少片段，才向响应体申请一个字节片；一个字节片可能解析出多个片段，多出来的留在本地，
- * 等下游继续申请。因此内核暂时处理不过来时，HTTP 连接上的数据不会继续被读走，服务端也不会无界堆积。
- * 响应头一到就按状态分流：非成功状态读取错误正文并映射类别，成功状态按事件流解析。
+ * 等下游继续申请。首次申请先过渠道并发闸门，取不到许可就排队，等待超时按渠道限流失败。
+ * 限流按供应商给的等待时间或指数退避加抖动重试；服务不可用、连接失败与超时换下一个健康端点，
+ * 端点连续失败达到阈值后熔断。一旦已经解析出片段，任何失败都不再重试，因为用户已经看到了输出。
  *
  * 约束说明：
  * 属于内核内部，不在公开面上。终端信号只发一次；取消之后不再推送任何片段。
- * 取消时按是否已经收到响应头决定遗留判定：响应头之前取消的，若底层在时限内没有完成就记一条遗留；
- * 响应头之后取消的，取消响应体并立即视为这次调用已经退出。
+ * 取消发生在响应头之前时，遗留判定由在途计数负责，渠道许可留到响应真正退出；响应头之后取消的，
+ * 取消响应体并立即归还许可。
  *
  * @author liushuo
  * @date 2026/12/06
@@ -55,35 +54,23 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     /** 解析失败时的说明。 */
     private static final String PARSE_FAILED = "解析模型流失败";
 
-    /** HTTP 客户端。 */
-    private final HttpClient client;
+    /** 供应商等待时间的上限，毫秒。 */
+    private static final long MAX_RETRY_AFTER_MILLIS = 10_000L;
 
-    /** 聊天补全请求。 */
-    private final HttpRequest request;
+    /** 指数退避的起始值，毫秒。 */
+    private static final long BASE_BACKOFF_MILLIS = 200L;
 
-    /** JSON 编解码端口。 */
-    private final JsonCodec codec;
+    /** 指数退避的上限，毫秒。 */
+    private static final long MAX_BACKOFF_MILLIS = 30_000L;
 
-    /** 宽容事件接收方。 */
-    private final ModelDiagnostics diagnostics;
+    /** 渠道运行时。 */
+    private final OpenAiChannelRuntime runtime;
+
+    /** 按端点顺序排列的请求。 */
+    private final List<HttpRequest> requests;
 
     /** 下游订阅者。 */
     private final Flow.Subscriber<? super ModelChunk> subscriber;
-
-    /** 在途调用与遗留判定。 */
-    private final ModelCallTracker calls;
-
-    /** 这次调用的句柄，第一次发起 HTTP 时创建。 */
-    private volatile ModelCallTracker.Call call;
-
-    /** 是否已经收到响应头。 */
-    private boolean responseObserved;
-
-    /** 事件流解析器。 */
-    private final SseEventParser parser = new SseEventParser();
-
-    /** 事件内容归一器。 */
-    private final OpenAiChunkNormalizer normalizer;
 
     /** 保护全部可变状态。 */
     private final Object lock = new Object();
@@ -91,13 +78,25 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     /** 已经解析出来、等待下游申请的片段。 */
     private final Deque<ModelChunk> pending = new ArrayDeque<>(8);
 
-    /** 记录并发出错误正文的订阅凭证，也用作取消时的句柄。 */
+    /** 事件流解析器。 */
+    private SseEventParser parser = new SseEventParser();
+
+    /** 事件内容归一器。 */
+    private OpenAiChunkNormalizer normalizer;
+
+    /** 当前尝试的响应体订阅凭证。 */
     private Flow.Subscription bodySubscription;
+
+    /** 这次调用当前尝试的句柄。 */
+    private ModelCallTracker.Call call;
+
+    /** 渠道许可申请句柄。 */
+    private ChannelGate.Request permitRequest;
 
     /** 下游累计申请量。 */
     private long demand;
 
-    /** 是否已经因为第一次申请而发起 HTTP 调用。 */
+    /** 是否已经因为第一次申请而开始取许可。 */
     private boolean started;
 
     /** 下游是否已经取消。 */
@@ -112,33 +111,56 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     /** 是否有一个响应对字节片的申请在途。 */
     private boolean bodyRequestPending;
 
-    /** 响应体是否已经结束。 */
+    /** 当前尝试的响应体是否已经结束。 */
     private boolean bodyCompleted;
 
+    /** 当前尝试是否已经收到响应头。 */
+    private boolean responseObserved;
+
+    /** 当前尝试是否还在进行。 */
+    private boolean attemptActive;
+
+    /** 这次逻辑调用是否已经定局。 */
+    private boolean logicalFinished;
+
+    /** 是否已经取到渠道许可。 */
+    private boolean permitAcquired;
+
+    /** 渠道许可是否已经归还。 */
+    private boolean permitReleased;
+
+    /** 是否已经解析出过片段。 */
+    private volatile boolean contentSeen;
+
+    /** 当前端点下标。 */
+    private int endpointIndex;
+
+    /** 已经切换过几次端点。 */
+    private int endpointSwitches;
+
+    /** 已经因为限流重试过几次。 */
+    private int rateLimitRetries;
+
     /**
-     * 创建一次订阅。
+     * 用渠道运行时、按端点排列的请求与下游订阅者构造。
      *
-     * @param client       HTTP 客户端
-     * @param request      聊天补全请求
-     * @param codec        JSON 编解码端口
-     * @param diagnostics  诊断与调用事件接收方
-     * @param subscriber   下游订阅者
-     * @param calls        在途调用与遗留判定
+     * @param runtime    渠道运行时
+     * @param requests   按端点顺序排列的请求，至少一个
+     * @param subscriber 下游订阅者
      */
-    public OpenAiChatSubscription(HttpClient client, HttpRequest request, JsonCodec codec,
-            ModelDiagnostics diagnostics, Flow.Subscriber<? super ModelChunk> subscriber,
-            ModelCallTracker calls) {
-        this.client = Objects.requireNonNull(client, "HTTP 客户端不能为空");
-        this.request = Objects.requireNonNull(request, "聊天补全请求不能为空");
-        this.codec = Objects.requireNonNull(codec, "JSON 编解码端口不能为空");
-        this.diagnostics = Objects.requireNonNull(diagnostics, "诊断事件接收方不能为空");
+    public OpenAiChatSubscription(OpenAiChannelRuntime runtime, List<HttpRequest> requests,
+            Flow.Subscriber<? super ModelChunk> subscriber) {
+        this.runtime = Objects.requireNonNull(runtime, "渠道运行时不能为空");
+        this.requests = List.copyOf(Objects.requireNonNull(requests, "请求列表不能为空"));
+        if (this.requests.isEmpty()) {
+            throw new IllegalArgumentException("至少需要一个端点请求");
+        }
         this.subscriber = Objects.requireNonNull(subscriber, "下游订阅者不能为空");
-        this.calls = Objects.requireNonNull(calls, "在途调用计数不能为空");
-        this.normalizer = new OpenAiChunkNormalizer(codec, diagnostics);
+        this.normalizer = new OpenAiChunkNormalizer(runtime.codec, runtime.diagnostics);
     }
 
     /**
-     * 下游申请片段。第一次申请时发起 HTTP 调用。接口说明见响应式流规范。
+     * 下游申请片段。第一次申请时开始取渠道许可。接口说明见响应式流规范。
      *
      * @param count 申请数
      */
@@ -161,70 +183,145 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             }
         }
         if (start) {
-            startHttp();
+            acquirePermit();
         }
         drain();
     }
 
     /**
-     * 下游取消：不再推送片段，并取消响应体。接口说明见响应式流规范。
+     * 下游取消：不再推送片段，取消还在排队的许可申请与响应体。接口说明见响应式流规范。
      */
     @Override
     public void cancel() {
+        ChannelGate.Request request;
         Flow.Subscription body;
-        boolean headersArrived;
         ModelCallTracker.Call current;
+        boolean headersArrived;
+        boolean hasPermit;
         synchronized (lock) {
             if (cancelled) {
                 return;
             }
             cancelled = true;
+            logicalFinished = true;
             pending.clear();
+            request = permitRequest;
             body = bodySubscription;
-            headersArrived = responseObserved;
             current = call;
+            headersArrived = responseObserved;
+            hasPermit = permitAcquired;
         }
-        if (body != null) {
-            body.cancel();
+        if (request != null && !hasPermit) {
+            request.cancel();
         }
         if (current != null) {
             current.cancelled();
             if (headersArrived) {
-                current.finished();
+                if (body != null) {
+                    body.cancel();
+                }
+                finishAttempt();
             }
+        }
+        releasePermitIfDone();
+    }
+
+    /**
+     * 取一个渠道许可；取到后开始第一次尝试，排队超时按渠道限流失败。
+     */
+    private void acquirePermit() {
+        ChannelGate.Request request = runtime.gate.acquire(this::permitAcquired, this::permitTimedOut);
+        boolean cancel;
+        synchronized (lock) {
+            permitRequest = request;
+            cancel = cancelled || terminal;
+        }
+        if (cancel) {
+            request.cancel();
         }
     }
 
     /**
-     * 发起异步 HTTP 调用，并记一次调用开始。
+     * 渠道许可取到：记下许可并开始第一次尝试；如果已经取消就直接归还。
      */
-    private void startHttp() {
+    private void permitAcquired() {
+        boolean release = false;
         synchronized (lock) {
-            if (cancelled) {
+            if (cancelled || terminal || logicalFinished) {
+                release = true;
+            } else {
+                permitAcquired = true;
+            }
+        }
+        if (release) {
+            runtime.gate.release();
+            return;
+        }
+        int first = runtime.endpoints.next(0);
+        if (first < 0) {
+            failWithoutAttempt(new ModelException(ModelErrorCategory.SERVICE_UNAVAILABLE,
+                    "所有模型端点都在熔断中"));
+            return;
+        }
+        startAttempt(first);
+    }
+
+    /**
+     * 等待许可超时：这次调用以渠道限流失败。
+     *
+     * @param waitedMillis 已经等待的毫秒数
+     */
+    private void permitTimedOut(long waitedMillis) {
+        if (isStopped()) {
+            return;
+        }
+        failWithoutAttempt(new ModelException(ModelErrorCategory.RATE_LIMITED,
+                "渠道并发等待超时，已等待 " + waitedMillis + " 毫秒"));
+    }
+
+    /**
+     * 开始一次 HTTP 尝试。
+     *
+     * @param endpoint 端点下标
+     */
+    private void startAttempt(int endpoint) {
+        HttpRequest request;
+        synchronized (lock) {
+            if (cancelled || terminal || logicalFinished) {
                 return;
             }
-            call = calls.start();
+            endpointIndex = endpoint;
+            parser = new SseEventParser();
+            normalizer = new OpenAiChunkNormalizer(runtime.codec, runtime.diagnostics);
+            bodySubscription = null;
+            bodyRequestPending = false;
+            bodyCompleted = false;
+            responseObserved = false;
+            attemptActive = true;
+            pending.clear();
+            request = requests.get(endpoint);
+            call = runtime.calls.start();
         }
         try {
             CompletableFuture<HttpResponse<Flow.Publisher<List<ByteBuffer>>>> response =
-                    client.sendAsync(request, HttpResponse.BodyHandlers.ofPublisher());
+                    runtime.client.sendAsync(request, HttpResponse.BodyHandlers.ofPublisher());
             response.whenComplete(this::responseArrived);
         } catch (RuntimeException exception) {
-            finishCall();
-            fail(OpenAiErrors.transport(exception));
+            finishAttempt();
+            handleFailure(OpenAiErrors.transport(exception), 0L);
         }
     }
 
     /**
-     * 响应头到达：错误状态读取错误正文，成功状态订阅事件流。
+     * 响应头到达：按状态分流，失败时决定重试还是终止。
      *
      * @param response 响应
      * @param failure  传输异常
      */
     private void responseArrived(HttpResponse<Flow.Publisher<List<ByteBuffer>>> response, Throwable failure) {
         if (failure != null) {
-            finishCall();
-            fail(OpenAiErrors.transport(failure));
+            finishAttempt();
+            handleFailure(OpenAiErrors.transport(failure), 0L);
             return;
         }
         synchronized (lock) {
@@ -232,29 +329,135 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         }
         if (isStopped()) {
             cancelPublisher(response.body());
-            finishCall();
+            finishAttempt();
+            finishLogical();
             return;
         }
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
-            readErrorBody(status, response.body());
+            long retryAfter = OpenAiErrors.retryAfterMillis(response, System.currentTimeMillis(),
+                    MAX_RETRY_AFTER_MILLIS);
+            readErrorBody(status, response.body(), retryAfter);
             return;
         }
         String contentType = response.headers().firstValue(CONTENT_TYPE).orElse("");
         if (!contentType.toLowerCase(Locale.ROOT).contains(EVENT_STREAM)) {
-            diagnostics.lenient(ModelLeniency.UNEXPECTED_CONTENT_TYPE);
+            runtime.diagnostics.lenient(ModelLeniency.UNEXPECTED_CONTENT_TYPE);
         }
         response.body().subscribe(new BodySubscriber());
     }
 
     /**
-     * 读取错误正文并映射错误类别。
+     * 读取错误正文，读完之后按错误类别决定重试还是终止。
      *
-     * @param status 状态
-     * @param body   响应体
+     * @param status            状态
+     * @param body              响应体
+     * @param retryAfterMillis  供应商要求的等待毫秒数，没有时为零
      */
-    private void readErrorBody(int status, Flow.Publisher<List<ByteBuffer>> body) {
-        body.subscribe(new ErrorBodySubscriber(status));
+    private void readErrorBody(int status, Flow.Publisher<List<ByteBuffer>> body, long retryAfterMillis) {
+        body.subscribe(new ErrorBodySubscriber(status, retryAfterMillis));
+    }
+
+    /**
+     * 处理一次在首个增量之前的失败：更新端点健康、决定限流重试或换端点，或者终止。
+     *
+     * @param failure          失败
+     * @param retryAfterMillis 供应商要求的等待毫秒数，没有时为零
+     */
+    private void handleFailure(ModelException failure, long retryAfterMillis) {
+        if (isStopped()) {
+            return;
+        }
+        ModelErrorCategory category = failure.category();
+        boolean endpointFailure = category == ModelErrorCategory.SERVICE_UNAVAILABLE
+                || category == ModelErrorCategory.CONNECTION_FAILED
+                || category == ModelErrorCategory.TIMEOUT;
+        if (endpointFailure) {
+            if (runtime.endpoints.recordFailure(endpointIndex)) {
+                runtime.diagnostics.circuitOpened(runtime.channel, endpointIndex,
+                        runtime.policy.circuitOpenDuration().toMillis());
+            }
+        } else {
+            runtime.endpoints.recordSuccess(endpointIndex);
+        }
+        if (contentSeen) {
+            fail(failure);
+            return;
+        }
+        if (category == ModelErrorCategory.RATE_LIMITED
+                && rateLimitRetries < runtime.policy.maxRateLimitRetries()) {
+            rateLimitRetries++;
+            long delay = retryAfterMillis > 0L
+                    ? Math.min(retryAfterMillis, MAX_RETRY_AFTER_MILLIS)
+                    : backoffMillis();
+            runtime.diagnostics.retryScheduled(runtime.channel, rateLimitRetries, delay, category);
+            runtime.delays.schedule(delay, () -> startAttempt(endpointIndex));
+            return;
+        }
+        if (endpointFailure && endpointSwitches < runtime.policy.maxEndpointSwitches()) {
+            int next = runtime.endpoints.next(endpointIndex + 1);
+            if (next >= 0) {
+                endpointSwitches++;
+                runtime.diagnostics.retryScheduled(runtime.channel, endpointSwitches, 0L, category);
+                startAttempt(next);
+                return;
+            }
+        }
+        fail(failure);
+    }
+
+    /**
+     * 指数退避加抖动：起始两百毫秒，逐次翻倍，上限三十秒，抖动不超过基数的二分之一。
+     *
+     * @return 毫秒数
+     */
+    private long backoffMillis() {
+        int shift = Math.min(rateLimitRetries - 1, 10);
+        long base = Math.min(MAX_BACKOFF_MILLIS, BASE_BACKOFF_MILLIS << shift);
+        long jitter = ThreadLocalRandom.current().nextLong(base / 2L + 1L);
+        return Math.min(MAX_BACKOFF_MILLIS, base + jitter);
+    }
+
+    /**
+     * 当前尝试已经退出：结束在途计数，必要时归还渠道许可。
+     */
+    private void finishAttempt() {
+        ModelCallTracker.Call current;
+        synchronized (lock) {
+            current = call;
+            call = null;
+            attemptActive = false;
+        }
+        if (current != null) {
+            current.finished();
+        }
+        releasePermitIfDone();
+    }
+
+    /**
+     * 这次逻辑调用已经定局。
+     */
+    private void finishLogical() {
+        synchronized (lock) {
+            logicalFinished = true;
+        }
+        releasePermitIfDone();
+    }
+
+    /**
+     * 逻辑调用定局且没有在途尝试时归还渠道许可，只归还一次。
+     */
+    private void releasePermitIfDone() {
+        boolean release = false;
+        synchronized (lock) {
+            if (logicalFinished && !attemptActive && permitAcquired && !permitReleased) {
+                permitReleased = true;
+                release = true;
+            }
+        }
+        if (release) {
+            runtime.gate.release();
+        }
     }
 
     /**
@@ -370,7 +573,8 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         if (body != null) {
             body.cancel();
         }
-        finishCall();
+        finishAttempt();
+        finishLogical();
         subscriber.onComplete();
     }
 
@@ -392,7 +596,26 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         if (body != null) {
             body.cancel();
         }
-        finishCall();
+        finishAttempt();
+        finishLogical();
+        subscriber.onError(failure);
+    }
+
+    /**
+     * 没有开始任何尝试的错误终止，例如等待许可超时。
+     *
+     * @param failure 模型异常
+     */
+    private void failWithoutAttempt(ModelException failure) {
+        synchronized (lock) {
+            if (terminal || cancelled) {
+                return;
+            }
+            terminal = true;
+            logicalFinished = true;
+            pending.clear();
+        }
+        finishLogical();
         subscriber.onError(failure);
     }
 
@@ -400,29 +623,25 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
      * 申请数不合法：以编程错误终止。
      */
     private void rejectDemand() {
+        Flow.Subscription body;
         synchronized (lock) {
             if (terminal || cancelled) {
                 return;
             }
             terminal = true;
             pending.clear();
+            body = bodySubscription;
         }
-        finishCall();
+        if (body != null) {
+            body.cancel();
+        }
+        finishAttempt();
+        finishLogical();
         subscriber.onError(new IllegalArgumentException(INVALID_DEMAND));
     }
 
     /**
-     * 记一次底层调用已经退出；没有发起过调用时什么也不做。
-     */
-    private void finishCall() {
-        ModelCallTracker.Call current = call;
-        if (current != null) {
-            current.finished();
-        }
-    }
-
-    /**
-     * 取消响应体。
+     * 取消当前尝试的响应体。
      */
     private void cancelBody() {
         Flow.Subscription body;
@@ -488,14 +707,19 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             try {
                 for (String payload : parser.accept(buffers)) {
                     OpenAiChunkNormalizer.Result result = normalizer.accept(payload);
+                    if (!result.chunks().isEmpty()) {
+                        contentSeen = true;
+                    }
                     chunks.addAll(result.chunks());
                     done = done || result.done();
                 }
             } catch (ModelException exception) {
-                fail(exception);
+                finishAttempt();
+                handleFailure(exception, 0L);
                 return;
             } catch (RuntimeException exception) {
-                fail(unparseable(exception));
+                finishAttempt();
+                handleFailure(unparseable(exception), 0L);
                 return;
             }
             if (done) {
@@ -503,14 +727,14 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     bodyCompleted = true;
                 }
                 cancelBody();
-                finishCall();
+                finishAttempt();
             }
             queue(chunks);
             drain();
         }
 
         /**
-         * 响应体读取失败：结束原因已经出现时按完整响应收尾，否则以连接失败终止。
+         * 响应体读取失败：结束原因已经出现时按完整响应收尾，否则按失败处理。
          *
          * @param throwable 读取异常
          */
@@ -523,13 +747,14 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     return;
                 }
             }
-            finishCall();
+            finishAttempt();
             if (normalizer.canCompleteAfterBreak()) {
+                runtime.endpoints.recordSuccess(endpointIndex);
                 queue(normalizer.finishAfterBreak());
                 drain();
                 return;
             }
-            fail(OpenAiErrors.transport(throwable));
+            handleFailure(OpenAiErrors.transport(throwable), 0L);
         }
 
         /**
@@ -544,22 +769,27 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                     return;
                 }
             }
-            finishCall();
+            finishAttempt();
             List<ModelChunk> chunks = new ArrayList<>(1);
             try {
                 for (String payload : parser.finish()) {
-                    chunks.addAll(normalizer.accept(payload).chunks());
+                    OpenAiChunkNormalizer.Result result = normalizer.accept(payload);
+                    if (!result.chunks().isEmpty()) {
+                        contentSeen = true;
+                    }
+                    chunks.addAll(result.chunks());
                 }
                 if (!normalizer.isFinished()) {
                     chunks.addAll(normalizer.finishAtEndOfStream());
                 }
             } catch (ModelException exception) {
-                fail(exception);
+                handleFailure(exception, 0L);
                 return;
             } catch (RuntimeException exception) {
-                fail(unparseable(exception));
+                handleFailure(unparseable(exception), 0L);
                 return;
             }
+            runtime.endpoints.recordSuccess(endpointIndex);
             queue(chunks);
             drain();
         }
@@ -573,16 +803,21 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         /** 响应的状态。 */
         private final int status;
 
+        /** 供应商要求的等待毫秒数。 */
+        private final long retryAfterMillis;
+
         /** 已经读到的正文。 */
         private final ByteArrayOutputStream body = new ByteArrayOutputStream(256);
 
         /**
-         * 用状态构造。
+         * 用状态与等待时间构造。
          *
-         * @param status 响应状态
+         * @param status           响应状态
+         * @param retryAfterMillis 供应商要求的等待毫秒数
          */
-        ErrorBodySubscriber(int status) {
+        ErrorBodySubscriber(int status, long retryAfterMillis) {
             this.status = status;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         /**
@@ -631,19 +866,22 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
          */
         @Override
         public void onError(Throwable throwable) {
-            fail(OpenAiErrors.fromStatus(status));
+            finishAttempt();
+            handleFailure(OpenAiErrors.fromStatus(status), 0L);
         }
 
         /**
-         * 正文读完，按状态与错误对象归类。
+         * 正文读完，按状态与错误对象归类，并决定重试还是终止。
          */
         @Override
         public void onComplete() {
             if (isStopped()) {
                 return;
             }
-            fail(OpenAiErrors.fromErrorBody(status, new String(body.toByteArray(), StandardCharsets.UTF_8),
-                    codec));
+            ModelException failure = OpenAiErrors.fromErrorBody(status,
+                    new String(body.toByteArray(), StandardCharsets.UTF_8), runtime.codec);
+            finishAttempt();
+            handleFailure(failure, retryAfterMillis);
         }
     }
 
@@ -687,5 +925,4 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         public void onComplete() {
         }
     }
-
 }

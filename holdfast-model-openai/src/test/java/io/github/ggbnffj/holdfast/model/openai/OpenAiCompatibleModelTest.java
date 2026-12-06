@@ -481,7 +481,7 @@ class OpenAiCompatibleModelTest {
      */
     private OpenAiCompatibleModel model(FakeModelServer server, ModelDiagnostics diagnostics) {
         OpenAiModelConfig config = new OpenAiModelConfig(server.baseUri(), MODEL, API_KEY);
-        return new OpenAiCompatibleModel(config, codec, diagnostics);
+        return new OpenAiCompatibleModel(config, codec, diagnostics, OpenAiChannelPolicy.permissive());
     }
 
     /**

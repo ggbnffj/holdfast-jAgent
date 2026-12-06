@@ -162,8 +162,23 @@ final class FakeModelServer implements AutoCloseable {
      * @throws IOException 写出失败
      */
     private static void writeJson(HttpExchange exchange, int status, String body) throws IOException {
+        writeJson(exchange, status, Map.of(), body);
+    }
+
+    /**
+     * 回一个 JSON 响应，并附加给定的响应头。
+     *
+     * @param exchange 这一次交换
+     * @param status   HTTP 状态
+     * @param headers  额外响应头
+     * @param body     响应正文
+     * @throws IOException 写出失败
+     */
+    private static void writeJson(HttpExchange exchange, int status, Map<String, String> headers, String body)
+            throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add(CONTENT_TYPE, JSON_TYPE);
+        headers.forEach((name, value) -> exchange.getResponseHeaders().add(name, value));
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream output = exchange.getResponseBody()) {
             output.write(bytes);
@@ -179,7 +194,19 @@ final class FakeModelServer implements AutoCloseable {
      * @return 回应脚本
      */
     static Reply json(int status, String body) {
-        return exchange -> writeJson(exchange, status, body);
+        return json(status, Map.of(), body);
+    }
+
+    /**
+     * 回一个带额外响应头的 JSON 响应。
+     *
+     * @param status  HTTP 状态
+     * @param headers 额外响应头
+     * @param body    响应正文
+     * @return 回应脚本
+     */
+    static Reply json(int status, Map<String, String> headers, String body) {
+        return exchange -> writeJson(exchange, status, headers, body);
     }
 
     /**

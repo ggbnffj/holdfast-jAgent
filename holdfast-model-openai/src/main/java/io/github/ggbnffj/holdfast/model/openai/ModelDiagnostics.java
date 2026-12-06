@@ -1,7 +1,9 @@
 package io.github.ggbnffj.holdfast.model.openai;
 
+import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
+
 /**
- * 模型诊断事件：适配器在流式解析里做了一次宽容，就报告一条计数。
+ * 模型诊断事件：适配器的宽容、凭据、调用、重试与渠道治理事件都从这里发出。
  *
  * 职责说明：
  * 这是适配器与遥测之间的接缝：宽容计数、密钥指纹、调用开始与退出、取消之后的遗留都从这里发出。
@@ -63,5 +65,54 @@ public interface ModelDiagnostics {
      * @param activeCalls   包含这次遗留在内的在途调用数
      */
     default void callLeftBehind(String channel, long elapsedMillis, int activeCalls) {
+    }
+
+    /**
+     * 一次重试已经安排：带重试序号、延迟与触发重试的错误类别。默认什么也不做。
+     *
+     * @param channel     渠道名
+     * @param attempt     第几次重试
+     * @param delayMillis 延迟毫秒数，零表示立即换端点
+     * @param category    触发重试的错误类别
+     */
+    default void retryScheduled(String channel, int attempt, long delayMillis, ModelErrorCategory category) {
+    }
+
+    /**
+     * 一个端点因为连续失败进入熔断。默认什么也不做。
+     *
+     * @param channel       渠道名
+     * @param endpointIndex 端点下标
+     * @param openMillis    熔断毫秒数
+     */
+    default void circuitOpened(String channel, int endpointIndex, long openMillis) {
+    }
+
+    /**
+     * 一次调用进入渠道等待队列。默认什么也不做。
+     *
+     * @param channel     渠道名
+     * @param activeCalls 已经持有许可的调用数
+     * @param queuedCalls 当前排队的调用数
+     */
+    default void channelQueued(String channel, int activeCalls, int queuedCalls) {
+    }
+
+    /**
+     * 渠道等待队列满或等待许可超时。默认什么也不做。
+     *
+     * @param channel       渠道名
+     * @param waitedMillis  已经等待的毫秒数，队列满时为零
+     */
+    default void channelWaitTimedOut(String channel, long waitedMillis) {
+    }
+
+    /**
+     * 一次排队等待拿到了许可。默认什么也不做。
+     *
+     * @param channel      渠道名
+     * @param waitedMillis 已经等待的毫秒数
+     */
+    default void channelWaitCompleted(String channel, long waitedMillis) {
     }
 }

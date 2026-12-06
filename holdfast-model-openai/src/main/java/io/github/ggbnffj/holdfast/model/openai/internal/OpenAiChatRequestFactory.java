@@ -148,16 +148,14 @@ public final class OpenAiChatRequestFactory {
     }
 
     /**
-     * 构造一次聊天补全请求。
+     * 把模型输入编码成聊天补全请求的正文；正文与端点无关，可复用于多个端点。
      *
      * @param config  渠道配置
      * @param codec   JSON 编解码端口
      * @param request 模型输入
-     * @param apiKey  这次请求使用的密钥，为空时不带鉴权头
-     * @return HTTP 请求
+     * @return JSON 正文
      */
-    public static HttpRequest build(OpenAiModelConfig config, JsonCodec codec, ModelRequest request,
-            String apiKey) {
+    public static String encodeBody(OpenAiModelConfig config, JsonCodec codec, ModelRequest request) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put(MODEL_FIELD, config.model());
         body.put(STREAM_FIELD, true);
@@ -174,11 +172,23 @@ public final class OpenAiChatRequestFactory {
         if (request.sessionId() != null) {
             body.put(USER_FIELD, request.sessionId().value());
         }
-        HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint(config))
+        return codec.encode(body);
+    }
+
+    /**
+     * 为一个端点构造聊天补全请求。
+     *
+     * @param baseUri 端点根地址
+     * @param body    JSON 正文
+     * @param apiKey  这次请求使用的密钥，为空时不带鉴权头
+     * @return HTTP 请求
+     */
+    public static HttpRequest build(URI baseUri, String body, String apiKey) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint(baseUri))
                 .timeout(REQUEST_TIMEOUT)
                 .header(CONTENT_TYPE, JSON_TYPE)
                 .header(ACCEPT, EVENT_STREAM_TYPE)
-                .POST(HttpRequest.BodyPublishers.ofString(codec.encode(body), StandardCharsets.UTF_8));
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
         if (apiKey != null && !apiKey.isBlank()) {
             builder.header(AUTHORIZATION, BEARER + apiKey);
         }
@@ -186,13 +196,13 @@ public final class OpenAiChatRequestFactory {
     }
 
     /**
-     * 端点地址：渠道根地址去掉末尾斜杠，再接上聊天补全路径。
+     * 端点地址：端点根地址去掉末尾斜杠，再接上聊天补全路径。
      *
-     * @param config 渠道配置
+     * @param baseUri 端点根地址
      * @return 端点地址
      */
-    private static URI endpoint(OpenAiModelConfig config) {
-        String base = config.baseUri().toString();
+    private static URI endpoint(URI baseUri) {
+        String base = baseUri.toString();
         while (base.endsWith(TRAILING_SLASH)) {
             base = base.substring(0, base.length() - TRAILING_SLASH.length());
         }

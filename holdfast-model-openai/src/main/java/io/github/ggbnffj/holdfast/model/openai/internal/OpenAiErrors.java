@@ -5,10 +5,15 @@ import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelException;
 
 import java.io.IOException;
+import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletionException;
 
 /**
@@ -98,6 +103,38 @@ final class OpenAiErrors {
      */
     static ModelException fromStatus(int status) {
         return new ModelException(categoryForStatus(status), HTTP_PREFIX + status);
+    }
+
+    /**
+     * 读取供应商要求的等待时间：支持秒数与 HTTP 日期两种写法，并夹在零到上限之间。
+     *
+     * @param response       响应
+     * @param nowEpochMillis 当前墙钟毫秒数
+     * @param maxMillis      允许的最长等待
+     * @return 等待毫秒数，没有这个头或无法解析时为零
+     */
+    static long retryAfterMillis(HttpResponse<?> response, long nowEpochMillis, long maxMillis) {
+        Optional<String> header = response.headers().firstValue("Retry-After");
+        if (header.isEmpty()) {
+            return 0L;
+        }
+        String value = header.get().strip();
+        long millis;
+        try {
+            long seconds = Long.parseLong(value);
+            if (seconds <= 0L) {
+                return 0L;
+            }
+            millis = seconds > maxMillis / 1000L ? maxMillis : seconds * 1000L;
+        } catch (NumberFormatException exception) {
+            try {
+                millis = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
+                        .toInstant().toEpochMilli() - nowEpochMillis;
+            } catch (DateTimeParseException ignored) {
+                return 0L;
+            }
+        }
+        return Math.max(0L, Math.min(maxMillis, millis));
     }
 
     /**

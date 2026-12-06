@@ -199,6 +199,25 @@ class ModelCallGovernanceTest {
     }
 
     @Test
+    void shouldEndWithRateLimitedWhenTheModelReportsChannelThrottling() {
+        ScriptedFakeModel model = new ScriptedFakeModel().willFail(ModelErrorCategory.RATE_LIMITED);
+        Kernel kernel = kernel(model, ModelPriceTable.NONE,
+                limits(Duration.ofSeconds(30), Duration.ofSeconds(60), Duration.ofSeconds(300)));
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION));
+
+        executor.runAll();
+        RunOutcome outcome = handle.outcome().toCompletableFuture().join();
+
+        assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.RATE_LIMITED);
+        assertThat(telemetry.attempts()).singleElement().satisfies(attempt -> {
+            assertThat(attempt.status()).isEqualTo(ModelCallStatus.FAILED);
+            assertThat(attempt.failure()).isEqualTo(ModelErrorCategory.RATE_LIMITED);
+        });
+    }
+
+    @Test
     void shouldRecordAFailedAttemptWithZeroUsage() {
         ScriptedFakeModel model = new ScriptedFakeModel().willFail(ModelErrorCategory.SERVICE_UNAVAILABLE);
         ModelPriceTable prices = (channel, usage) ->

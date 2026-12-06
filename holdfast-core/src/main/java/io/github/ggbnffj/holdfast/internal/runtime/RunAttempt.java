@@ -930,7 +930,9 @@ final class RunAttempt {
                     continue;
                 }
                 LOGGER.warn("{}：类别 {}，{}", MODEL_FAILED, failed.category(), failed.detail());
-                settle(run, state, holder, FinishCause.CALL_FAILED, "");
+                FinishCause cause = failed.category() == ModelErrorCategory.RATE_LIMITED
+                        ? FinishCause.RATE_LIMITED : FinishCause.CALL_FAILED;
+                settle(run, state, holder, cause, "");
                 return;
             }
             overflowRetried = false;

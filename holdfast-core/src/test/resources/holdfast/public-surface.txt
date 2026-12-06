@@ -118,6 +118,7 @@ class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
 # OpenAI 兼容模型适配：渠道配置、适配器本体与宽容诊断接口。宽容计数以事件形式发出，指标适配在遥测票落地。
 class io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics
 class io.github.ggbnffj.holdfast.model.openai.ModelLeniency
+class io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy
 class io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel
 class io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig
 class io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable

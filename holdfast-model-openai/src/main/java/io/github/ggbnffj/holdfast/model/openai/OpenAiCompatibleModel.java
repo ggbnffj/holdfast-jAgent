@@ -1,7 +1,9 @@
 package io.github.ggbnffj.holdfast.model.openai;
 
+import io.github.ggbnffj.holdfast.model.openai.internal.DelayScheduler;
 import io.github.ggbnffj.holdfast.model.openai.internal.KeyFingerprint;
 import io.github.ggbnffj.holdfast.model.openai.internal.ModelCallTracker;
+import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChannelRuntime;
 import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChatRequestFactory;
 import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChatSubscription;
 import io.github.ggbnffj.holdfast.port.CredentialProvider;
@@ -12,12 +14,16 @@ import io.github.ggbnffj.holdfast.port.ModelException;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
 
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Flow;
+import java.util.function.LongSupplier;
 
 /**
  * OpenAI 兼容协议的模型端口适配：用 JDK 自带的 HTTP 客户端发出流式对话，按需拉取响应。
@@ -60,8 +66,11 @@ public final class OpenAiCompatibleModel implements ModelPort {
     /** 在途调用与遗留判定。 */
     private final ModelCallTracker calls;
 
-    /** JDK 自带的 HTTP 客户端。 */
-    private final HttpClient httpClient;
+    /** 渠道治理参数。 */
+    private final OpenAiChannelPolicy policy;
+
+    /** 渠道运行时：端点池、并发闸门、调度与记账。 */
+    private final OpenAiChannelRuntime runtime;
 
     /**
      * 不接遥测的适配器。
@@ -81,12 +90,25 @@ public final class OpenAiCompatibleModel implements ModelPort {
      * @param diagnostics 诊断事件接收方，为空时什么也不做
      */
     public OpenAiCompatibleModel(OpenAiModelConfig config, JsonCodec codec, ModelDiagnostics diagnostics) {
-        this(config, codec, diagnostics, channel -> Optional.ofNullable(config.apiKey()),
+        this(config, codec, diagnostics, OpenAiChannelPolicy.defaults());
+    }
+
+    /**
+     * 用给定的渠道治理参数创建一个不接遥测与凭据提供者的适配器。
+     *
+     * @param config      渠道配置
+     * @param codec       JSON 编解码端口
+     * @param diagnostics 诊断事件接收方，为空时什么也不做
+     * @param policy      渠道治理参数
+     */
+    public OpenAiCompatibleModel(OpenAiModelConfig config, JsonCodec codec, ModelDiagnostics diagnostics,
+            OpenAiChannelPolicy policy) {
+        this(config, codec, diagnostics, channel -> Optional.ofNullable(config.apiKey()), policy,
                 DEFAULT_CANCEL_EXIT_DEADLINE);
     }
 
     /**
-     * 创建一个适配器：每次发起请求都经凭据提供者解析密钥，取消之后按给定时限判定遗留。
+     * 用默认治理参数创建一个适配器：每次发起请求都经凭据提供者解析密钥。
      *
      * @param config             渠道配置
      * @param codec              JSON 编解码端口
@@ -96,13 +118,50 @@ public final class OpenAiCompatibleModel implements ModelPort {
      */
     public OpenAiCompatibleModel(OpenAiModelConfig config, JsonCodec codec, ModelDiagnostics diagnostics,
             CredentialProvider credentials, Duration cancelExitDeadline) {
+        this(config, codec, diagnostics, credentials, OpenAiChannelPolicy.defaults(), cancelExitDeadline);
+    }
+
+    /**
+     * 创建一个适配器：每次发起请求都经凭据提供者解析密钥，按渠道治理参数限流、重试与切换端点。
+     *
+     * @param config             渠道配置
+     * @param codec              JSON 编解码端口
+     * @param diagnostics        诊断与调用事件接收方，为空时什么也不做
+     * @param credentials        凭据提供者
+     * @param policy             渠道治理参数
+     * @param cancelExitDeadline 取消之后等待底层调用退出的时限
+     */
+    public OpenAiCompatibleModel(OpenAiModelConfig config, JsonCodec codec, ModelDiagnostics diagnostics,
+            CredentialProvider credentials, OpenAiChannelPolicy policy, Duration cancelExitDeadline) {
+        this(config, codec, diagnostics, credentials, policy, cancelExitDeadline, DelayScheduler.system(),
+                System::nanoTime);
+    }
+
+    /**
+     * 带调度与时钟接缝的完整构造，供测试控制退避、熔断与等待超时。
+     *
+     * @param config             渠道配置
+     * @param codec              JSON 编解码端口
+     * @param diagnostics        诊断与调用事件接收方，为空时什么也不做
+     * @param credentials        凭据提供者
+     * @param policy             渠道治理参数
+     * @param cancelExitDeadline 取消之后等待底层调用退出的时限
+     * @param delays             延迟调度器
+     * @param nanoTime           单调时钟
+     */
+    public OpenAiCompatibleModel(OpenAiModelConfig config, JsonCodec codec, ModelDiagnostics diagnostics,
+            CredentialProvider credentials, OpenAiChannelPolicy policy, Duration cancelExitDeadline,
+            DelayScheduler delays, LongSupplier nanoTime) {
         this.config = Objects.requireNonNull(config, "渠道配置不能为空");
         this.codec = Objects.requireNonNull(codec, "JSON 编解码端口不能为空");
         this.diagnostics = diagnostics == null ? ModelDiagnostics.NONE : diagnostics;
         this.credentials = Objects.requireNonNull(credentials, "凭据提供者不能为空");
+        this.policy = Objects.requireNonNull(policy, "渠道治理参数不能为空");
         this.calls = new ModelCallTracker(config.channel(), this.diagnostics,
                 Objects.requireNonNull(cancelExitDeadline, "取消退出时限不能为空"));
-        this.httpClient = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
+        HttpClient client = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
+        this.runtime = new OpenAiChannelRuntime(client, config.endpoints().size(), policy, delays, nanoTime,
+                config.channel(), codec, this.diagnostics, calls);
     }
 
     /**
@@ -116,9 +175,12 @@ public final class OpenAiCompatibleModel implements ModelPort {
         Objects.requireNonNull(request, "模型输入不能为空");
         return subscriber -> {
             String apiKey = resolveCredential();
-            HttpRequest httpRequest = OpenAiChatRequestFactory.build(config, codec, request, apiKey);
-            OpenAiChatSubscription subscription = new OpenAiChatSubscription(httpClient, httpRequest, codec,
-                    diagnostics, subscriber, calls);
+            String body = OpenAiChatRequestFactory.encodeBody(config, codec, request);
+            List<HttpRequest> requests = new ArrayList<>(config.endpoints().size());
+            for (URI endpoint : config.endpoints()) {
+                requests.add(OpenAiChatRequestFactory.build(endpoint, body, apiKey));
+            }
+            OpenAiChatSubscription subscription = new OpenAiChatSubscription(runtime, requests, subscriber);
             subscriber.onSubscribe(subscription);
         };
     }
