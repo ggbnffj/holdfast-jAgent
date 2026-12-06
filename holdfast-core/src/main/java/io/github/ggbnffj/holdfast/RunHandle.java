@@ -63,7 +63,8 @@ public interface RunHandle {
 
     /**
      * 最终结果：运行进入终态后完成，以调用失败结束时也是正常完成，原因写在结果里。
-     * 内核实例失去这个运行的执行权时，以 IllegalStateException 异常完成，运行本身停在安全点。
+     * 内核实例失去这个运行的执行权时，以 IllegalStateException 异常完成；命中存储错误且无法写回终态时，
+     * 以 StorageException 异常完成，运行停在安全点，由租约过期后的接管路径接手。
      *
      * @return 最终结果
      */

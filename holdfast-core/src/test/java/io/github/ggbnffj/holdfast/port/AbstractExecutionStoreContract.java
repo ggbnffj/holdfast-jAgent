@@ -524,7 +524,7 @@ public abstract class AbstractExecutionStoreContract {
         Entry second = entry(session.sessionId(), run.runId(), SECOND_SEQ);
         List<Write> duplicated = List.of(new AppendEntry(second), new AppendEntry(second));
         assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE, duplicated))
-                .isInstanceOf(IllegalStateException.class);
+                .isInstanceOf(RuntimeException.class);
         assertThat(store().entries(session.sessionId(), 0)).extracting(Entry::seq).containsExactly(FIRST_SEQ);
     }
 
@@ -538,7 +538,7 @@ public abstract class AbstractExecutionStoreContract {
         store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendEntry(first)));
 
         assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
-                List.of(new AppendEntry(first)))).isInstanceOf(IllegalStateException.class);
+                List.of(new AppendEntry(first)))).isInstanceOf(RuntimeException.class);
         assertThat(store().entries(session.sessionId(), 0)).extracting(Entry::seq).containsExactly(FIRST_SEQ);
     }
 
@@ -647,7 +647,7 @@ public abstract class AbstractExecutionStoreContract {
         store().commit(session.sessionId(), run.runId(), mine, LEASE, List.of(new AppendToolLedger(record)));
 
         assertThatThrownBy(() -> store().commit(session.sessionId(), run.runId(), mine, LEASE,
-                List.of(new AppendToolLedger(record)))).isInstanceOf(IllegalStateException.class);
+                List.of(new AppendToolLedger(record)))).isInstanceOf(RuntimeException.class);
         assertThat(store().toolCalls(run.runId())).containsExactly(record);
     }
 
@@ -825,6 +825,15 @@ public abstract class AbstractExecutionStoreContract {
                 List.of(new UpdateRun(interrupted)))).isTrue();
 
         assertThat(store().run(run.runId()).orElseThrow().interruptions()).isEqualTo(3);
+    }
+
+    @Test
+    void shouldReturnEmptyForAnUnreadableRunIdWithoutFailingOtherReads() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+
+        assertThat(store().run(new RunId("not-a-number"))).isEmpty();
+        assertThat(store().run(run.runId())).as("一次非法的读不拖累其他读").contains(run);
     }
 
     @Test

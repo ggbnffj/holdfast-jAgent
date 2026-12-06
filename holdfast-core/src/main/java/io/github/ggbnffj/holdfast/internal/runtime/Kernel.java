@@ -37,6 +37,7 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.StorageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -230,6 +231,9 @@ final class Kernel implements AgentClient {
 
     /** 接管尝试出错时记录的说明。 */
     private static final String TAKEOVER_FAILED = "接管尝试出错，下一轮重试";
+
+    /** 运行尝试开始之前遇到存储错误时记录的说明。 */
+    private static final String ATTEMPT_STORAGE_FAILED = "运行尝试之前遇到存储错误，运行留在排队中，下一轮巡检重试";
 
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
@@ -798,6 +802,11 @@ final class Kernel implements AgentClient {
             if (signals.terminal()) {
                 pending.remove(runId, signals);
             }
+        } catch (StorageException exception) {
+            LOGGER.warn(ATTEMPT_STORAGE_FAILED, exception);
+            RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
+            signals.fail(exception);
+            pending.remove(runId, signals);
         } finally {
             // 收尾在运行尝试内同步完成，许可一直占到那时；遗留工具超过宽限时，许可交给它退出时再归还。
             if (attempt == null || !attempt.permitDeferred()) {

@@ -62,6 +62,7 @@ class io.github.ggbnffj.holdfast.port.RunRecord
 class io.github.ggbnffj.holdfast.port.RunStatus
 class io.github.ggbnffj.holdfast.port.SessionId
 class io.github.ggbnffj.holdfast.port.SessionRecord
+class io.github.ggbnffj.holdfast.port.StorageException
 class io.github.ggbnffj.holdfast.port.ToolCall
 class io.github.ggbnffj.holdfast.port.ToolIdempotencyKey
 class io.github.ggbnffj.holdfast.port.ToolLedgerRecord

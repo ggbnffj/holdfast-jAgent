@@ -32,6 +32,7 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.StorageException;
 import io.github.ggbnffj.holdfast.port.ToolCall;
 import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
@@ -125,6 +126,9 @@ final class RunAttempt {
     /** 运行异常终止时记录的说明。 */
     private static final String ATTEMPT_CRASHED = "运行异常终止，保持已经落库的状态，等租约到期后由接管方处理";
 
+    /** 命中存储错误时记录的说明。 */
+    private static final String STORAGE_FAILED_LOG = "命中存储错误，运行立即停手；收尾失败时留给接管路径：{}";
+
     /** 模型调用失败时记录的说明。 */
     private static final String MODEL_FAILED = "模型调用失败，运行以调用失败结束";
 
@@ -207,6 +211,10 @@ final class RunAttempt {
         boolean acquired;
         try {
             acquired = kernel.store().acquire(sessionId, runId, token, kernel.lease());
+        } catch (StorageException exception) {
+            LOGGER.error(ACQUIRE_FAILED, exception);
+            signals.fail(exception);
+            return;
         } catch (RuntimeException exception) {
             LOGGER.error(ACQUIRE_FAILED, exception);
             return;
@@ -242,6 +250,8 @@ final class RunAttempt {
             } else {
                 run(current, token, stored);
             }
+        } catch (StorageException exception) {
+            storageFailed(exception, token);
         } catch (RuntimeException exception) {
             LOGGER.error(ATTEMPT_CRASHED, exception);
             signals.fail(exception);
@@ -261,6 +271,8 @@ final class RunAttempt {
         boolean handedOff = false;
         try {
             handedOff = takeoverAcquired(token);
+        } catch (StorageException exception) {
+            storageFailed(exception, token);
         } catch (RuntimeException exception) {
             LOGGER.error(ATTEMPT_CRASHED, exception);
             signals.fail(exception);
@@ -270,6 +282,78 @@ final class RunAttempt {
                 release(token);
             }
         }
+    }
+
+    /**
+     * 存储错误：立即停手。运行中尽量写一条存储失败的终态并释放执行权；恢复中或收尾中不改状态，留给租约
+     * 过期后的接管路径处理；若失败的提交其实已经落成终态，按已经落库的结果完成句柄，不再写一次。
+     *
+     * @param failure 存储错误
+     * @param token   这次尝试持有的令牌
+     */
+    private void storageFailed(StorageException failure, HolderToken token) {
+        LOGGER.error(STORAGE_FAILED_LOG, failure.getMessage(), failure);
+        try {
+            RunRecord current = kernel.store().run(runId).orElse(null);
+            if (current != null && current.status().terminal()) {
+                completeFromStore(current);
+                return;
+            }
+            if (current != null && current.status() == RunStatus.RUNNING) {
+                Run stopped = Run.restore(current).beginFinishing()
+                        .settle(FinishCause.STORAGE_FAILED, kernel.clock().now());
+                SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
+                Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease());
+                Entry entry = state.propose(runId, OUTSIDE_TURNS,
+                        new EntryPayload.RunFinished(RunStatus.FAILED, FinishCause.STORAGE_FAILED,
+                                stopped.record().usage()));
+                if (holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
+                        new ExecutionStore.UpdateRun(stopped.record()), new ExecutionStore.UpdateProgress(""),
+                        new ExecutionStore.ReleaseExecutionRight()))) {
+                    state.confirm();
+                    RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED,
+                            FinishCause.STORAGE_FAILED, "", stopped.record().usage());
+                    signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
+                    signals.complete(outcome);
+                    kernel.relay(sessionId);
+                    return;
+                }
+            }
+        } catch (RuntimeException again) {
+            failure.addSuppressed(again);
+        }
+        signals.fail(failure);
+    }
+
+    /**
+     * 失败的提交其实已经在存储里落成终态：按落库的运行记录与最后一条结束条目补发事件并完成句柄。
+     *
+     * @param current 终态的运行记录
+     */
+    private void completeFromStore(RunRecord current) {
+        List<Entry> entries;
+        try {
+            entries = kernel.store().entries(sessionId, FIRST_SEQ);
+        } catch (RuntimeException exception) {
+            entries = List.of();
+        }
+        long seq = OUTSIDE_TURNS;
+        for (Entry entry : entries) {
+            if (entry.runId().equals(runId) && entry.payload() instanceof EntryPayload.RunFinished) {
+                seq = entry.seq();
+            }
+        }
+        RunOutcome outcome = new RunOutcome(runId, sessionId, current.status(), current.finishCause(),
+                lastAssistantText(entries), current.usage());
+        if (current.status() == RunStatus.CANCELLED) {
+            signals.publish(new AgentEvent.RunCancelled(sessionId, runId, outcome));
+        } else if (current.status() == RunStatus.COMPLETED) {
+            signals.publish(new AgentEvent.RunCompleted(sessionId, seq, runId, outcome));
+        } else {
+            signals.publish(new AgentEvent.RunFailed(sessionId, seq, runId, outcome));
+        }
+        signals.complete(outcome);
+        kernel.relay(sessionId);
     }
 
     /**

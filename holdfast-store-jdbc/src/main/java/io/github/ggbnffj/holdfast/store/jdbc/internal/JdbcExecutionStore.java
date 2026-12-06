@@ -18,6 +18,7 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.StorageException;
 import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
@@ -29,6 +30,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTransientException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
@@ -37,6 +39,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 执行存储的 JDBC 适配：会话、运行、条目与执行权落到关系数据库。
@@ -48,7 +51,8 @@ import java.util.Optional;
  *
  * 约束说明：
  * 只支持 MySQL 8 与 PostgreSQL；表前缀来自配置并经过严格校验，直接参与拼 SQL。
- * 所有 SQLException 都转成 IllegalStateException，调用方只需处理运行时异常。
+ * 连接获取与提交之前的瞬时错误按背压做有限重试；其余 SQLException 都转成 StorageException，
+ * 提交途中断连这种结果未知的情况同样如此，调用方只需处理一种运行时异常。
  *
  * @author liushuo
  * @date 2026/12/05
@@ -157,6 +161,21 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 回滚失败。 */
     private static final String ROLLBACK_FAILED = "回滚失败";
 
+    /** 瞬时错误的总尝试次数。 */
+    private static final int RETRY_ATTEMPTS = 3;
+
+    /** 第几次重试之前的等待基数，毫秒。 */
+    private static final long RETRY_BACKOFF_MILLIS = 20L;
+
+    /** MySQL 锁等待超时的错误码。 */
+    private static final int MYSQL_LOCK_WAIT_TIMEOUT = 1205;
+
+    /** MySQL 死锁的错误码。 */
+    private static final int MYSQL_DEADLOCK = 1213;
+
+    /** 等待重试时被中断。 */
+    private static final String RETRY_INTERRUPTED = "等待存储重试时被中断";
+
     /** 数据源。 */
     private final DataSource dataSource;
 
@@ -230,7 +249,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                         createdAt);
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(CREATE_SESSION_FAILED, exception);
+            throw new StorageException(CREATE_SESSION_FAILED, exception);
         }
     }
 
@@ -245,7 +264,23 @@ public final class JdbcExecutionStore implements ExecutionStore {
         }
         IdempotencyKey key = draft.requestId() == null
                 ? null : IdempotencyKey.of(draft.callerRef(), draft.requestId());
-        try (Connection connection = dataSource.getConnection()) {
+        return withTransientRetry(ADMIT_FAILED, () -> admitOnce(sessionId, draft, queueLimit, key));
+    }
+
+    /**
+     * 受理的一次事务尝试：锁住会话行后查重、裁定并写入。提交之前的瞬时错误回滚后重新抛出，交给外层重试；
+     * 已经发出提交之后的错误不再重试，按存储失败报告。
+     *
+     * @param sessionId  所属会话
+     * @param draft      受理内容
+     * @param queueLimit 每会话排队运行数上限
+     * @param key        幂等键，没有时为空
+     * @return 受理结论
+     * @throws SQLException 提交之前的瞬时错误
+     */
+    private AdmissionResult admitOnce(SessionId sessionId, RunDraft draft, int queueLimit, IdempotencyKey key)
+            throws SQLException {
+        try (Connection connection = openConnection()) {
             connection.setAutoCommit(false);
             try {
                 Boolean leaseActive = lockSessionLease(connection, sessionId);
@@ -271,22 +306,30 @@ public final class JdbcExecutionStore implements ExecutionStore {
                     return AdmissionResult.queueFull();
                 }
                 RunRecord created = insertRun(connection, sessionId, draft);
-                connection.commit();
+                try {
+                    connection.commit();
+                } catch (SQLException exception) {
+                    throw new StorageException(ADMIT_FAILED, exception);
+                }
                 return AdmissionResult.created(created, queued);
-            } catch (SQLException | RuntimeException exception) {
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                if (isDuplicateKey(exception) && key != null) {
+                    return resolveExisting(sessionId, draft, key);
+                }
+                throw exception;
+            } catch (RuntimeException exception) {
                 rollback(connection, exception);
                 if (exception instanceof IllegalArgumentException invalid) {
                     throw invalid;
                 }
-                if (exception instanceof SQLException sql && isDuplicateKey(sql) && key != null) {
-                    return resolveExisting(sessionId, draft, key);
+                if (exception instanceof StorageException storage) {
+                    throw storage;
                 }
                 throw new IllegalStateException(ADMIT_FAILED, exception);
             } finally {
                 restoreAutoCommit(connection);
             }
-        } catch (SQLException exception) {
-            throw new IllegalStateException(ADMIT_FAILED, exception);
         }
     }
 
@@ -300,7 +343,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         }
         String sql = "SELECT " + runColumns() + " FROM " + runTable
                 + " WHERE status = ? ORDER BY created_at, id LIMIT ?";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, RunStatus.QUEUED.name());
             statement.setInt(2, limit);
@@ -312,7 +355,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return queued;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+            throw new StorageException(READ_QUEUE_FAILED, exception);
         }
     }
 
@@ -327,7 +370,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         String sql = "SELECT id, active_run_id, lease_until FROM " + sessionTable
                 + " WHERE active_run_id IS NOT NULL AND lease_until IS NOT NULL AND lease_until < " + dialect.now()
                 + " ORDER BY lease_until LIMIT ?";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setInt(1, limit);
             try (ResultSet result = statement.executeQuery()) {
@@ -340,7 +383,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return expired;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_EXPIRED_FAILED, exception);
+            throw new StorageException(READ_EXPIRED_FAILED, exception);
         }
     }
 
@@ -350,7 +393,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     @Override
     public boolean entriesCompatible(SessionId sessionId) {
         String sql = "SELECT MAX(schema_version) FROM " + entryTable + " WHERE session_id = ?";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(sessionId));
             try (ResultSet result = statement.executeQuery()) {
@@ -361,7 +404,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return result.wasNull() || version <= ENTRY_SCHEMA_VERSION;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_ENTRY_SCHEMA_FAILED, exception);
+            throw new StorageException(READ_ENTRY_SCHEMA_FAILED, exception);
         }
     }
 
@@ -370,10 +413,10 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     @Override
     public Optional<RunRecord> findRun(IdempotencyKey key) {
-        try (Connection connection = dataSource.getConnection()) {
+        try (Connection connection = openConnection()) {
             return Optional.ofNullable(runByIdempotencyKey(connection, key));
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_RUN_FAILED, exception);
+            throw new StorageException(READ_RUN_FAILED, exception);
         }
     }
 
@@ -386,10 +429,10 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (run == null) {
             return 0;
         }
-        try (Connection connection = dataSource.getConnection()) {
+        try (Connection connection = openConnection()) {
             return queuedPosition(connection, run);
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+            throw new StorageException(READ_QUEUE_FAILED, exception);
         }
     }
 
@@ -400,7 +443,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public Optional<RunRecord> activeRun(SessionId sessionId) {
         String sql = "SELECT r.* FROM " + sessionTable + " s JOIN " + runTable + " r ON r.id = s.active_run_id"
                 + " WHERE s.id = ? AND s.lease_until >= " + dialect.now() + " AND r.status NOT IN (?, ?, ?)";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(sessionId));
             statement.setString(2, RunStatus.COMPLETED.name());
@@ -410,7 +453,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return result.next() ? Optional.of(run(result)) : Optional.empty();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_RUN_FAILED, exception);
+            throw new StorageException(READ_RUN_FAILED, exception);
         }
     }
 
@@ -433,7 +476,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setString(8, RunStatus.CANCELLED.name());
             return statement.executeUpdate() == 1;
         } catch (SQLException exception) {
-            throw new IllegalStateException(APPEND_INPUT_FAILED, exception);
+            throw new StorageException(APPEND_INPUT_FAILED, exception);
         }
     }
 
@@ -444,7 +487,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public List<RunInputRecord> unconsumedRunInputs(RunId runId) {
         String sql = "SELECT id, payload FROM " + runInputTable
                 + " WHERE run_id = ? AND consumed_at IS NULL ORDER BY id";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(runId));
             try (ResultSet result = statement.executeQuery()) {
@@ -455,7 +498,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return inputs;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_INPUT_FAILED, exception);
+            throw new StorageException(READ_INPUT_FAILED, exception);
         }
     }
 
@@ -620,7 +663,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
      * @return 受理结果
      */
     private AdmissionResult resolveExisting(SessionId sessionId, RunDraft draft, IdempotencyKey key) {
-        try (Connection connection = dataSource.getConnection()) {
+        try (Connection connection = openConnection()) {
             RunRecord existing = runByIdempotencyKey(connection, key);
             if (existing == null) {
                 throw new IllegalStateException(ADMIT_LOST);
@@ -630,7 +673,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             }
             return AdmissionResult.existing(existing, queuedPosition(connection, existing));
         } catch (SQLException exception) {
-            throw new IllegalStateException(ADMIT_FAILED, exception);
+            throw new StorageException(ADMIT_FAILED, exception);
         }
     }
 
@@ -659,19 +702,19 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 + dialect.addMicros() + " WHERE id = ? AND (lease_until IS NULL OR lease_until < " + dialect.now()
                 + ") AND NOT EXISTS (SELECT 1 FROM " + runTable + " WHERE session_id = ? AND status = ?"
                 + " AND id < ?)";
-        try (Connection connection = openForWrite();
-                PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, requiredId(runId));
-            statement.setString(2, token.value());
-            statement.setLong(3, micros(lease));
-            statement.setLong(4, requiredId(sessionId));
-            statement.setLong(5, requiredId(sessionId));
-            statement.setString(6, RunStatus.QUEUED.name());
-            statement.setLong(7, requiredId(runId));
-            return statement.executeUpdate() == 1;
-        } catch (SQLException exception) {
-            throw new IllegalStateException(ACQUIRE_FAILED, exception);
-        }
+        return withTransientRetry(ACQUIRE_FAILED, () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, requiredId(runId));
+                statement.setString(2, token.value());
+                statement.setLong(3, micros(lease));
+                statement.setLong(4, requiredId(sessionId));
+                statement.setLong(5, requiredId(sessionId));
+                statement.setString(6, RunStatus.QUEUED.name());
+                statement.setLong(7, requiredId(runId));
+                return statement.executeUpdate() == 1;
+            }
+        });
     }
 
     /**
@@ -687,20 +730,23 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
         String sql = "UPDATE " + sessionTable + " SET lease_until = " + dialect.addMicros()
                 + " WHERE id = ? AND active_run_id = ? AND owner_token = ?";
-        try (Connection connection = openForWrite();
-                PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setLong(1, micros(lease));
-            statement.setLong(2, requiredId(sessionId));
-            statement.setLong(3, requiredId(runId));
-            statement.setString(4, token.value());
-            return statement.executeUpdate() == 1;
-        } catch (SQLException exception) {
-            throw new IllegalStateException(RENEW_FAILED, exception);
-        }
+        return withTransientRetry(RENEW_FAILED, () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setLong(1, micros(lease));
+                statement.setLong(2, requiredId(sessionId));
+                statement.setLong(3, requiredId(runId));
+                statement.setString(4, token.value());
+                return statement.executeUpdate() == 1;
+            }
+        });
     }
 
     /**
      * 过闸提交：一个连接、一个事务，第一句是过闸并续租，然后按顺序应用写入。
+     *
+     * 连接获取与提交之前的瞬时错误（锁等待超时、死锁、连接暂不可用）按背压做有限重试，每次重试先回滚整个事务；
+     * 已经发出提交之后的错误不再重试，因为结果未知，按存储失败报告。非存储类的写入错误直接整批回滚。
      *
      * @param sessionId 会话标识
      * @param runId     提交者的运行
@@ -708,33 +754,49 @@ public final class JdbcExecutionStore implements ExecutionStore {
      * @param lease     续租的时长
      * @param writes    按顺序应用的写入
      * @return 过闸通过并全部写入时为 true
+     * @throws StorageException 存储错误，或提交结果未知
      */
     @Override
     public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
-        try (Connection connection = dataSource.getConnection()) {
-            connection.setAutoCommit(false);
-            try {
-                if (!renew(connection, sessionId, runId, token, lease)) {
-                    connection.rollback();
-                    return false;
-                }
-                for (Write write : writes) {
-                    if (!apply(connection, sessionId, runId, token, write)) {
+        for (int attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++) {
+            try (Connection connection = openConnection()) {
+                connection.setAutoCommit(false);
+                boolean committing = false;
+                try {
+                    if (!renew(connection, sessionId, runId, token, lease)) {
                         connection.rollback();
                         return false;
                     }
+                    for (Write write : writes) {
+                        if (!apply(connection, sessionId, runId, token, write)) {
+                            connection.rollback();
+                            return false;
+                        }
+                    }
+                    committing = true;
+                    connection.commit();
+                    return true;
+                } catch (SQLException exception) {
+                    rollback(connection, exception);
+                    if (!committing && transientError(exception) && attempt < RETRY_ATTEMPTS) {
+                        pause(attempt);
+                        continue;
+                    }
+                    throw new StorageException(COMMIT_FAILED, exception);
+                } catch (RuntimeException exception) {
+                    rollback(connection, exception);
+                    if (exception instanceof StorageException storage) {
+                        throw storage;
+                    }
+                    throw new IllegalStateException(COMMIT_FAILED, exception);
+                } finally {
+                    restoreAutoCommit(connection);
                 }
-                connection.commit();
-                return true;
-            } catch (SQLException | RuntimeException exception) {
-                rollback(connection, exception);
-                throw new IllegalStateException(COMMIT_FAILED, exception);
-            } finally {
-                restoreAutoCommit(connection);
+            } catch (SQLException exception) {
+                throw new StorageException(COMMIT_FAILED, exception);
             }
-        } catch (SQLException exception) {
-            throw new IllegalStateException(COMMIT_FAILED, exception);
         }
+        throw new StorageException(COMMIT_FAILED);
     }
 
     /**
@@ -750,14 +812,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (id == null) {
             return Optional.empty();
         }
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? Optional.of(session(result)) : Optional.empty();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_SESSION_FAILED, exception);
+            throw new StorageException(READ_SESSION_FAILED, exception);
         }
     }
 
@@ -774,14 +836,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (id == null) {
             return Optional.empty();
         }
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? Optional.of(run(result)) : Optional.empty();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_RUN_FAILED, exception);
+            throw new StorageException(READ_RUN_FAILED, exception);
         }
     }
 
@@ -798,14 +860,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (id == null) {
             return Optional.empty();
         }
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? Optional.ofNullable(result.getString("progress_text")) : Optional.empty();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_PROGRESS_FAILED, exception);
+            throw new StorageException(READ_PROGRESS_FAILED, exception);
         }
     }
 
@@ -823,7 +885,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (id == null) {
             return Optional.empty();
         }
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             statement.setString(2, RunStatus.QUEUED.name());
@@ -831,7 +893,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return result.next() ? Optional.of(run(result)) : Optional.empty();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+            throw new StorageException(READ_QUEUE_FAILED, exception);
         }
     }
 
@@ -846,17 +908,17 @@ public final class JdbcExecutionStore implements ExecutionStore {
         }
         String sql = "UPDATE " + runTable + " SET cancel_requested_at = ? WHERE id = ?"
                 + " AND cancel_requested_at IS NULL AND status NOT IN (?, ?, ?)";
-        try (Connection connection = openForWrite();
-                PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setObject(1, local(at));
-            statement.setLong(2, id);
-            statement.setString(3, RunStatus.COMPLETED.name());
-            statement.setString(4, RunStatus.FAILED.name());
-            statement.setString(5, RunStatus.CANCELLED.name());
-            return statement.executeUpdate() == 1;
-        } catch (SQLException exception) {
-            throw new IllegalStateException(REQUEST_CANCEL_FAILED, exception);
-        }
+        return withTransientRetry(REQUEST_CANCEL_FAILED, () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, local(at));
+                statement.setLong(2, id);
+                statement.setString(3, RunStatus.COMPLETED.name());
+                statement.setString(4, RunStatus.FAILED.name());
+                statement.setString(5, RunStatus.CANCELLED.name());
+                return statement.executeUpdate() == 1;
+            }
+        });
     }
 
     /**
@@ -869,14 +931,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
             return false;
         }
         String sql = "SELECT 1 FROM " + runTable + " WHERE id = ? AND cancel_requested_at IS NOT NULL";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next();
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_CANCEL_FAILED, exception);
+            throw new StorageException(READ_CANCEL_FAILED, exception);
         }
     }
 
@@ -890,7 +952,20 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (id == null) {
             return false;
         }
-        try (Connection connection = dataSource.getConnection()) {
+        return withTransientRetry(CANCEL_QUEUED_FAILED, () -> cancelQueuedOnce(id, finishedAt));
+    }
+
+    /**
+     * 取消排队运行的一次事务尝试。提交之前的瞬时错误回滚后重新抛出，交给外层重试；
+     * 已经发出提交之后的错误不再重试，按存储失败报告。
+     *
+     * @param id         运行主键
+     * @param finishedAt 结束时刻
+     * @return 本次调用把运行推进到已取消时为 true
+     * @throws SQLException 提交之前的瞬时错误
+     */
+    private boolean cancelQueuedOnce(long id, Instant finishedAt) throws SQLException {
+        try (Connection connection = openConnection()) {
             connection.setAutoCommit(false);
             try {
                 Long sessionId = queuedSessionForUpdate(connection, id);
@@ -914,16 +989,24 @@ public final class JdbcExecutionStore implements ExecutionStore {
                         return false;
                     }
                 }
-                connection.commit();
+                try {
+                    connection.commit();
+                } catch (SQLException exception) {
+                    throw new StorageException(CANCEL_QUEUED_FAILED, exception);
+                }
                 return true;
-            } catch (SQLException | RuntimeException exception) {
+            } catch (SQLException exception) {
                 rollback(connection, exception);
+                throw exception;
+            } catch (RuntimeException exception) {
+                rollback(connection, exception);
+                if (exception instanceof StorageException storage) {
+                    throw storage;
+                }
                 throw new IllegalStateException(CANCEL_QUEUED_FAILED, exception);
             } finally {
                 restoreAutoCommit(connection);
             }
-        } catch (SQLException exception) {
-            throw new IllegalStateException(CANCEL_QUEUED_FAILED, exception);
         }
     }
 
@@ -984,7 +1067,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public List<Entry> entries(SessionId sessionId, long afterSeq) {
         String sql = "SELECT session_id, run_id, seq, turn_no, type, payload FROM " + entryTable
                 + " WHERE session_id = ? AND seq > ? ORDER BY seq";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(sessionId));
             statement.setLong(2, afterSeq);
@@ -996,7 +1079,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return entries;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_ENTRIES_FAILED, exception);
+            throw new StorageException(READ_ENTRIES_FAILED, exception);
         }
     }
 
@@ -1010,7 +1093,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     public List<ToolLedgerRecord> toolCalls(RunId runId) {
         String sql = "SELECT call_id, tool_name, risk_level, replay_safe, status, duration_ms FROM " + toolCallTable
                 + " WHERE run_id = ? ORDER BY id";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(runId));
             try (ResultSet result = statement.executeQuery()) {
@@ -1021,7 +1104,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return records;
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_TOOL_CALLS_FAILED, exception);
+            throw new StorageException(READ_TOOL_CALLS_FAILED, exception);
         }
     }
 
@@ -1043,7 +1126,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             if (dialect.duplicateKey(exception)) {
                 return false;
             }
-            throw new IllegalStateException(SAVE_CONFIG_FAILED, exception);
+            throw new StorageException(SAVE_CONFIG_FAILED, exception);
         }
     }
 
@@ -1053,7 +1136,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     @Override
     public Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash) {
         String sql = "SELECT snapshot FROM " + configTable + " WHERE config_hash = ?";
-        try (Connection connection = dataSource.getConnection();
+        try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, hash.value());
             try (ResultSet result = statement.executeQuery()) {
@@ -1067,7 +1150,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return Optional.of(snapshot);
             }
         } catch (SQLException exception) {
-            throw new IllegalStateException(READ_CONFIG_FAILED, exception);
+            throw new StorageException(READ_CONFIG_FAILED, exception);
         }
     }
 
@@ -1202,7 +1285,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setInt(8, duration(record.durationMillis()));
             statement.executeUpdate();
         } catch (SQLException exception) {
-            throw new IllegalStateException(APPEND_TOOL_CALL_FAILED, exception);
+            throw new StorageException(APPEND_TOOL_CALL_FAILED, exception);
         }
     }
 
@@ -1433,9 +1516,104 @@ public final class JdbcExecutionStore implements ExecutionStore {
      * @throws SQLException 建连或设置失败
      */
     private Connection openForWrite() throws SQLException {
-        Connection connection = dataSource.getConnection();
+        Connection connection = openConnection();
         connection.setAutoCommit(true);
         return connection;
+    }
+
+    /**
+     * 取一条连接：连接获取超时或连接池暂时耗尽时按背压做有限重试，仍失败才把异常交给调用方升级为存储失败。
+     * 连接池耗尽时每个调用各等一小段再试，不会让正在提交的运行在同一时刻集体停手。
+     *
+     * @return 连接
+     * @throws SQLException 重试之后仍然取不到连接
+     */
+    private Connection openConnection() throws SQLException {
+        SQLException last = null;
+        for (int attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++) {
+            try {
+                return dataSource.getConnection();
+            } catch (SQLException exception) {
+                last = exception;
+                if (!transientError(exception) || attempt == RETRY_ATTEMPTS) {
+                    throw exception;
+                }
+                pause(attempt);
+            }
+        }
+        throw last;
+    }
+
+    /**
+     * 判断一个错误是不是可以按背压重试的瞬时错误：连接暂不可用、锁等待超时、死锁或序列化冲突。
+     *
+     * @param exception SQL 异常
+     * @return 可以重试时为 true
+     */
+    private static boolean transientError(SQLException exception) {
+        if (exception instanceof SQLTransientException) {
+            return true;
+        }
+        String state = exception.getSQLState();
+        if (state != null && (state.startsWith("08") || state.startsWith("40") || "55P03".equals(state))) {
+            return true;
+        }
+        return exception.getErrorCode() == MYSQL_LOCK_WAIT_TIMEOUT
+                || exception.getErrorCode() == MYSQL_DEADLOCK;
+    }
+
+    /**
+     * 第 n 次重试之前等待一小段时间，给连接池或持锁方腾出空间；加入抖动，避免所有调用方在同一刻集体重试。
+     *
+     * @param attempt 第几次尝试
+     */
+    private static void pause(int attempt) {
+        try {
+            long base = RETRY_BACKOFF_MILLIS * attempt;
+            Thread.sleep(base + ThreadLocalRandom.current().nextLong(RETRY_BACKOFF_MILLIS));
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new StorageException(RETRY_INTERRUPTED, exception);
+        }
+    }
+
+    /**
+     * 执行一段可能抛出瞬时 SQL 错误的操作，按背压做有限重试；重试用尽或非瞬时错误时升级为存储失败。
+     *
+     * @param failureMessage 存储失败的说明
+     * @param call           操作
+     * @param <T>            返回类型
+     * @return 操作结果
+     * @throws StorageException 存储错误
+     */
+    private <T> T withTransientRetry(String failureMessage, SqlCall<T> call) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return call.run();
+            } catch (SQLException exception) {
+                if (!transientError(exception) || attempt == RETRY_ATTEMPTS) {
+                    throw new StorageException(failureMessage, exception);
+                }
+                pause(attempt);
+            }
+        }
+    }
+
+    /**
+     * 一段可能抛出 SQL 异常的操作。
+     *
+     * @param <T> 返回类型
+     */
+    @FunctionalInterface
+    private interface SqlCall<T> {
+
+        /**
+         * 执行操作。
+         *
+         * @return 操作结果
+         * @throws SQLException 执行失败
+         */
+        T run() throws SQLException;
     }
 
     /**
