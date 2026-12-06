@@ -468,6 +468,40 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
+    void shouldListOnlyLeasesThatHaveExpired() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+
+        assertThat(store().expiredLeases(QUEUE_LIMIT)).as("租约还在有效期内").isEmpty();
+        elapse(LEASE.minus(TEN_SECONDS));
+        assertThat(store().expiredLeases(QUEUE_LIMIT)).isEmpty();
+
+        elapse(TEN_SECONDS.plusSeconds(1L));
+        assertThat(store().expiredLeases(QUEUE_LIMIT)).singleElement().satisfies(expired -> {
+            assertThat(expired.sessionId()).isEqualTo(session.sessionId());
+            assertThat(expired.runId()).isEqualTo(run.runId());
+        });
+
+        assertThat(store().acquire(session.sessionId(), run.runId(), HolderToken.issue(), LEASE)).isTrue();
+        assertThat(store().expiredLeases(QUEUE_LIMIT)).as("被接管之后不再出现在过期列表里").isEmpty();
+        assertThatThrownBy(() -> store().expiredLeases(0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void shouldReportWrittenEntriesAsMigratable() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new AppendEntry(entry(session.sessionId(), run.runId(), FIRST_SEQ))));
+
+        assertThat(store().entriesCompatible(session.sessionId())).isTrue();
+    }
+
+    @Test
     void shouldRejectAForeignTokenAndWriteNothing() {
         SessionRecord session = newSession();
         RunRecord run = admit(session.sessionId());

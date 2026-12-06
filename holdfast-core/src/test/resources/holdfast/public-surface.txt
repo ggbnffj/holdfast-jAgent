@@ -88,7 +88,8 @@ property holdfast.session.when-busy
 property holdfast.lease.ttl
 property holdfast.lease.heartbeat
 
-# 巡检周期：排队运行兜底推进，默认 1 秒，0 表示不巡检。
+# 自动接管：默认开启；巡检周期默认 1 秒，0 表示不巡检。巡检同时推进排队运行与租约过期的运行。
+property holdfast.recovery.enabled
 property holdfast.recovery.scan-interval
 
 # 取消之后等待在途工具退出的宽限时间：默认 5 秒，0 表示不等待。
@@ -105,6 +106,7 @@ class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created
 entry run.started
+entry run.resumed
 entry message.user
 entry message.assistant
 entry tool.call

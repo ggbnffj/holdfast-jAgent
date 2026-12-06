@@ -17,7 +17,7 @@ import java.util.logging.Logger;
  * @author liushuo
  * @date 2026/12/05
  */
-final class DriverManagerDataSource implements DataSource {
+public final class DriverManagerDataSource implements DataSource {
 
     /** 数据库地址。 */
     private final String url;
@@ -35,7 +35,7 @@ final class DriverManagerDataSource implements DataSource {
      * @param user     用户名
      * @param password 密码
      */
-    DriverManagerDataSource(String url, String user, String password) {
+    public DriverManagerDataSource(String url, String user, String password) {
         this.url = url;
         this.user = user;
         this.password = password;

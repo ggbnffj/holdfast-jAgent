@@ -83,6 +83,22 @@ public final class FenceRejectingStore implements ExecutionStore {
      * 原样转给被包装的存储。接口说明见执行存储端口。
      */
     @Override
+    public List<ExecutionStore.ExpiredLease> expiredLeases(int limit) {
+        return delegate.expiredLeases(limit);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean entriesCompatible(SessionId sessionId) {
+        return delegate.entriesCompatible(sessionId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
     public Optional<RunRecord> findRun(IdempotencyKey key) {
         return delegate.findRun(key);
     }

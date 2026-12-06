@@ -97,6 +97,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 读排队运行失败。 */
     private static final String READ_QUEUE_FAILED = "读取排队中的运行失败";
 
+    /** 读取过期租约失败。 */
+    private static final String READ_EXPIRED_FAILED = "读取过期租约失败";
+
+    /** 读取条目结构版本失败。 */
+    private static final String READ_ENTRY_SCHEMA_FAILED = "读取条目结构版本失败";
+
     /** 取执行权失败。 */
     private static final String ACQUIRE_FAILED = "获取执行权失败";
 
@@ -307,6 +313,55 @@ public final class JdbcExecutionStore implements ExecutionStore {
             }
         } catch (SQLException exception) {
             throw new IllegalStateException(READ_QUEUE_FAILED, exception);
+        }
+    }
+
+    /**
+     * 取租约已经过期的会话，按到期时间升序。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ExpiredLease> expiredLeases(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT id, active_run_id, lease_until FROM " + sessionTable
+                + " WHERE active_run_id IS NOT NULL AND lease_until IS NOT NULL AND lease_until < " + dialect.now()
+                + " ORDER BY lease_until LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<ExpiredLease> expired = new ArrayList<>(limit);
+                while (result.next()) {
+                    expired.add(new ExpiredLease(new SessionId(Long.toString(result.getLong("id"))),
+                            new RunId(Long.toString(result.getLong("active_run_id"))),
+                            instant(result, "lease_until")));
+                }
+                return expired;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_EXPIRED_FAILED, exception);
+        }
+    }
+
+    /**
+     * 会话里全部条目的结构版本都不高于当前适配器支持的版本时返回 true。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean entriesCompatible(SessionId sessionId) {
+        String sql = "SELECT MAX(schema_version) FROM " + entryTable + " WHERE session_id = ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return true;
+                }
+                int version = result.getInt(1);
+                return result.wasNull() || version <= ENTRY_SCHEMA_VERSION;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_ENTRY_SCHEMA_FAILED, exception);
         }
     }
 
@@ -1358,6 +1413,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         return switch (type) {
             case SESSION_CREATED -> EntryPayload.SessionCreated.class;
             case RUN_STARTED -> EntryPayload.RunStarted.class;
+            case RUN_RESUMED -> EntryPayload.RunResumed.class;
             case MESSAGE_USER -> EntryPayload.UserMessage.class;
             case MESSAGE_ASSISTANT -> EntryPayload.AssistantMessage.class;
             case TOOL_CALL -> EntryPayload.ToolCallRequest.class;

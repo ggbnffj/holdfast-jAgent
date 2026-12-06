@@ -12,9 +12,11 @@ import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.ContextCompactor;
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelStreamObserver;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
+import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.internal.state.Run;
 import io.github.ggbnffj.holdfast.internal.state.SessionState;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
@@ -34,12 +36,14 @@ import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
+import io.github.ggbnffj.holdfast.port.Usage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -122,6 +126,9 @@ final class RunAttempt {
 
     /** 压缩失败时记录的说明。 */
     private static final String COMPACTION_FAILED = "压缩失败，本次请求不发出，运行以调用失败结束";
+
+    /** 恢复失败时记录的说明。 */
+    private static final String RECOVERY_FAILED_LOG = "恢复失败，运行以恢复失败结束：{}";
 
     /** 上下文窗口里为下一回合预留空间的比例分母。 */
     private static final int RESERVE_DIVISOR = 4;
@@ -221,13 +228,241 @@ final class RunAttempt {
                 signals.fail(new IllegalStateException(RUN_CHANGED));
                 return;
             }
-            run(current, token);
+            List<Entry> stored = kernel.store().entries(sessionId, FIRST_SEQ);
+            if (hasRunStarted(stored)) {
+                recover(current, token, stored);
+            } else {
+                run(current, token, stored);
+            }
         } catch (RuntimeException exception) {
             LOGGER.error(ATTEMPT_CRASHED, exception);
             signals.fail(exception);
         } finally {
             kernel.heartbeat().release(runId);
         }
+    }
+
+    /**
+     * 接管一次已经过期的执行权：取得令牌由内核完成之后从这里进入。先登记心跳，再按运行状态决定直接结束还是重建续跑。
+     * 没有接手（运行已结束、已换人或实例正在停机）时主动释放执行权，让巡检下一轮再试。
+     *
+     * @param token 内核抢到的持有者令牌
+     */
+    void takeover(HolderToken token) {
+        kernel.heartbeat().hold(runId, sessionId, token, this::leaseLost);
+        boolean handedOff = false;
+        try {
+            handedOff = takeoverAcquired(token);
+        } catch (RuntimeException exception) {
+            LOGGER.error(ATTEMPT_CRASHED, exception);
+            signals.fail(exception);
+        } finally {
+            kernel.heartbeat().release(runId);
+            if (!handedOff) {
+                release(token);
+            }
+        }
+    }
+
+    /**
+     * 取得令牌之后复核运行状态：收尾中直接走结束路径，运行中或恢复中重建续跑，其余情况交还执行权。
+     *
+     * @param token 持有者令牌
+     * @return 已经结算或已经失去执行权时为 true，仍需要调用方释放时为 false
+     */
+    private boolean takeoverAcquired(HolderToken token) {
+        if (kernel.shuttingDown()) {
+            return false;
+        }
+        RunRecord current = kernel.store().run(runId).orElse(null);
+        if (current == null || current.status().terminal()) {
+            return false;
+        }
+        if (current.status() == RunStatus.FINISHING) {
+            finishFinishingCrash(current, token);
+            return true;
+        }
+        if (current.status() != RunStatus.RUNNING && current.status() != RunStatus.RECOVERING) {
+            return false;
+        }
+        recover(current, token, kernel.store().entries(sessionId, FIRST_SEQ));
+        return true;
+    }
+
+    /**
+     * 从存储重建并续跑：先流转到恢复中，再核对配置快照、工具参数结构与条目结构版本；
+     * 把已落库的半截回答写成中止条目，追加运行续跑条目并进入运行中，然后从已落库的回合之后继续主循环。
+     *
+     * @param current 恢复前的运行记录
+     * @param token   持有者令牌
+     * @param stored  会话里已经落库的条目
+     */
+    private void recover(RunRecord current, HolderToken token, List<Entry> stored) {
+        Run recovering = Run.restore(current).beginRecovery();
+        SessionState state = SessionState.load(sessionId, stored);
+        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
+                reason -> cancellation.cancel(reason, kernel.clock().now()));
+        if (!holder.commit(List.of(new ExecutionStore.UpdateRun(recovering.record())))) {
+            lost();
+            return;
+        }
+        ConfigSnapshot snapshot = kernel.store().configSnapshot(current.configHash()).orElse(null);
+        if (snapshot == null) {
+            failRecovery(recovering, state, holder, "配置快照取不回：" + current.configHash().value());
+            return;
+        }
+        AgentDefinition definition;
+        Map<String, String> schemaHashes;
+        try {
+            definition = ConfigSnapshots.definition(snapshot);
+            kernel.model(definition.modelChannel());
+            schemaHashes = ConfigSnapshots.snapshot(definition, kernel.toolSpecs(definition)).toolSchemaHashes();
+        } catch (RuntimeException exception) {
+            failRecovery(recovering, state, holder, String.valueOf(exception.getMessage()));
+            return;
+        }
+        if (!schemaHashes.equals(snapshot.toolSchemaHashes())) {
+            failRecovery(recovering, state, holder, "工具参数结构已经变化");
+            return;
+        }
+        if (!kernel.store().entriesCompatible(sessionId)) {
+            failRecovery(recovering, state, holder, "条目结构版本不可迁移");
+            return;
+        }
+        if (hasOpenToolCalls()) {
+            failRecovery(recovering, state, holder, "台账里还有未结的调用");
+            return;
+        }
+
+        int turnNo = current.turnCount() + 1;
+        String partial = kernel.store().progress(runId).orElse("");
+        if (!partial.isEmpty()) {
+            Entry aborted = state.propose(runId, turnNo, new EntryPayload.AssistantMessage(partial, Usage.NONE,
+                    FinishReason.ABORTED));
+            if (!holder.commit(List.of(new ExecutionStore.AppendEntry(aborted),
+                    new ExecutionStore.UpdateProgress("")))) {
+                lost();
+                return;
+            }
+            state.confirm();
+        }
+        Run running = recovering.resume();
+        Entry resumed = state.propose(runId, OUTSIDE_TURNS, new EntryPayload.RunResumed());
+        if (!holder.commit(List.of(new ExecutionStore.AppendEntry(resumed),
+                new ExecutionStore.UpdateRun(running.record())))) {
+            lost();
+            return;
+        }
+        state.confirm();
+        signals.publish(new AgentEvent.RunResuming(sessionId, resumed.seq(), runId));
+
+        int contextWindow = kernel.contextWindow(definition.modelChannel());
+        ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow));
+        RunBudget budget = RunBudget.restore(running.record(), definition, state.entries());
+        loop(running, state, holder, definition, assembler, budget, turnNo, false);
+    }
+
+    /**
+     * 收尾中崩溃的运行不再续跑：取消请求还在就以已取消结束，否则以恢复失败结束。结果已定，直接走结束路径。
+     *
+     * @param current 收尾中的运行记录
+     * @param token   持有者令牌
+     */
+    private void finishFinishingCrash(RunRecord current, HolderToken token) {
+        boolean cancelled = kernel.store().cancelRequested(runId);
+        FinishCause cause = cancelled ? FinishCause.CANCELLED : FinishCause.RECOVERY_FAILED;
+        Run finished = Run.restore(current).settle(cause, kernel.clock().now());
+        SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
+        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
+                reason -> cancellation.cancel(reason, kernel.clock().now()));
+        Entry entry = state.propose(runId, OUTSIDE_TURNS,
+                new EntryPayload.RunFinished(finished.record().status(), cause, finished.record().usage()));
+        if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
+                new ExecutionStore.UpdateRun(finished.record()), new ExecutionStore.UpdateProgress(""),
+                new ExecutionStore.ReleaseExecutionRight()))) {
+            lost();
+            return;
+        }
+        state.confirm();
+        RunOutcome outcome = new RunOutcome(runId, sessionId, finished.record().status(), cause,
+                cancelled ? lastAssistantText(state.entries()) : "", finished.record().usage());
+        if (cancelled) {
+            signals.publish(new AgentEvent.RunCancelled(sessionId, runId, outcome));
+        } else {
+            signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
+        }
+        signals.complete(outcome);
+        kernel.releaseRun(runId);
+        kernel.relay(sessionId);
+    }
+
+    /**
+     * 恢复失败：把恢复中的运行直接推进到失败终态，写结束条目并释放执行权。不猜测、不续跑。
+     *
+     * @param recovering 恢复中的运行
+     * @param state      会话状态
+     * @param holder     持有者
+     * @param detail     失败原因
+     */
+    private void failRecovery(Run recovering, SessionState state, Holder holder, String detail) {
+        LOGGER.warn(RECOVERY_FAILED_LOG, detail);
+        Run failed = recovering.recoveryFailed(kernel.clock().now());
+        Entry entry = state.propose(runId, OUTSIDE_TURNS,
+                new EntryPayload.RunFinished(RunStatus.FAILED, FinishCause.RECOVERY_FAILED, failed.record().usage()));
+        if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
+                new ExecutionStore.UpdateRun(failed.record()), new ExecutionStore.UpdateProgress(""),
+                new ExecutionStore.ReleaseExecutionRight()))) {
+            lost();
+            return;
+        }
+        state.confirm();
+        RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED, FinishCause.RECOVERY_FAILED, "",
+                failed.record().usage());
+        signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
+        signals.complete(outcome);
+        kernel.releaseRun(runId);
+        kernel.relay(sessionId);
+    }
+
+    /**
+     * 这批条目里有没有本次运行的开始条目。有就说明它不是全新受理，接管者应当重建续跑而不是再写一次开场。
+     *
+     * @param stored 已落库的条目
+     * @return 已经写过运行开始条目时为 true
+     */
+    private boolean hasRunStarted(List<Entry> stored) {
+        return stored.stream().anyMatch(entry -> entry.runId().equals(runId)
+                && entry.payload() instanceof EntryPayload.RunStarted);
+    }
+
+    /**
+     * 台账里是否有还没结束的调用。恢复规则在下一票实现，本票遇到时按恢复失败处理，不猜测是否已经执行。
+     *
+     * @return 有待派发或派发中的调用时为 true
+     */
+    private boolean hasOpenToolCalls() {
+        for (ToolLedgerRecord record : kernel.store().toolCalls(runId)) {
+            if (record.status() == ToolLedgerStatus.PENDING || record.status() == ToolLedgerStatus.DISPATCHING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 从条目里找本次运行最后一条助手回复的文本，供收尾中崩溃后的已取消结果使用。
+     *
+     * @param stored 已落库的条目
+     * @return 最后一条助手回复的文本，没有时为空串
+     */
+    private String lastAssistantText(List<Entry> stored) {
+        String text = "";
+        for (Entry entry : stored) {
+            if (entry.runId().equals(runId) && entry.payload() instanceof EntryPayload.AssistantMessage message) {
+                text = message.text();
+            }
+        }
+        return text;
     }
 
     /**
@@ -244,15 +479,14 @@ final class RunAttempt {
      *
      * @param queued 获权后复核到的排队中的运行记录
      * @param token  获取执行权时写入的令牌
+     * @param stored 获权时读到的条目
      */
-    private void run(RunRecord queued, HolderToken token) {
+    private void run(RunRecord queued, HolderToken token, List<Entry> stored) {
         Run run = Run.acquire(queued);
-        SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
+        SessionState state = SessionState.load(sessionId, stored);
         AgentDefinition definition = kernel.definition(queued.configHash());
         int contextWindow = kernel.contextWindow(definition.modelChannel());
         ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow));
-        int triggerTokens = contextWindow - Math.max(MIN_BUDGET_TOKENS, contextWindow / RESERVE_DIVISOR);
-        int retentionTokens = Math.max(MIN_BUDGET_TOKENS, triggerTokens / RETENTION_DIVISOR);
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
         RunBudget budget = RunBudget.restore(queued, definition, state.entries());
@@ -274,8 +508,27 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.RunStarted(sessionId, started.seq(), runId));
 
-        int turnNo = FIRST_TURN;
-        boolean rejectedWrite = false;
+        loop(run, state, holder, definition, assembler, budget, FIRST_TURN, false);
+    }
+
+    /**
+     * 运行主循环：从给定的回合序号开始，每一回合调用一次模型，必要时执行工具，直到收尾或停在安全点。
+     * 新运行从第一回合开始，接管的运行从已落库的回合数之后继续。
+     *
+     * @param run             运行中的运行
+     * @param state           会话状态
+     * @param holder          持有者
+     * @param definition      运行钉住的智能体定义
+     * @param assembler       装配器
+     * @param budget          预算记账
+     * @param turnNo          下一个回合的序号
+     * @param rejectedWrite   上一个工具回合是否有写调用被拒绝
+     */
+    private void loop(Run run, SessionState state, Holder holder, AgentDefinition definition,
+            ModelInputAssembler assembler, RunBudget budget, int turnNo, boolean rejectedWrite) {
+        int contextWindow = kernel.contextWindow(definition.modelChannel());
+        int triggerTokens = contextWindow - Math.max(MIN_BUDGET_TOKENS, contextWindow / RESERVE_DIVISOR);
+        int retentionTokens = Math.max(MIN_BUDGET_TOKENS, triggerTokens / RETENTION_DIVISOR);
         boolean overflowRetried = false;
         while (true) {
             if (rightLost()) {

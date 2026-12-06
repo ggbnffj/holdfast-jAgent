@@ -24,5 +24,8 @@ public enum FinishReason {
     TOOL_CALLS,
 
     /** 适配器无法识别供应商的结束原因。 */
-    UNKNOWN
+    UNKNOWN,
+
+    /** 模型请求被崩溃打断，只留下已经生成的部分。 */
+    ABORTED
 }

@@ -31,7 +31,7 @@ class StoreWritePathTest {
     private static final Set<String> OPERATIONS_WITHOUT_TOKEN = Set.of("createSession", "admitRun", "acquire",
             "requestCancel", "cancelRequested", "cancelQueued", "session", "run", "findRun", "progress",
             "nextQueuedRun", "queuedRuns", "queuedPosition", "activeRun", "appendRunInput", "unconsumedRunInputs",
-            "entries", "toolCalls", "saveConfigSnapshot", "configSnapshot");
+            "expiredLeases", "entriesCompatible", "entries", "toolCalls", "saveConfigSnapshot", "configSnapshot");
 
     /** 内存适配器在端口之外仅有的公开方法：两个只读探针。 */
     private static final Set<String> ADAPTER_EXTRAS = Set.of("executionRightHeld", "configSaves");

@@ -22,6 +22,7 @@ import io.github.ggbnffj.holdfast.port.Usage;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -367,6 +368,38 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             return queued;
         }
+    }
+
+    /**
+     * 取租约已经过期的会话，按到期时间升序。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ExecutionStore.ExpiredLease> expiredLeases(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            Instant now = clock.now();
+            List<ExecutionStore.ExpiredLease> expired = new ArrayList<>();
+            for (Map.Entry<SessionId, SessionRow> entry : state.sessions.entrySet()) {
+                SessionRow row = entry.getValue();
+                if (row.activeRun() != null && row.token() != null && row.leaseUntil() != null
+                        && !row.leaseUntil().isAfter(now)) {
+                    expired.add(new ExecutionStore.ExpiredLease(entry.getKey(), row.activeRun(),
+                            row.leaseUntil()));
+                }
+            }
+            expired.sort(Comparator.comparing(ExecutionStore.ExpiredLease::leaseUntil));
+            return expired.size() <= limit ? List.copyOf(expired) : List.copyOf(expired.subList(0, limit));
+        }
+    }
+
+    /**
+     * 内存适配器写入的条目都是当前结构版本，所以总是可迁移。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean entriesCompatible(SessionId sessionId) {
+        return true;
     }
 
     /**

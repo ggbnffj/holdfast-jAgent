@@ -56,6 +56,23 @@ public interface ExecutionStore {
     List<RunRecord> queuedRuns(int limit);
 
     /**
+     * 取租约已经过期的会话，按租约到期时间升序，最多 limit 条。接管巡检用它发现失去持有者的运行。
+     * 过期比较用存储自己的时钟。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 租约已过期且还指着某个运行的会话
+     */
+    List<ExpiredLease> expiredLeases(int limit);
+
+    /**
+     * 会话里全部条目的结构版本都能被当前适配器读取时返回 true。接管前的版本兼容检查用它。
+     *
+     * @param sessionId 会话标识
+     * @return 条目结构版本可迁移时为 true
+     */
+    boolean entriesCompatible(SessionId sessionId);
+
+    /**
      * 按幂等键读已经受理的运行。一次性运行没有固定会话，重试时先用它找回原来的运行，避免再建私有会话。
      *
      * @param key 幂等键
@@ -226,6 +243,25 @@ public interface ExecutionStore {
      * @return 配置快照，没有时为空
      */
     Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash);
+
+    /**
+     * 一条已经过期的执行权：哪个会话、当时握着的运行、租约在什么时候到期。
+     *
+     * @param sessionId  会话标识
+     * @param runId      过期时握有执行权的运行
+     * @param leaseUntil 租约到期时间
+     */
+    record ExpiredLease(SessionId sessionId, RunId runId, Instant leaseUntil) {
+
+        /**
+         * 校验三个组成部分存在。
+         */
+        public ExpiredLease {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(leaseUntil, "租约到期时间不能为空");
+        }
+    }
 
     /**
      * 受理内容：写入运行记录之前的字段。

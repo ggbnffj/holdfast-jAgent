@@ -18,6 +18,9 @@ public enum EntryType {
     /** 运行开始，记录运行钉住的配置快照。 */
     RUN_STARTED("run.started"),
 
+    /** 运行被新的持有者接管续跑。 */
+    RUN_RESUMED("run.resumed"),
+
     /** 用户输入。 */
     MESSAGE_USER("message.user"),
 

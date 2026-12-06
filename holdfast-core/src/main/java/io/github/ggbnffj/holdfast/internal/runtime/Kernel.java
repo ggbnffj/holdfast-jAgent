@@ -27,6 +27,7 @@ import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
@@ -221,6 +222,9 @@ final class Kernel implements AgentClient {
     /** 排队巡检出错时记录的说明。 */
     private static final String SWEEP_FAILED = "排队巡检出错，下一轮重试";
 
+    /** 接管尝试出错时记录的说明。 */
+    private static final String TAKEOVER_FAILED = "接管尝试出错，下一轮重试";
+
     /** 要打开的会话引用了没有注册的智能体。 */
     private static final String AGENT_UNKNOWN = "没有注册这个智能体：";
 
@@ -272,6 +276,9 @@ final class Kernel implements AgentClient {
     /** 是否已经进入优雅停机。 */
     private final AtomicBoolean shuttingDown = new AtomicBoolean();
 
+    /** 是否自动接管租约过期的运行。 */
+    private final boolean recoveryEnabled;
+
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
@@ -307,7 +314,8 @@ final class Kernel implements AgentClient {
      * @param telemetry 运行遥测
      * @param admissionPolicy 受理权限策略
      * @param queueLimit 每会话排队运行数上限
-     * @param scanInterval 排队巡检周期，零表示不巡检
+     * @param scanInterval 巡检周期，零表示不巡检
+     * @param recoveryEnabled 是否自动接管租约过期的运行
      * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
      * @param contextWindows 模型渠道到上下文窗口的映射
@@ -315,8 +323,8 @@ final class Kernel implements AgentClient {
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
             Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
-            AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, ToolCatalog tools,
-            Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
+            AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
+            ToolCatalog tools, Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
             Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
@@ -327,6 +335,7 @@ final class Kernel implements AgentClient {
         this.telemetry = telemetry;
         this.admissionPolicy = admissionPolicy;
         this.queueLimit = queueLimit;
+        this.recoveryEnabled = recoveryEnabled;
         this.tools = tools;
         this.channels = channels;
         this.contextWindows = contextWindows;
@@ -635,8 +644,8 @@ final class Kernel implements AgentClient {
     }
 
     /**
-     * 排队巡检：取一批排队中的运行交给执行器尝试推进。取不到并发许可或已经被本实例持有都留在存储里，
-     * 下一轮再试。释放方的接力是主路径，这里是兜底。
+     * 巡检：取一批排队中的运行交给执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占。
+     * 取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
         if (shuttingDown.get()) {
@@ -645,6 +654,11 @@ final class Kernel implements AgentClient {
         try {
             for (RunRecord queued : store.queuedRuns(runs.capacity())) {
                 runs.execute(queued.runId(), () -> attempt(queued.runId()));
+            }
+            if (recoveryEnabled) {
+                for (ExecutionStore.ExpiredLease expired : store.expiredLeases(runs.capacity())) {
+                    runs.execute(expired.runId(), () -> takeover(expired.runId()));
+                }
             }
         } catch (RuntimeException exception) {
             LOGGER.error(SWEEP_FAILED, exception);
@@ -779,6 +793,48 @@ final class Kernel implements AgentClient {
                 runs.release(runId);
             }
         }
+    }
+
+    /**
+     * 尝试接管一个租约过期的会话：用与正常获取相同的一条条件更新抢占，抢到之后交给运行尝试重建续跑。
+     * 影响行数为 0 说明别的实例已经抢到，直接放弃；无论结果如何都归还本次任务占用的并发许可。
+     *
+     * @param runId 过期时握有执行权的运行
+     */
+    private void takeover(RunId runId) {
+        RunAttempt attempt = null;
+        try {
+            if (shuttingDown.get()) {
+                return;
+            }
+            RunRecord record = store.run(runId).orElse(null);
+            if (record == null || record.status().terminal()) {
+                return;
+            }
+            HolderToken token = HolderToken.issue();
+            if (!store.acquire(record.sessionId(), runId, token, lease)) {
+                return;
+            }
+            attempt = new RunAttempt(this, record, signalsFor(runId));
+            attempt.takeover(token);
+        } catch (RuntimeException exception) {
+            LOGGER.error(TAKEOVER_FAILED, exception);
+        } finally {
+            if (attempt == null || !attempt.permitDeferred()) {
+                runs.release(runId);
+            }
+        }
+    }
+
+    /**
+     * 接管时使用的信号：本实例还有活动的句柄就复用，否则用一个不入册的临时信号承接事件。
+     *
+     * @param runId 运行标识
+     * @return 运行信号
+     */
+    private RunSignals signalsFor(RunId runId) {
+        RunSignals existing = pending.get(runId);
+        return existing == null || existing.terminal() ? new RunSignals() : existing;
     }
 
     /**
@@ -1036,8 +1092,11 @@ final class Kernel implements AgentClient {
         /** 每会话排队运行数上限，默认 8。 */
         private int sessionQueueLimit = DEFAULT_QUEUE_LIMIT;
 
-        /** 排队巡检周期，默认 1 秒；零表示不巡检，只靠释放方接力。 */
+        /** 巡检周期，默认 1 秒；零表示不巡检，只靠释放方接力。 */
         private Duration scanInterval = DEFAULT_SCAN_INTERVAL;
+
+        /** 是否自动接管租约过期的运行，默认开启。 */
+        private boolean recoveryEnabled = true;
 
         /** 注解方法所属的工具对象。 */
         private final List<Object> toolBeans = new ArrayList<>();
@@ -1267,7 +1326,7 @@ final class Kernel implements AgentClient {
         }
 
         /**
-         * 指定排队巡检周期，不指定就用 1 秒；零表示不巡检，只靠释放方接力推进。
+         * 指定巡检周期，不指定就用 1 秒；零表示不巡检，只靠释放方接力推进。巡检同时推进排队运行与过期租约。
          *
          * @param interval 巡检周期
          * @return 自身，便于链式调用
@@ -1279,6 +1338,17 @@ final class Kernel implements AgentClient {
                 throw new IllegalArgumentException(SCAN_INTERVAL_INVALID);
             }
             this.scanInterval = interval;
+            return this;
+        }
+
+        /**
+         * 指定是否自动接管租约过期的运行，不指定就开启。
+         *
+         * @param enabled 是否自动接管
+         * @return 自身，便于链式调用
+         */
+        public Builder recoveryEnabled(boolean enabled) {
+            this.recoveryEnabled = enabled;
             return this;
         }
 
@@ -1385,7 +1455,7 @@ final class Kernel implements AgentClient {
                 tools.specs(definition.tools());
             }
             return new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval, progressPersistInterval,
-                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, tools,
+                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, recoveryEnabled, tools,
                     Map.copyOf(channels), Map.copyOf(contextWindows), Map.copyOf(agents));
         }
     }

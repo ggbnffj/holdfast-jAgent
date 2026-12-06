@@ -20,7 +20,7 @@ final class RunStatusMachine {
 
     /** 每个状态可以直接流转到的状态。 */
     private static final Map<RunStatus, Set<RunStatus>> SUCCESSORS = Map.of(
-            RunStatus.QUEUED, EnumSet.of(RunStatus.RUNNING, RunStatus.CANCELLED),
+            RunStatus.QUEUED, EnumSet.of(RunStatus.RUNNING, RunStatus.RECOVERING, RunStatus.CANCELLED),
             RunStatus.RUNNING, EnumSet.of(RunStatus.RECOVERING, RunStatus.FINISHING, RunStatus.QUEUED),
             RunStatus.RECOVERING, EnumSet.of(RunStatus.RUNNING, RunStatus.FAILED),
             RunStatus.FINISHING, EnumSet.of(RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED),

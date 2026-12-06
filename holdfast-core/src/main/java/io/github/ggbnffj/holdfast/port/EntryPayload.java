@@ -78,6 +78,22 @@ public sealed interface EntryPayload {
     }
 
     /**
+     * 运行续跑条目的内容：新的持有者已经重建状态，从安全点继续。
+     */
+    record RunResumed() implements EntryPayload {
+
+        /**
+         * 这条内容对应的条目类型。
+         *
+         * @return 运行续跑
+         */
+        @Override
+        public EntryType type() {
+            return EntryType.RUN_RESUMED;
+        }
+    }
+
+    /**
      * 用户输入条目的内容。插话是在运行中补充进来的输入，回合结束时从收件箱取走并落成这种条目。
      *
      * @param text      用户输入的文本

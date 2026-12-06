@@ -46,6 +46,16 @@ public final class Run {
     }
 
     /**
+     * 用一条已经落库的运行记录恢复聚合，供接管者从收尾中直接走结束路径。不做状态流转。
+     *
+     * @param record 运行记录
+     * @return 包住这条记录的运行
+     */
+    public static Run restore(RunRecord record) {
+        return new Run(Objects.requireNonNull(record, "运行记录不能为空"));
+    }
+
+    /**
      * 持有者获得执行权：从排队中流转到运行中。
      *
      * @param queued 排队中的运行记录
@@ -55,6 +65,43 @@ public final class Run {
     public static Run acquire(RunRecord queued) {
         RunStatusMachine.requireTransition(queued.status(), RunStatus.RUNNING);
         return new Run(withStatus(queued, RunStatus.RUNNING));
+    }
+
+    /**
+     * 接管者获权：从运行中或排队中流转到恢复中，随后从存储重建。
+     *
+     * @return 恢复中的运行
+     * @throws IllegalStateException 运行不在运行中或排队中
+     */
+    public Run beginRecovery() {
+        RunStatusMachine.requireTransition(record.status(), RunStatus.RECOVERING);
+        return new Run(withStatus(record, RunStatus.RECOVERING));
+    }
+
+    /**
+     * 重建完成：从恢复中流转到运行中，接着续跑。
+     *
+     * @return 运行中的运行
+     * @throws IllegalStateException 运行不在恢复中
+     */
+    public Run resume() {
+        RunStatusMachine.requireTransition(record.status(), RunStatus.RUNNING);
+        return new Run(withStatus(record, RunStatus.RUNNING));
+    }
+
+    /**
+     * 恢复失败：版本不兼容时从恢复中直接进入失败终态。不猜测、不续跑。
+     *
+     * @param at 结束时间
+     * @return 失败终态的运行
+     * @throws IllegalStateException 运行不在恢复中
+     */
+    public Run recoveryFailed(Instant at) {
+        RunStatusMachine.requireTransition(record.status(), RunStatus.FAILED);
+        RunRecord failed = new RunRecord(record.runId(), record.sessionId(), RunStatus.FAILED, record.callerRef(),
+                record.requestId(), record.configHash(), record.input(), FinishCause.RECOVERY_FAILED,
+                record.turnCount(), record.usage(), record.createdAt(), at);
+        return new Run(failed);
     }
 
     /**

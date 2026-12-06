@@ -94,6 +94,16 @@ public sealed interface AgentEvent {
     }
 
     /**
+     * 运行被新的持有者接管续跑。对应 run.resumed 条目。
+     *
+     * @param sessionId 会话标识
+     * @param seq       顺序号
+     * @param runId     运行标识
+     */
+    record RunResuming(SessionId sessionId, long seq, RunId runId) implements Persistent {
+    }
+
+    /**
      * 助手回复已落库。对应 message.assistant 条目。
      *
      * @param sessionId 会话标识

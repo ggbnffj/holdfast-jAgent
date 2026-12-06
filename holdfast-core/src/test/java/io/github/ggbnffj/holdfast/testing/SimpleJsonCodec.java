@@ -83,6 +83,8 @@ public final class SimpleJsonCodec implements JsonCodec {
             decoded = new EntryPayload.SessionCreated(text(object, "agentKey"));
         } else if (type == EntryPayload.RunStarted.class) {
             decoded = new EntryPayload.RunStarted(new ConfigSnapshotHash(text(object, "configHash")));
+        } else if (type == EntryPayload.RunResumed.class) {
+            decoded = new EntryPayload.RunResumed();
         } else if (type == EntryPayload.UserMessage.class) {
             decoded = new EntryPayload.UserMessage(text(object, "text"),
                     Boolean.TRUE.equals(object.get("interjection")));
@@ -126,6 +128,8 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add(field("agentKey", created.agentKey()));
         } else if (payload instanceof EntryPayload.RunStarted started) {
             fields.add(field("configHash", started.configHash().value()));
+        } else if (payload instanceof EntryPayload.RunResumed) {
+            return "{}";
         } else if (payload instanceof EntryPayload.UserMessage message) {
             fields.add(field("text", message.text()));
             fields.add("\"interjection\":" + message.interjection());
