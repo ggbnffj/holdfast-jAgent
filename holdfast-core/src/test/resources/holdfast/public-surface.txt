@@ -136,6 +136,20 @@ class io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable
 class io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration
 class io.github.ggbnffj.holdfast.springboot.HoldfastProperties
 
+# 内置端点：默认关闭，基础路径可配置，默认 /agent。一期只做 Servlet 栈。
+# 调用者解析扩展点默认取 Servlet 请求主体，宿主可以替换成自己的登录态。
+class io.github.ggbnffj.holdfast.web.CallerResolver
+class io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration
+property holdfast.web.enabled
+property holdfast.web.base-path
+path POST /agent/sessions
+path GET /agent/sessions/{id}
+path GET /agent/sessions/{id}/entries
+path POST /agent/sessions/{id}/messages
+path POST /agent/runs
+path GET /agent/runs/{runId}
+path POST /agent/runs/{runId}/cancel
+
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created
 entry run.started

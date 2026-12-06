@@ -481,6 +481,34 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 查看一个会话的元数据。只读，不占执行权，也不改变会话状态。
+     *
+     * @param sessionId 会话标识
+     * @return 会话记录
+     * @throws NoSuchElementException 会话不存在
+     */
+    @Override
+    public SessionRecord session(SessionId sessionId) {
+        Objects.requireNonNull(sessionId, "会话标识不能为空");
+        return store.session(sessionId)
+                .orElseThrow(() -> new NoSuchElementException(SESSION_ABSENT + sessionId.value()));
+    }
+
+    /**
+     * 查看一个运行的状态与计数。只读，不占执行权；排队中的运行也能查到。
+     *
+     * @param runId 运行标识
+     * @return 运行记录
+     * @throws NoSuchElementException 运行不存在
+     */
+    @Override
+    public RunRecord run(RunId runId) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        return store.run(runId)
+                .orElseThrow(() -> new NoSuchElementException(RUN_ABSENT + runId.value()));
+    }
+
+    /**
      * 受理一次运行：校验调用者与权限，先按幂等键查重，再按繁忙策略与队列上限裁定，
      * 建好信号，把一次运行尝试交给执行器。命中幂等键时直接返回已有的运行，不再调度；
      * 排队的运行只留给接力与巡检推进。
@@ -717,7 +745,8 @@ public final class Kernel implements AgentClient {
      * @return 调用返回时的运行状态
      * @throws NoSuchElementException 运行记录不存在
      */
-    RunStatus cancel(RunId runId, String reason) {
+    @Override
+    public RunStatus cancel(RunId runId, String reason) {
         Objects.requireNonNull(runId, "运行标识不能为空");
         Objects.requireNonNull(reason, "取消原因不能为空");
         RunRecord record = store.run(runId)

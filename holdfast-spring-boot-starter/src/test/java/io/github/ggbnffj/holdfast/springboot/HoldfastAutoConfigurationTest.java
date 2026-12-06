@@ -9,6 +9,11 @@ import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunRecord;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -156,6 +161,40 @@ class HoldfastAutoConfigurationTest {
          */
         @Override
         public RunHandle start(RunSpec spec) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+
+        /**
+         * 不支持查看会话。
+         *
+         * @param sessionId 会话标识
+         * @return 不会返回
+         */
+        @Override
+        public SessionRecord session(SessionId sessionId) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+
+        /**
+         * 不支持查看运行。
+         *
+         * @param runId 运行标识
+         * @return 不会返回
+         */
+        @Override
+        public RunRecord run(RunId runId) {
+            throw new UnsupportedOperationException("测试替身");
+        }
+
+        /**
+         * 不支持取消运行。
+         *
+         * @param runId  运行标识
+         * @param reason 取消原因
+         * @return 不会返回
+         */
+        @Override
+        public RunStatus cancel(RunId runId, String reason) {
             throw new UnsupportedOperationException("测试替身");
         }
     }

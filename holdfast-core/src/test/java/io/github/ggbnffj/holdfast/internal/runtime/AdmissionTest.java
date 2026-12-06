@@ -17,8 +17,11 @@ import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolCall;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.testing.EntrySequences;
@@ -29,6 +32,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.github.ggbnffj.holdfast.port.EntryType.MESSAGE_ASSISTANT;
@@ -275,6 +279,28 @@ class AdmissionTest {
 
         assertThat(store.run(queued.runId()).orElseThrow().status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(store.queuedRuns(DEFAULT_QUEUE_LIMIT)).isEmpty();
+    }
+
+    @Test
+    void shouldExposeSessionsRunsAndCancellationByFacade() {
+        Kernel kernel = kernel(AdmissionPermissionPolicy.allowAll(), DEFAULT_QUEUE_LIMIT);
+        AgentSession session = open(kernel);
+        RunHandle run = session.send(Message.of(QUESTION));
+
+        SessionRecord record = kernel.session(session.sessionId());
+        assertThat(record.agentKey()).isEqualTo(AGENT_KEY);
+        assertThat(record.ownerRef()).isEqualTo(CALLER);
+        assertThat(kernel.run(run.runId()).status()).isEqualTo(RunStatus.QUEUED);
+
+        assertThat(kernel.cancel(run.runId(), CANCEL_REASON)).isEqualTo(RunStatus.CANCELLED);
+        assertThat(kernel.cancel(run.runId(), CANCEL_REASON))
+                .as("重复取消返回当前状态，不报错").isEqualTo(RunStatus.CANCELLED);
+        assertThat(kernel.run(run.runId()).status()).isEqualTo(RunStatus.CANCELLED);
+
+        assertThatThrownBy(() -> kernel.session(new SessionId("missing")))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> kernel.run(new RunId("missing")))
+                .isInstanceOf(NoSuchElementException.class);
     }
 
     /**
