@@ -1,6 +1,8 @@
 package io.github.ggbnffj.holdfast.testing;
 
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.HolderToken;
@@ -207,6 +209,22 @@ public final class FenceRejectingStore implements ExecutionStore {
     @Override
     public List<ToolLedgerRecord> toolCalls(RunId runId) {
         return delegate.toolCalls(runId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean saveConfigSnapshot(ConfigSnapshot snapshot) {
+        return delegate.saveConfigSnapshot(snapshot);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash) {
+        return delegate.configSnapshot(hash);
     }
 
     /**

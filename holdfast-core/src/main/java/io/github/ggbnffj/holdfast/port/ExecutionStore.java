@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * 执行存储端口：会话、运行、条目与工具台账的追加与读取，以及执行权的获取、过闸、续租与释放。
+ * 执行存储端口：会话、运行、条目、工具台账与配置快照的追加与读取，以及执行权的获取、过闸、续租与释放。
  *
  * 职责说明：
  * 内存适配器只用于测试，JDBC 适配器在 store-jdbc 制品里。执行权没有独立的端口：过闸必须和条目写入
@@ -198,6 +198,22 @@ public interface ExecutionStore {
      * @return 台账行列表，没有时为空列表
      */
     List<ToolLedgerRecord> toolCalls(RunId runId);
+
+    /**
+     * 保存一份配置快照：内容哈希是主键，已经存在时复用，不覆盖已有内容。
+     *
+     * @param snapshot 配置快照
+     * @return 本次写入了一份新快照时为 true，已经存在时为 false
+     */
+    boolean saveConfigSnapshot(ConfigSnapshot snapshot);
+
+    /**
+     * 按内容哈希读配置快照，供接管与回放取回运行钉住的那份配置。
+     *
+     * @param hash 内容哈希
+     * @return 配置快照，没有时为空
+     */
+    Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash);
 
     /**
      * 受理内容：写入运行记录之前的字段。

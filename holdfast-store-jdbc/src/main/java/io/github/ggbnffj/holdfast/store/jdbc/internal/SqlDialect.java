@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
+import java.sql.SQLException;
 import java.util.Locale;
 
 /**
@@ -22,6 +23,12 @@ enum SqlDialect {
 
     /** PostgreSQL，实验性支持。 */
     POSTGRESQL("postgresql");
+
+    /** MySQL 的唯一键冲突错误码。 */
+    private static final int MYSQL_DUPLICATE_KEY = 1062;
+
+    /** PostgreSQL 的唯一约束冲突 SQLState。 */
+    private static final String POSTGRESQL_UNIQUE_VIOLATION = "23505";
 
     /** 脚本所在的类路径目录名。 */
     private final String folder;
@@ -92,5 +99,19 @@ enum SqlDialect {
         return this == MYSQL
                 ? "DATE_SUB(" + column + ", INTERVAL ? MICROSECOND)"
                 : column + " - (? * INTERVAL '1 microsecond')";
+    }
+
+    /**
+     * 判断一次 SQL 错误是不是主键或唯一键冲突。两种方言报告的方式不同：MySQL 用错误码 1062，
+     * PostgreSQL 用 SQLState 23505。
+     *
+     * @param exception SQL 错误
+     * @return 冲突时为 true
+     */
+    boolean duplicateKey(SQLException exception) {
+        if (this == MYSQL) {
+            return exception.getErrorCode() == MYSQL_DUPLICATE_KEY;
+        }
+        return POSTGRESQL_UNIQUE_VIOLATION.equals(exception.getSQLState());
     }
 }

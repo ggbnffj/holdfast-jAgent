@@ -37,6 +37,7 @@ class io.github.ggbnffj.holdfast.UnknownOutcome
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
 class io.github.ggbnffj.holdfast.port.AdmissionResult
 class io.github.ggbnffj.holdfast.port.CancellationToken
+class io.github.ggbnffj.holdfast.port.ConfigSnapshot
 class io.github.ggbnffj.holdfast.port.ConfigSnapshotHash
 class io.github.ggbnffj.holdfast.port.ContextSource
 class io.github.ggbnffj.holdfast.port.Entry

@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.testing;
 
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
@@ -10,17 +11,18 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 轻量 JSON 编解码器：只用 JDK，实现条目内容与用量的互转，供存储契约测试使用。
+ * 轻量 JSON 编解码器：只用 JDK，实现条目内容、配置快照与用量的互转，供存储契约测试使用。
  *
  * 职责说明：
- * 实现 JSON 端口。编码支持条目内容与用量；解码支持条目内容、用量、配置快照哈希、运行状态与结束原因。
- * 解析器只覆盖这些载荷需要的 JSON 子集：对象、数组、字符串、数字、布尔与 null。
+ * 实现 JSON 端口。编码支持条目内容、配置快照与用量；解码支持条目内容、配置快照、用量、配置快照哈希、
+ * 运行状态与结束原因。解析器只覆盖这些载荷需要的 JSON 子集：对象、数组、字符串、数字、布尔与 null。
  *
  * 约束说明：
  * 这是测试替身，不追求通用性；遇到不支持的类会抛出 IllegalArgumentException 并说明类型。
@@ -54,6 +56,9 @@ public final class SimpleJsonCodec implements JsonCodec {
     public String encode(Object value) {
         if (value instanceof EntryPayload payload) {
             return encodePayload(payload);
+        }
+        if (value instanceof ConfigSnapshot snapshot) {
+            return encodeConfigSnapshot(snapshot);
         }
         if (value instanceof Usage usage) {
             return encodeUsage(usage);
@@ -97,6 +102,8 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (type == EntryPayload.SummaryCompaction.class) {
             decoded = new EntryPayload.SummaryCompaction(text(object, "text"), number(object, "firstRetainedSeq"),
                     number(object, "sizeBefore"), usage(object));
+        } else if (type == ConfigSnapshot.class) {
+            decoded = configSnapshot(object);
         } else if (type == Usage.class) {
             decoded = usage(object);
         } else if (type == Map.class) {
@@ -149,6 +156,58 @@ public final class SimpleJsonCodec implements JsonCodec {
             throw new IllegalArgumentException(UNSUPPORTED + payload.getClass().getName());
         }
         return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码一份配置快照。
+     *
+     * @param snapshot 配置快照
+     * @return JSON 文本
+     */
+    private static String encodeConfigSnapshot(ConfigSnapshot snapshot) {
+        List<String> fields = new ArrayList<>(OBJECT_CAPACITY + 8);
+        fields.add(field("hash", snapshot.hash().value()));
+        fields.add(field("agentKey", snapshot.agentKey()));
+        fields.add(field("systemPrompt", snapshot.systemPrompt()));
+        fields.add(field("modelChannel", snapshot.modelChannel()));
+        fields.add("\"tools\":" + encodeStringArray(snapshot.tools()));
+        fields.add(field("mode", snapshot.mode()));
+        fields.add("\"maxTurns\":" + snapshot.maxTurns());
+        fields.add("\"maxToolCalls\":" + snapshot.maxToolCalls());
+        fields.add("\"maxTokens\":" + snapshot.maxTokens());
+        fields.add(field("maxWallClock", snapshot.maxWallClock().toString()));
+        fields.add(field("defaultBusyPolicy", snapshot.defaultBusyPolicy()));
+        fields.add("\"noProgressTurns\":" + snapshot.noProgressTurns());
+        fields.add("\"toolSchemaHashes\":" + encodeStringMap(snapshot.toolSchemaHashes()));
+        return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码一个字符串数组。
+     *
+     * @param values 字符串
+     * @return JSON 数组文本
+     */
+    private static String encodeStringArray(List<String> values) {
+        List<String> items = new ArrayList<>(values.size());
+        for (String value : values) {
+            items.add(quote(value));
+        }
+        return "[" + String.join(",", items) + "]";
+    }
+
+    /**
+     * 编码一个字符串到字符串的对象。
+     *
+     * @param values 键值对
+     * @return JSON 对象文本
+     */
+    private static String encodeStringMap(Map<String, String> values) {
+        List<String> items = new ArrayList<>(values.size());
+        for (Map.Entry<String, String> entry : values.entrySet()) {
+            items.add(field(entry.getKey(), entry.getValue()));
+        }
+        return "{" + String.join(",", items) + "}";
     }
 
     /**
@@ -263,6 +322,57 @@ public final class SimpleJsonCodec implements JsonCodec {
             return new Usage(number(nested, "inputTokens"), number(nested, "outputTokens"));
         }
         return new Usage(number(object, "inputTokens"), number(object, "outputTokens"));
+    }
+
+    /**
+     * 从一个对象里解析配置快照。
+     *
+     * @param object 对象
+     * @return 配置快照
+     */
+    private static ConfigSnapshot configSnapshot(Map<String, Object> object) {
+        Object toolsValue = object.get("tools");
+        if (!(toolsValue instanceof List<?> list)) {
+            throw new IllegalArgumentException(INVALID + "缺少数组字段 tools");
+        }
+        List<String> tools = new ArrayList<>(list.size());
+        for (Object element : list) {
+            if (!(element instanceof String name)) {
+                throw new IllegalArgumentException(INVALID + "tools 里的元素必须是字符串");
+            }
+            tools.add(name);
+        }
+        Object hashesValue = object.get("toolSchemaHashes");
+        if (!(hashesValue instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(INVALID + "缺少对象字段 toolSchemaHashes");
+        }
+        Map<String, String> hashes = new LinkedHashMap<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (!(entry.getKey() instanceof String name) || !(entry.getValue() instanceof String hash)) {
+                throw new IllegalArgumentException(INVALID + "toolSchemaHashes 的键与值必须是字符串");
+            }
+            hashes.put(name, hash);
+        }
+        return new ConfigSnapshot(new ConfigSnapshotHash(text(object, "hash")), text(object, "agentKey"),
+                text(object, "systemPrompt"), text(object, "modelChannel"), tools, text(object, "mode"),
+                number(object, "maxTurns"), number(object, "maxToolCalls"), longNumber(object, "maxTokens"),
+                Duration.parse(text(object, "maxWallClock")), text(object, "defaultBusyPolicy"),
+                number(object, "noProgressTurns"), hashes);
+    }
+
+    /**
+     * 从对象里取长整数字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 长整数值
+     */
+    private static long longNumber(Map<?, ?> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Long number) {
+            return number;
+        }
+        throw new IllegalArgumentException(INVALID + "缺少长整数字段 " + key);
     }
 
     /**

@@ -21,6 +21,7 @@ import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
@@ -204,8 +205,8 @@ final class Kernel implements AgentClient {
     /** 要恢复的会话不存在。 */
     private static final String SESSION_ABSENT = "会话不存在：";
 
-    /** 运行钉住的配置快照在本实例里找不回定义。 */
-    private static final String SNAPSHOT_ABSENT = "本实例没有这个配置快照对应的智能体定义：";
+    /** 本实例与存储里都找不到配置快照对应的智能体定义。 */
+    private static final String SNAPSHOT_ABSENT = "找不到配置快照对应的智能体定义：";
 
     /** 让出执行权之后接力出错时记录的说明。 */
     private static final String RELAY_FAILED = "让出执行权之后查找或调度下一个排队中的运行时出错";
@@ -303,10 +304,24 @@ final class Kernel implements AgentClient {
         this.agents = agents;
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
         for (AgentDefinition definition : agents.values()) {
-            computed.put(definition.key(), ConfigSnapshots.hash(definition));
+            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()));
+            computed.put(definition.key(), snapshot.hash());
+            storeSnapshot(snapshot);
+            snapshots.put(snapshot.hash(), definition);
         }
         this.hashes = Map.copyOf(computed);
         this.sweeper = scanInterval.isZero() ? null : startSweeper(scanInterval);
+    }
+
+    /**
+     * 启动时登记配置快照：没见过的写一份，已经见过的复用；配置不变时不写库。
+     *
+     * @param snapshot 配置快照
+     */
+    private void storeSnapshot(ConfigSnapshot snapshot) {
+        if (store.configSnapshot(snapshot.hash()).isEmpty()) {
+            store.saveConfigSnapshot(snapshot);
+        }
     }
 
     /**
@@ -439,7 +454,6 @@ final class Kernel implements AgentClient {
                     ADMISSION_CONFLICT + "已对应运行 " + result.run().runId().value());
         }
         RunRecord record = result.run();
-        snapshots.putIfAbsent(record.configHash(), definition);
         RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
         boolean duplicate = result.status() == AdmissionResult.Status.EXISTING;
         if (duplicate) {
@@ -725,18 +739,21 @@ final class Kernel implements AgentClient {
     }
 
     /**
-     * 按配置快照哈希取运行钉住的定义。
+     * 按配置快照哈希取运行钉住的定义。本实例登记过就直接用；否则按哈希从存储取回快照并重建，供接管与回放使用。
      *
      * @param hash 运行记录上的配置快照哈希
      * @return 定义
-     * @throws IllegalStateException 本实例找不回这个快照对应的定义
+     * @throws IllegalStateException 存储里也找不到这个快照对应的定义，或快照内容不合法
      */
     AgentDefinition definition(ConfigSnapshotHash hash) {
         AgentDefinition definition = snapshots.get(hash);
-        if (definition == null) {
-            throw new IllegalStateException(SNAPSHOT_ABSENT + hash.value());
+        if (definition != null) {
+            return definition;
         }
-        return definition;
+        AgentDefinition restored = store.configSnapshot(hash).map(ConfigSnapshots::definition)
+                .orElseThrow(() -> new IllegalStateException(SNAPSHOT_ABSENT + hash.value()));
+        snapshots.putIfAbsent(hash, restored);
+        return restored;
     }
 
     /**

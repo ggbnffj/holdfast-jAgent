@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.testing;
 
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
@@ -9,6 +10,10 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,6 +58,15 @@ class SimpleJsonCodecTest {
     @Test
     void usageShouldRoundTrip() {
         roundTrip(new Usage(INPUT_TOKENS, OUTPUT_TOKENS), Usage.class);
+    }
+
+    @Test
+    void configSnapshotsShouldRoundTrip() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo", "fail"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
+                Map.of("echo", "a".repeat(64), "fail", "b".repeat(64)));
+
+        roundTrip(snapshot, ConfigSnapshot.class);
     }
 
     @Test

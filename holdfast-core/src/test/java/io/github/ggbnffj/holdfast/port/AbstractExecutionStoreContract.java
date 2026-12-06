@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -120,6 +121,18 @@ public abstract class AbstractExecutionStoreContract {
      */
     protected final Entry entry(SessionId sessionId, RunId runId, long seq) {
         return new Entry(sessionId, runId, seq, TURN_ZERO, new EntryPayload.SessionCreated(AGENT_KEY));
+    }
+
+    /**
+     * 造一条配置快照。
+     *
+     * @param hashValue 哈希文本
+     * @return 配置快照
+     */
+    private static ConfigSnapshot configSnapshot(String hashValue) {
+        return new ConfigSnapshot(new ConfigSnapshotHash(hashValue), AGENT_KEY, "你是助理。", "default",
+                List.of("search"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
+                Map.of("search", "a".repeat(64)));
     }
 
     /**
@@ -514,6 +527,21 @@ public abstract class AbstractExecutionStoreContract {
                 List.of(new AppendEntry(question), new AppendEntry(summary)));
 
         assertThat(store().entries(session.sessionId(), 0)).containsExactly(question, summary);
+    }
+
+    @Test
+    void shouldSaveAConfigSnapshotOnlyOnce() {
+        ConfigSnapshot snapshot = configSnapshot("cfg-1");
+
+        assertThat(store().saveConfigSnapshot(snapshot)).isTrue();
+        assertThat(store().configSnapshot(snapshot.hash())).contains(snapshot);
+        assertThat(store().saveConfigSnapshot(snapshot)).as("已见的哈希复用已有快照").isFalse();
+        assertThat(store().configSnapshot(snapshot.hash())).contains(snapshot);
+    }
+
+    @Test
+    void shouldReturnNoConfigSnapshotForAnUnknownHash() {
+        assertThat(store().configSnapshot(new ConfigSnapshotHash("cfg-unknown"))).isEmpty();
     }
 
     @Test

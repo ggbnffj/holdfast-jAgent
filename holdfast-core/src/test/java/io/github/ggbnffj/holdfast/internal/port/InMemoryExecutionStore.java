@@ -1,6 +1,8 @@
 package io.github.ggbnffj.holdfast.internal.port;
 
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
@@ -26,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 执行存储的内存适配器，只用于测试。
@@ -50,6 +54,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
 
     private final Clock clock;
     private final Object lock = new Object();
+    private final Map<ConfigSnapshotHash, ConfigSnapshot> configSnapshots = new ConcurrentHashMap<>(MAP_CAPACITY);
+    private final AtomicInteger configSaves = new AtomicInteger();
     private long nextSessionId = FIRST_ID;
     private long nextRunId = FIRST_ID;
     private long nextInputId = FIRST_ID;
@@ -633,6 +639,34 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                     .filter(record -> record.runId().equals(runId))
                     .toList();
         }
+    }
+
+    /**
+     * 保存一份配置快照，已经存在的哈希复用原快照。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean saveConfigSnapshot(ConfigSnapshot snapshot) {
+        Objects.requireNonNull(snapshot, "配置快照不能为空");
+        configSaves.incrementAndGet();
+        return configSnapshots.putIfAbsent(snapshot.hash(), snapshot) == null;
+    }
+
+    /**
+     * 按内容哈希读配置快照。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash) {
+        Objects.requireNonNull(hash, "配置快照哈希不能为空");
+        return Optional.ofNullable(configSnapshots.get(hash));
+    }
+
+    /**
+     * 只读探针：保存配置快照被调用了几次，用来守住在配置不变时不写库。
+     *
+     * @return 调用次数
+     */
+    public int configSaves() {
+        return configSaves.get();
     }
 
     /**

@@ -2,13 +2,18 @@ package io.github.ggbnffj.holdfast.internal.state;
 
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
+import io.github.ggbnffj.holdfast.BusyPolicy;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.ToolSpec;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 配置快照哈希的规则测试：钉住的运行能靠哈希认出它当初的定义。
@@ -89,5 +94,45 @@ class ConfigSnapshotsTest {
         assertThat(ConfigSnapshots.hash(react)).isEqualTo(ConfigSnapshots.hash(implicit));
         assertThat(OrchestrationMode.values()).as("一期只有一种编排模式，模式之间的差别等第二种模式出现再验证")
                 .hasSize(1);
+    }
+
+    @Test
+    void shouldBuildASnapshotThatCarriesTheDefinitionAndToolSchemaHashes() {
+        AgentDefinition definition = definition().tools(TOOL_SEARCH, TOOL_FETCH).noProgressTurns(2)
+                .whenBusy(BusyPolicy.REJECT).build();
+        List<ToolSpec> tools = List.of(
+                new ToolSpec(TOOL_SEARCH, "搜索", "{\"type\":\"object\"}"),
+                new ToolSpec(TOOL_FETCH, "取回", "{\"type\":\"object\",\"properties\":{}}"));
+
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools);
+
+        assertThat(snapshot.hash()).isEqualTo(ConfigSnapshots.hash(definition));
+        assertThat(snapshot.agentKey()).isEqualTo(KEY);
+        assertThat(snapshot.systemPrompt()).isEqualTo(SYSTEM_PROMPT);
+        assertThat(snapshot.modelChannel()).isEqualTo(CHANNEL);
+        assertThat(snapshot.tools()).containsExactly(TOOL_FETCH, TOOL_SEARCH);
+        assertThat(snapshot.mode()).isEqualTo(OrchestrationMode.REACT.name());
+        assertThat(snapshot.maxTurns()).isEqualTo(MAX_TURNS);
+        assertThat(snapshot.maxToolCalls()).isEqualTo(MAX_TOOL_CALLS);
+        assertThat(snapshot.maxTokens()).isEqualTo(MAX_TOKENS);
+        assertThat(snapshot.maxWallClock()).isEqualTo(WALL_CLOCK);
+        assertThat(snapshot.defaultBusyPolicy()).isEqualTo(BusyPolicy.REJECT.name());
+        assertThat(snapshot.noProgressTurns()).isEqualTo(2);
+        assertThat(snapshot.toolSchemaHashes()).containsOnlyKeys(TOOL_SEARCH, TOOL_FETCH);
+        assertThat(snapshot.toolSchemaHashes().get(TOOL_SEARCH)).hasSize(HEX_LENGTH).matches("[0-9a-f]+");
+        assertThat(snapshot.toolSchemaHashes().get(TOOL_SEARCH))
+                .isNotEqualTo(snapshot.toolSchemaHashes().get(TOOL_FETCH));
+        assertThat(ConfigSnapshots.definition(snapshot)).isEqualTo(definition);
+    }
+
+    @Test
+    void shouldRejectASnapshotWhoseContentNoLongerMatchesItsHash() {
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition().build(), List.of());
+        ConfigSnapshot corrupted = new ConfigSnapshot(snapshot.hash(), snapshot.agentKey(), OTHER_PROMPT,
+                snapshot.modelChannel(), snapshot.tools(), snapshot.mode(), snapshot.maxTurns(),
+                snapshot.maxToolCalls(), snapshot.maxTokens(), snapshot.maxWallClock(),
+                snapshot.defaultBusyPolicy(), snapshot.noProgressTurns(), snapshot.toolSchemaHashes());
+
+        assertThatThrownBy(() -> ConfigSnapshots.definition(corrupted)).isInstanceOf(IllegalStateException.class);
     }
 }

@@ -127,6 +127,7 @@ final class JdbcTestDatabase {
         execute("DELETE FROM " + prefix + "_entry");
         execute("DELETE FROM " + prefix + "_run");
         execute("DELETE FROM " + prefix + "_session");
+        execute("DELETE FROM " + prefix + "_config_version");
     }
 
     /**

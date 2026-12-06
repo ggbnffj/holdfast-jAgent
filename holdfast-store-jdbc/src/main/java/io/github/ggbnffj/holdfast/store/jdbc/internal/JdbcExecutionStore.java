@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
@@ -132,6 +133,15 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 取走收件箱行失败。 */
     private static final String CONSUME_INPUT_FAILED = "取走收件箱行失败，整批回滚";
 
+    /** 保存配置快照失败。 */
+    private static final String SAVE_CONFIG_FAILED = "保存配置快照失败";
+
+    /** 读取配置快照失败。 */
+    private static final String READ_CONFIG_FAILED = "读取配置快照失败";
+
+    /** 配置快照的内容与主键不一致。 */
+    private static final String CONFIG_MISMATCH = "配置快照的内容与主键不一致：";
+
     /** 取消排队中的运行失败。 */
     private static final String CANCEL_QUEUED_FAILED = "取消排队中的运行失败";
 
@@ -162,6 +172,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 收件箱表名。 */
     private final String runInputTable;
 
+    /** 配置快照表名。 */
+    private final String configTable;
+
     /**
      * 用数据源、JSON 编解码器与配置构造，构造时校验模式版本。
      *
@@ -178,6 +191,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         this.entryTable = config.tablePrefix() + "_entry";
         this.toolCallTable = config.tablePrefix() + "_tool_call";
         this.runInputTable = config.tablePrefix() + "_run_input";
+        this.configTable = config.tablePrefix() + "_config_version";
         this.dialect = detectDialect(dataSource);
         new JdbcSchema(dataSource, config, dialect).verify();
     }
@@ -925,6 +939,52 @@ public final class JdbcExecutionStore implements ExecutionStore {
             }
         } catch (SQLException exception) {
             throw new IllegalStateException(READ_TOOL_CALLS_FAILED, exception);
+        }
+    }
+
+    /**
+     * 保存一份配置快照，已经存在的哈希复用原快照。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean saveConfigSnapshot(ConfigSnapshot snapshot) {
+        String sql = "INSERT INTO " + configTable + " (config_hash, agent_key, snapshot, created_at) VALUES (?, ?, ?, "
+                + dialect.now() + ")";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, snapshot.hash().value());
+            statement.setString(2, snapshot.agentKey());
+            statement.setString(3, codec.encode(snapshot));
+            statement.executeUpdate();
+            return true;
+        } catch (SQLException exception) {
+            if (dialect.duplicateKey(exception)) {
+                return false;
+            }
+            throw new IllegalStateException(SAVE_CONFIG_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按内容哈希读配置快照。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash) {
+        String sql = "SELECT snapshot FROM " + configTable + " WHERE config_hash = ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, hash.value());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return Optional.empty();
+                }
+                ConfigSnapshot snapshot = codec.decode(result.getString("snapshot"), ConfigSnapshot.class);
+                if (!snapshot.hash().equals(hash)) {
+                    throw new IllegalStateException(CONFIG_MISMATCH + hash.value());
+                }
+                return Optional.of(snapshot);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException(READ_CONFIG_FAILED, exception);
         }
     }
 
