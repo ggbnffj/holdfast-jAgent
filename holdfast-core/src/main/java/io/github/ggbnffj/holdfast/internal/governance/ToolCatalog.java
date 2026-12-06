@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.ToolContext;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.UnknownOutcome;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -184,6 +185,17 @@ public final class ToolCatalog {
     public Optional<Boolean> replaySafeOf(String name) {
         RegisteredTool tool = tools.get(name);
         return tool == null ? Optional.empty() : Optional.of(tool.replaySafe());
+    }
+
+    /**
+     * 按名取不可重放写调用结果未知时的处理方式。
+     *
+     * @param name 工具名
+     * @return 处理方式，没有登记时为空
+     */
+    public Optional<UnknownOutcome> unknownOutcomeOf(String name) {
+        RegisteredTool tool = tools.get(name);
+        return tool == null ? Optional.empty() : Optional.of(tool.onUnknownOutcome());
     }
 
     /**

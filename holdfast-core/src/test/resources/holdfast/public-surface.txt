@@ -89,8 +89,10 @@ property holdfast.lease.ttl
 property holdfast.lease.heartbeat
 
 # 自动接管：默认开启；巡检周期默认 1 秒，0 表示不巡检。巡检同时推进排队运行与租约过期的运行。
+# 被打断次数上限默认 5，达到上限后运行以重试超限结束。
 property holdfast.recovery.enabled
 property holdfast.recovery.scan-interval
+property holdfast.recovery.restart-limit
 
 # 取消之后等待在途工具退出的宽限时间：默认 5 秒，0 表示不等待。
 property holdfast.cancel.grace

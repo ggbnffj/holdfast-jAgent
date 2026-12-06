@@ -316,7 +316,7 @@ public abstract class AbstractExecutionStoreContract {
         store().acquire(busy.sessionId(), running.runId(), token, LEASE);
         RunRecord runningRecord = new RunRecord(running.runId(), running.sessionId(), RunStatus.RUNNING,
                 running.callerRef(), running.requestId(), running.configHash(), running.input(), null,
-                running.turnCount(), running.usage(), running.createdAt(), null);
+                running.turnCount(), running.interruptions(), running.usage(), running.createdAt(), null);
         store().commit(busy.sessionId(), running.runId(), token, LEASE,
                 List.of(new UpdateRun(runningRecord)));
         assertThat(store().admitRun(busy.sessionId(), draft, QUEUE_LIMIT).queuePosition())
@@ -800,16 +800,31 @@ public abstract class AbstractExecutionStoreContract {
         Instant finishedAt = Instant.EPOCH.plusSeconds(10);
         RunRecord cancelled = new RunRecord(run.runId(), run.sessionId(), RunStatus.CANCELLED, run.callerRef(),
                 run.requestId(), run.configHash(), run.input(), FinishCause.CANCELLED, run.turnCount(),
-                run.usage(), run.createdAt(), finishedAt);
+                run.interruptions(), run.usage(), run.createdAt(), finishedAt);
         assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
                 List.of(new UpdateRun(cancelled)))).isTrue();
 
         RunRecord running = new RunRecord(run.runId(), run.sessionId(), RunStatus.RUNNING, run.callerRef(),
-                run.requestId(), run.configHash(), run.input(), null, run.turnCount(), run.usage(),
-                run.createdAt(), null);
+                run.requestId(), run.configHash(), run.input(), null, run.turnCount(), run.interruptions(),
+                run.usage(), run.createdAt(), null);
         assertThat(store().commit(session.sessionId(), run.runId(), mine, LEASE,
                 List.of(new UpdateRun(running)))).as("终态不能被覆盖回运行中").isFalse();
         assertThat(store().run(run.runId())).contains(cancelled);
+    }
+
+    @Test
+    void shouldPersistTheInterruptionCount() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken token = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), token, LEASE);
+        RunRecord interrupted = new RunRecord(run.runId(), run.sessionId(), RunStatus.RUNNING, run.callerRef(),
+                run.requestId(), run.configHash(), run.input(), null, run.turnCount(), 3, run.usage(),
+                run.createdAt(), null);
+        assertThat(store().commit(session.sessionId(), run.runId(), token, LEASE,
+                List.of(new UpdateRun(interrupted)))).isTrue();
+
+        assertThat(store().run(run.runId()).orElseThrow().interruptions()).isEqualTo(3);
     }
 
     @Test
@@ -857,7 +872,7 @@ public abstract class AbstractExecutionStoreContract {
         store().acquire(session.sessionId(), run.runId(), token, LEASE);
         RunRecord cancelled = new RunRecord(run.runId(), run.sessionId(), RunStatus.CANCELLED, run.callerRef(),
                 run.requestId(), run.configHash(), run.input(), FinishCause.CANCELLED, run.turnCount(),
-                run.usage(), run.createdAt(), Instant.EPOCH);
+                run.interruptions(), run.usage(), run.createdAt(), Instant.EPOCH);
         store().commit(session.sessionId(), run.runId(), token, LEASE, List.of(new UpdateRun(cancelled)));
 
         assertThat(store().appendRunInput(run.runId(), "补充", Instant.EPOCH)).isFalse();
@@ -871,7 +886,7 @@ public abstract class AbstractExecutionStoreContract {
         HolderToken token = HolderToken.issue();
         store().acquire(session.sessionId(), run.runId(), token, LEASE);
         RunRecord finishing = new RunRecord(run.runId(), run.sessionId(), RunStatus.FINISHING, run.callerRef(),
-                run.requestId(), run.configHash(), run.input(), null, run.turnCount(),
+                run.requestId(), run.configHash(), run.input(), null, run.turnCount(), run.interruptions(),
                 run.usage(), run.createdAt(), null);
         store().commit(session.sessionId(), run.runId(), token, LEASE, List.of(new UpdateRun(finishing)));
 
@@ -903,8 +918,8 @@ public abstract class AbstractExecutionStoreContract {
         store().acquire(session.sessionId(), first.runId(), mine, LEASE);
         ToolLedgerRecord firstLedger = ledger(first, CALL_ONE, RiskLevel.READ_ONLY, true);
         RunRecord running = new RunRecord(first.runId(), first.sessionId(), RunStatus.RUNNING, first.callerRef(),
-                first.requestId(), first.configHash(), first.input(), null, first.turnCount(), first.usage(),
-                first.createdAt(), null);
+                first.requestId(), first.configHash(), first.input(), null, first.turnCount(),
+                first.interruptions(), first.usage(), first.createdAt(), null);
         store().commit(session.sessionId(), first.runId(), mine, LEASE,
                 List.of(new AppendToolLedger(firstLedger), new UpdateRun(running)));
         store().commit(session.sessionId(), first.runId(), mine, LEASE, List.of(new ReleaseExecutionRight()));

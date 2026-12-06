@@ -606,7 +606,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 }
                 return new RunRecord(new RunId(Long.toString(keys.getLong(1))), sessionId, RunStatus.QUEUED,
                         draft.callerRef(), draft.requestId(), draft.configHash(), draft.input(), null, NO_TURNS,
-                        Usage.NONE, draft.createdAt(), null);
+                        NO_TURNS, Usage.NONE, draft.createdAt(), null);
             }
         }
     }
@@ -1289,19 +1289,20 @@ public final class JdbcExecutionStore implements ExecutionStore {
      * @throws SQLException 执行失败
      */
     private boolean update(Connection connection, RunRecord run) throws SQLException {
-        String sql = "UPDATE " + runTable + " SET status = ?, finish_cause = ?, turn_count = ?, token_in = ?,"
-                + " token_out = ?, finished_at = ? WHERE id = ? AND status NOT IN (?, ?, ?)";
+        String sql = "UPDATE " + runTable + " SET status = ?, finish_cause = ?, turn_count = ?, interruptions = ?,"
+                + " token_in = ?, token_out = ?, finished_at = ? WHERE id = ? AND status NOT IN (?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, run.status().name());
             statement.setString(2, run.finishCause() == null ? null : run.finishCause().name());
             statement.setInt(3, run.turnCount());
-            statement.setInt(4, run.usage().inputTokens());
-            statement.setInt(5, run.usage().outputTokens());
-            statement.setObject(6, run.finishedAt() == null ? null : local(run.finishedAt()));
-            statement.setLong(7, requiredId(run.runId()));
-            statement.setString(8, RunStatus.COMPLETED.name());
-            statement.setString(9, RunStatus.FAILED.name());
-            statement.setString(10, RunStatus.CANCELLED.name());
+            statement.setInt(4, run.interruptions());
+            statement.setInt(5, run.usage().inputTokens());
+            statement.setInt(6, run.usage().outputTokens());
+            statement.setObject(7, run.finishedAt() == null ? null : local(run.finishedAt()));
+            statement.setLong(8, requiredId(run.runId()));
+            statement.setString(9, RunStatus.COMPLETED.name());
+            statement.setString(10, RunStatus.FAILED.name());
+            statement.setString(11, RunStatus.CANCELLED.name());
             return statement.executeUpdate() == 1;
         }
     }
@@ -1374,7 +1375,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 RunStatus.valueOf(result.getString("status")), result.getString("caller_ref"),
                 result.getString("request_id"), new ConfigSnapshotHash(result.getString("config_hash")),
                 result.getString("input_text"), cause == null ? null : FinishCause.valueOf(cause),
-                result.getInt("turn_count"), new Usage(result.getInt("token_in"), result.getInt("token_out")),
+                result.getInt("turn_count"), result.getInt("interruptions"),
+                new Usage(result.getInt("token_in"), result.getInt("token_out")),
                 instant(result, "created_at"), instant(result, "finished_at"));
     }
 
@@ -1400,7 +1402,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     private static String runColumns() {
         return "id, session_id, status, caller_ref, request_id, config_hash, input_text, finish_cause, turn_count,"
-                + " token_in, token_out, created_at, finished_at";
+                + " interruptions, token_in, token_out, created_at, finished_at";
     }
 
     /**

@@ -33,7 +33,7 @@ class RunTest {
 
     private static RunRecord recordWithStatus(RunStatus status) {
         return new RunRecord(new RunId("1"), new SessionId("1"), status, CALLER, null,
-                new ConfigSnapshotHash("abc123"), INPUT, null, 0, Usage.NONE, T0, null);
+                new ConfigSnapshotHash("abc123"), INPUT, null, 0, 0, Usage.NONE, T0, null);
     }
 
     @Test
@@ -85,6 +85,15 @@ class RunTest {
 
         assertThat(run.record().turnCount()).isEqualTo(1);
         assertThat(run.record().usage()).isEqualTo(new Usage(5, 6));
+    }
+
+    @Test
+    void shouldCountInterruptionsAndClearThemWhenANewStateIsCommitted() {
+        Run interrupted = Run.restore(recordWithStatus(RunStatus.RUNNING)).interrupted();
+
+        assertThat(interrupted.record().interruptions()).isEqualTo(1);
+        assertThat(interrupted.recordTurn(new Usage(1, 1)).record().interruptions()).isZero();
+        assertThat(Run.restore(interrupted.record()).recordUsage(new Usage(1, 1)).record().interruptions()).isZero();
     }
 
     @Test

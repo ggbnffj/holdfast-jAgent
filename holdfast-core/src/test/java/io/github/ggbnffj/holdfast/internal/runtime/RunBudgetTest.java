@@ -95,7 +95,7 @@ class RunBudgetTest {
      */
     private static RunRecord record(int turns) {
         return new RunRecord(RUN, SESSION, RunStatus.RUNNING, "alice", null, new ConfigSnapshotHash("abc123"),
-                "你好", null, turns, USAGE, START, null);
+                "你好", null, turns, 0, USAGE, START, null);
     }
 
     /**

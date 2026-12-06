@@ -4,6 +4,7 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.UnknownOutcome;
 import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.governance.Holder;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
@@ -42,9 +43,12 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -145,6 +149,10 @@ final class RunAttempt {
     /** 被取消的调用补写的结果正文。 */
     private static final String CANCELLED_RESULT = "运行已取消，本次调用没有返回结果";
 
+    /** 不可重放写调用结果未知时回传模型的错误结果正文。 */
+    private static final String UNKNOWN_OUTCOME_RESULT =
+            "写调用结果未知：接管时发现这次调用已经派发但结果没有落库，是否生效需人工核对";
+
     /** 发起这次尝试的内核。 */
     private final Kernel kernel;
 
@@ -230,7 +238,7 @@ final class RunAttempt {
             }
             List<Entry> stored = kernel.store().entries(sessionId, FIRST_SEQ);
             if (hasRunStarted(stored)) {
-                recover(current, token, stored);
+                recover(current, token, stored, false);
             } else {
                 run(current, token, stored);
             }
@@ -285,7 +293,7 @@ final class RunAttempt {
         if (current.status() != RunStatus.RUNNING && current.status() != RunStatus.RECOVERING) {
             return false;
         }
-        recover(current, token, kernel.store().entries(sessionId, FIRST_SEQ));
+        recover(current, token, kernel.store().entries(sessionId, FIRST_SEQ), true);
         return true;
     }
 
@@ -293,18 +301,29 @@ final class RunAttempt {
      * 从存储重建并续跑：先流转到恢复中，再核对配置快照、工具参数结构与条目结构版本；
      * 把已落库的半截回答写成中止条目，追加运行续跑条目并进入运行中，然后从已落库的回合之后继续主循环。
      *
-     * @param current 恢复前的运行记录
-     * @param token   持有者令牌
-     * @param stored  会话里已经落库的条目
+     * 崩溃接管才计一次被打断并检查重试上限；优雅停机写回排队的运行只是换一个持有者，不计数。
+     * 台账里未结的调用按状态与工具属性分流：待派发照常派发；派发中且只读或声明可重放的重跑，沿用原调用标识；
+     * 派发中、写且不可重放的结果未知，默认停下交人工、运行以待对账结束，工具声明回传模型的写成错误结果。
+     *
+     * @param current     恢复前的运行记录
+     * @param token       持有者令牌
+     * @param stored      会话里已经落库的条目
+     * @param interrupted 这次是不是崩溃接管，是时计一次被打断
      */
-    private void recover(RunRecord current, HolderToken token, List<Entry> stored) {
-        Run recovering = Run.restore(current).beginRecovery();
+    private void recover(RunRecord current, HolderToken token, List<Entry> stored, boolean interrupted) {
+        Run recovering = interrupted ? Run.restore(current).interrupted() : Run.restore(current);
+        if (recovering.record().status() != RunStatus.RECOVERING) {
+            recovering = recovering.beginRecovery();
+        }
         SessionState state = SessionState.load(sessionId, stored);
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
         if (!holder.commit(List.of(new ExecutionStore.UpdateRun(recovering.record())))) {
             lost();
             return;
+        }
+        if (interrupted) {
+            kernel.telemetry().runTakenOver(runId, recovering.record().interruptions());
         }
         ConfigSnapshot snapshot = kernel.store().configSnapshot(current.configHash()).orElse(null);
         if (snapshot == null) {
@@ -329,10 +348,6 @@ final class RunAttempt {
             failRecovery(recovering, state, holder, "条目结构版本不可迁移");
             return;
         }
-        if (hasOpenToolCalls()) {
-            failRecovery(recovering, state, holder, "台账里还有未结的调用");
-            return;
-        }
 
         int turnNo = current.turnCount() + 1;
         String partial = kernel.store().progress(runId).orElse("");
@@ -346,6 +361,16 @@ final class RunAttempt {
             }
             state.confirm();
         }
+        if (interrupted && recovering.record().interruptions() >= kernel.restartLimit()) {
+            kernel.telemetry().restartLimitReached(runId, kernel.restartLimit());
+            stopRecovery(recovering, state, holder, FinishCause.RESTART_LIMIT);
+            return;
+        }
+        RecoveryPlan plan = planRecovery(recovering, state, holder);
+        if (!plan.proceed()) {
+            return;
+        }
+
         Run running = recovering.resume();
         Entry resumed = state.propose(runId, OUTSIDE_TURNS, new EntryPayload.RunResumed());
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(resumed),
@@ -356,10 +381,15 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.RunResuming(sessionId, resumed.seq(), runId));
 
+        ToolReplay replay = replayOpenToolCalls(running, plan.calls(), state, definition, holder);
+        if (!replay.proceed()) {
+            return;
+        }
+
         int contextWindow = kernel.contextWindow(definition.modelChannel());
         ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow));
         RunBudget budget = RunBudget.restore(running.record(), definition, state.entries());
-        loop(running, state, holder, definition, assembler, budget, turnNo, false);
+        loop(running, state, holder, definition, assembler, budget, turnNo, replay.rejectedWrite());
     }
 
     /**
@@ -371,7 +401,7 @@ final class RunAttempt {
     private void finishFinishingCrash(RunRecord current, HolderToken token) {
         boolean cancelled = kernel.store().cancelRequested(runId);
         FinishCause cause = cancelled ? FinishCause.CANCELLED : FinishCause.RECOVERY_FAILED;
-        Run finished = Run.restore(current).settle(cause, kernel.clock().now());
+        Run finished = Run.restore(current).interrupted().settle(cause, kernel.clock().now());
         SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
@@ -384,6 +414,7 @@ final class RunAttempt {
             return;
         }
         state.confirm();
+        kernel.telemetry().runTakenOver(runId, finished.record().interruptions());
         RunOutcome outcome = new RunOutcome(runId, sessionId, finished.record().status(), cause,
                 cancelled ? lastAssistantText(state.entries()) : "", finished.record().usage());
         if (cancelled) {
@@ -406,18 +437,30 @@ final class RunAttempt {
      */
     private void failRecovery(Run recovering, SessionState state, Holder holder, String detail) {
         LOGGER.warn(RECOVERY_FAILED_LOG, detail);
-        Run failed = recovering.recoveryFailed(kernel.clock().now());
+        stopRecovery(recovering, state, holder, FinishCause.RECOVERY_FAILED);
+    }
+
+    /**
+     * 恢复中直接结束：待对账与重试超限走这里。写结束条目、进入终态并释放执行权。
+     *
+     * @param recovering 恢复中的运行
+     * @param state      会话状态
+     * @param holder     持有者
+     * @param cause      结束原因
+     */
+    private void stopRecovery(Run recovering, SessionState state, Holder holder, FinishCause cause) {
+        Run stopped = recovering.recoverySettled(cause, kernel.clock().now());
         Entry entry = state.propose(runId, OUTSIDE_TURNS,
-                new EntryPayload.RunFinished(RunStatus.FAILED, FinishCause.RECOVERY_FAILED, failed.record().usage()));
+                new EntryPayload.RunFinished(RunStatus.FAILED, cause, stopped.record().usage()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
-                new ExecutionStore.UpdateRun(failed.record()), new ExecutionStore.UpdateProgress(""),
+                new ExecutionStore.UpdateRun(stopped.record()), new ExecutionStore.UpdateProgress(""),
                 new ExecutionStore.ReleaseExecutionRight()))) {
             lost();
             return;
         }
         state.confirm();
-        RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED, FinishCause.RECOVERY_FAILED, "",
-                failed.record().usage());
+        RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED, cause, "",
+                stopped.record().usage());
         signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
         signals.complete(outcome);
         kernel.releaseRun(runId);
@@ -436,17 +479,226 @@ final class RunAttempt {
     }
 
     /**
-     * 台账里是否有还没结束的调用。恢复规则在下一票实现，本票遇到时按恢复失败处理，不猜测是否已经执行。
+     * 恢复时先按台账做决定：待派发、派发中且只读或声明可重放的重新执行；派发中、写且不可重放的
+     * 结果未知，默认停下交人工，工具声明回传模型的写成错误结果。决定在恢复中做完，执行在重建完成后进行。
      *
-     * @return 有待派发或派发中的调用时为 true
+     * @param recovering 恢复中的运行
+     * @param state      会话状态
+     * @param holder     持有者
+     * @return 计划，proceed 为 false 时运行已经结束或已经失去执行权
      */
-    private boolean hasOpenToolCalls() {
+    private RecoveryPlan planRecovery(Run recovering, SessionState state, Holder holder) {
+        Map<String, ToolLedgerRecord> open = new HashMap<>();
         for (ToolLedgerRecord record : kernel.store().toolCalls(runId)) {
-            if (record.status() == ToolLedgerStatus.PENDING || record.status() == ToolLedgerStatus.DISPATCHING) {
-                return true;
+            if (record.status() != ToolLedgerStatus.FINISHED) {
+                open.put(record.callId(), record);
             }
         }
-        return false;
+        if (open.isEmpty()) {
+            return new RecoveryPlan(true, List.of());
+        }
+        Set<Integer> truncatedTurns = new HashSet<>();
+        for (Entry entry : state.entries()) {
+            if (entry.runId().equals(runId) && entry.payload() instanceof EntryPayload.AssistantMessage message
+                    && message.finishReason() == FinishReason.LENGTH) {
+                truncatedTurns.add(entry.turnNo());
+            }
+        }
+        List<RecoveryCall> calls = new ArrayList<>(open.size());
+        for (Entry entry : state.entries()) {
+            if (!entry.runId().equals(runId)
+                    || !(entry.payload() instanceof EntryPayload.ToolCallRequest call)) {
+                continue;
+            }
+            ToolLedgerRecord ledger = open.remove(call.callId());
+            if (ledger == null) {
+                continue;
+            }
+            boolean truncated = truncatedTurns.contains(entry.turnNo());
+            if (resultUnknown(ledger)) {
+                UnknownOutcome outcome = kernel.tools().unknownOutcomeOf(call.toolName())
+                        .orElse(UnknownOutcome.STOP_FOR_MANUAL);
+                if (outcome == UnknownOutcome.STOP_FOR_MANUAL) {
+                    stopRecovery(recovering, state, holder, FinishCause.RECONCILIATION_REQUIRED);
+                    return new RecoveryPlan(false, List.of());
+                }
+                calls.add(new RecoveryCall(entry, call, ledger, true, truncated));
+            } else {
+                calls.add(new RecoveryCall(entry, call, ledger, false, truncated));
+            }
+        }
+        if (!open.isEmpty()) {
+            failRecovery(recovering, state, holder, "台账里的调用找不到对应的调用条目");
+            return new RecoveryPlan(false, List.of());
+        }
+        return new RecoveryPlan(true, calls);
+    }
+
+    /**
+     * 按计划重新处理未结的调用：结果未知但声明回传模型的写成错误结果，其余重新执行；
+     * 重跑沿用原来的调用标识，结果仍与原调用条目配对。取消、失权与停机沿用正常派发路径的协议，
+     * 取消时仍在宽限之外运行的工具只补结果、不结束台账，继续占用并发许可。
+     *
+     * @param run        运行中的运行
+     * @param calls      计划里的调用，按原来的顺序
+     * @param state      会话状态
+     * @param definition 运行钉住的智能体定义
+     * @param holder     持有者
+     * @return 处理结果，proceed 为 false 时已经结束或失去执行权
+     */
+    private ToolReplay replayOpenToolCalls(Run run, List<RecoveryCall> calls, SessionState state,
+            AgentDefinition definition, Holder holder) {
+        boolean rejectedWrite = false;
+        int turnNo = calls.isEmpty() ? OUTSIDE_TURNS : calls.get(0).entry().turnNo();
+        for (int index = 0; index < calls.size(); index++) {
+            if (rightLost()) {
+                stopAfterLost();
+                return new ToolReplay(false, rejectedWrite);
+            }
+            if (signals.shutdownRequested()) {
+                settleShutdown(run, holder, null, 0L);
+                return new ToolReplay(false, rejectedWrite);
+            }
+            if (cancelled()) {
+                settleCancelled(run, state, holder, turnNo, callEntries(calls, index), 0, null, 0L);
+                return new ToolReplay(false, rejectedWrite);
+            }
+            RecoveryCall recovery = calls.get(index);
+            if (recovery.handBack()) {
+                if (!handBackUnknownOutcome(recovery.entry(), recovery.call(), recovery.ledger(), state, holder)) {
+                    return new ToolReplay(false, rejectedWrite);
+                }
+                continue;
+            }
+            ToolContext context = new ToolContext(callerRef, definition.key(), runId, recovery.call().callId(),
+                    cancellation);
+            ToolInvocation invocation;
+            long durationMillis = 0L;
+            signals.publish(new AgentEvent.ToolStarted(sessionId, recovery.entry().seq(), runId,
+                    recovery.call().callId(), recovery.call().toolName(), ToolStatus.RUNNING));
+            ToolCatalog.ToolCallPlan plan = kernel.tools().prepare(context, recovery.call().toolName(),
+                    recovery.call().arguments(), definition.tools(), recovery.truncated());
+            if (plan.rejection().isPresent()) {
+                invocation = plan.rejection().get();
+                rejectedWrite = rejectedWrite || plan.rejectedByApproval();
+            } else {
+                if (plan.requiresPermit() && recovery.ledger().status() == ToolLedgerStatus.PENDING
+                        && !holder.commit(List.of(
+                                new ExecutionStore.PermitToolLedger(context.idempotencyKey())))) {
+                    lost();
+                    return new ToolReplay(false, rejectedWrite);
+                }
+                long started = kernel.clock().nanoTime();
+                ToolExecution execution = kernel.tools().execute(plan, cancellation);
+                durationMillis = elapsedMillis(started);
+                if (execution.cancelled()) {
+                    if (!cancelReplayCall(recovery, context, execution, durationMillis, state, holder)) {
+                        return new ToolReplay(false, rejectedWrite);
+                    }
+                    settleCancelled(run, state, holder, turnNo, callEntries(calls, index + 1), 0, null, 0L);
+                    return new ToolReplay(false, rejectedWrite);
+                }
+                invocation = execution.invocation();
+            }
+            Entry result = state.propose(runId, recovery.entry().turnNo(),
+                    new EntryPayload.ToolResult(recovery.call().callId(), invocation.status(),
+                            invocation.content(), invocation.truncated()));
+            if (!holder.commit(List.of(new ExecutionStore.AppendEntry(result),
+                    new ExecutionStore.FinishToolLedger(context.idempotencyKey(), durationMillis)))) {
+                lost();
+                return new ToolReplay(false, rejectedWrite);
+            }
+            state.confirm();
+            signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId,
+                    recovery.call().callId(), recovery.call().toolName(), invocation.status()));
+        }
+        return new ToolReplay(true, rejectedWrite);
+    }
+
+    /**
+     * 补写一次因取消而中断的重跑调用：结果写成已取消；工具在宽限时间内退出时同时结束台账，
+     * 超过宽限的只补结果、保留台账并继续占用并发许可，与正常派发路径一致。
+     *
+     * @param recovery       计划里的调用
+     * @param context        调用上下文
+     * @param execution      被取消的执行结果
+     * @param durationMillis 已经执行的毫秒数
+     * @param state          会话状态
+     * @param holder         持有者
+     * @return 提交成功时为 true
+     */
+    private boolean cancelReplayCall(RecoveryCall recovery, ToolContext context, ToolExecution execution,
+            long durationMillis, SessionState state, Holder holder) {
+        Entry result = state.propose(runId, recovery.entry().turnNo(),
+                new EntryPayload.ToolResult(recovery.call().callId(), ToolStatus.CANCELLED, CANCELLED_RESULT,
+                        false));
+        List<ExecutionStore.Write> writes = new ArrayList<>(2);
+        writes.add(new ExecutionStore.AppendEntry(result));
+        if (awaitExit(execution.exit())) {
+            writes.add(new ExecutionStore.FinishToolLedger(context.idempotencyKey(), durationMillis));
+        } else {
+            kernel.telemetry().toolLeftBehind(runId, execution.callId(), durationMillis);
+            deferPermit(execution.exit());
+        }
+        if (!holder.commit(writes)) {
+            lost();
+            return false;
+        }
+        state.confirm();
+        signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, recovery.call().callId(),
+                recovery.call().toolName(), ToolStatus.CANCELLED));
+        return true;
+    }
+
+    /**
+     * 从计划里的指定位置起取出原来的工具调用条目，交给取消收尾补写结果。
+     *
+     * @param calls     计划里的调用
+     * @param fromIndex 从这里开始
+     * @return 工具调用条目
+     */
+    private static List<Entry> callEntries(List<RecoveryCall> calls, int fromIndex) {
+        List<Entry> entries = new ArrayList<>(calls.size() - fromIndex);
+        for (int index = fromIndex; index < calls.size(); index++) {
+            entries.add(calls.get(index).entry());
+        }
+        return entries;
+    }
+
+    /**
+     * 台账是不是「写调用已派发但结果未知」：派发中、不是只读、也没有声明可重放。
+     *
+     * @param ledger 台账行
+     * @return 结果未知时为 true
+     */
+    private static boolean resultUnknown(ToolLedgerRecord ledger) {
+        return ledger.status() == ToolLedgerStatus.DISPATCHING
+                && ledger.riskLevel() != RiskLevel.READ_ONLY && !ledger.replaySafe();
+    }
+
+    /**
+     * 把结果未知的写调用作为错误结果回传模型：写一条失败的工具结果条目并结束台账行，工具本身不再执行。
+     *
+     * @param callEntry 原来的工具调用条目
+     * @param call      调用内容
+     * @param ledger    台账行
+     * @param state     会话状态
+     * @param holder    持有者
+     * @return 提交成功时为 true
+     */
+    private boolean handBackUnknownOutcome(Entry callEntry, EntryPayload.ToolCallRequest call,
+            ToolLedgerRecord ledger, SessionState state, Holder holder) {
+        Entry result = state.propose(runId, callEntry.turnNo(), new EntryPayload.ToolResult(call.callId(),
+                ToolStatus.FAILED, UNKNOWN_OUTCOME_RESULT, false));
+        if (!holder.commit(List.of(new ExecutionStore.AppendEntry(result),
+                new ExecutionStore.FinishToolLedger(ledger.idempotencyKey(), 0L)))) {
+            lost();
+            return false;
+        }
+        state.confirm();
+        signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
+                call.toolName(), ToolStatus.FAILED));
+        return true;
     }
 
     /**
@@ -1390,6 +1642,43 @@ final class RunAttempt {
      * @param run    压缩之后的运行
      */
     private record CompactResult(CompactStatus status, Run run) {
+    }
+
+    /**
+     * 恢复时处理台账里未结调用的结果。
+     *
+     * @param proceed       是否继续重建并续跑
+     * @param rejectedWrite 重跑时有写调用因需要确认被拒绝
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    private record ToolReplay(boolean proceed, boolean rejectedWrite) {
+    }
+
+    /**
+     * 接管时的重建计划：可以继续时带上需要重新处理的调用。
+     *
+     * @param proceed 是否继续重建并续跑
+     * @param calls   需要重新处理的未结调用，按原来的顺序
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    private record RecoveryPlan(boolean proceed, List<RecoveryCall> calls) {
+    }
+
+    /**
+     * 一个未结调用及它的处理方式。
+     *
+     * @param entry     原来的工具调用条目
+     * @param call      调用内容
+     * @param ledger    台账行
+     * @param handBack  结果未知且声明回传模型，是否只写成错误结果、不重新执行
+     * @param truncated 模型输出被长度截断，整批调用不得执行
+     * @author liushuo
+     * @date 2026/12/06
+     */
+    private record RecoveryCall(Entry entry, EntryPayload.ToolCallRequest call, ToolLedgerRecord ledger,
+            boolean handBack, boolean truncated) {
     }
 
     /**

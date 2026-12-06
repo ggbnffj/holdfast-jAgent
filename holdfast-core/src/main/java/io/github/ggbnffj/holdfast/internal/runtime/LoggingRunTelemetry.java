@@ -10,8 +10,8 @@ import java.time.Instant;
  * 运行遥测的日志实现：每条事件写一行结构化日志。
  *
  * 职责说明：
- * 一期的默认实现。取消协议的三个时刻与遗留调用都记下运行标识、时刻与数量，排查清理慢的问题时据此定位。
- * 只记元数据，不记对话正文。
+ * 一期的默认实现。取消协议的三个时刻、遗留调用、接管与重试超限都记下运行标识、时刻与数量，
+ * 排查清理慢与反复崩溃的问题时据此定位。只记元数据，不记对话正文。
  *
  * 约束说明：
  * 属于内核内部，不在公开面上。日志写入在运行线程上同步完成，只写少量字段。
@@ -101,5 +101,27 @@ final class LoggingRunTelemetry implements RunTelemetry {
     @Override
     public void noProgress(RunId runId, int idleTurns, boolean repeatedCall) {
         LOGGER.warn("run.no-progress runId={} idleTurns={} repeatedCall={}", runId.value(), idleTurns, repeatedCall);
+    }
+
+    /**
+     * 接管。接口说明见运行遥测。
+     *
+     * @param runId         运行标识
+     * @param interruptions 这次打断之后的累计次数
+     */
+    @Override
+    public void runTakenOver(RunId runId, int interruptions) {
+        LOGGER.info("run.takeover runId={} interruptions={}", runId.value(), interruptions);
+    }
+
+    /**
+     * 重试超限。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     * @param limit 次数上限
+     */
+    @Override
+    public void restartLimitReached(RunId runId, int limit) {
+        LOGGER.warn("run.restart-limit runId={} limit={}", runId.value(), limit);
     }
 }

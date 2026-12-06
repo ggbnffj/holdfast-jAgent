@@ -5,11 +5,12 @@ import io.github.ggbnffj.holdfast.port.RunId;
 import java.time.Instant;
 
 /**
- * 运行遥测：取消协议的三个时刻与遗留调用。
+ * 运行遥测：取消协议的三个时刻、遗留调用、接管与重试超限。
  *
  * 职责说明：
- * 取消受理、停止输出、后台清理完成分别发一条事件，超过宽限仍未退出的工具单独发一条遗留事件。
- * 一期只有日志实现；指标适配在遥测票里接到同一组事件上。事件只带元数据，不带对话正文。
+ * 取消受理、停止输出、后台清理完成分别发一条事件，超过宽限仍未退出的工具单独发一条遗留事件；
+ * 租约过期被接管与被打断次数超限也各发一条。一期只有日志实现；指标适配在遥测票里接到同一组事件上。
+ * 事件只带元数据，不带对话正文。
  *
  * 约束说明：
  * 属于内核内部，不在公开面上。实现必须立即返回，不得阻塞运行线程。
@@ -86,5 +87,23 @@ public interface RunTelemetry {
      * @param at    失败时刻
      */
     default void leaseRenewalFailed(RunId runId, Instant at) {
+    }
+
+    /**
+     * 接管：接管者抢到过期租约并开始重建，次数是这次打断之后的累计值。默认什么也不做。
+     *
+     * @param runId         运行标识
+     * @param interruptions 这次打断之后的累计次数
+     */
+    default void runTakenOver(RunId runId, int interruptions) {
+    }
+
+    /**
+     * 重试超限：被打断次数达到上限，运行以重试超限结束。默认什么也不做。
+     *
+     * @param runId 运行标识
+     * @param limit 次数上限
+     */
+    default void restartLimitReached(RunId runId, int limit) {
     }
 }

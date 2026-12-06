@@ -195,7 +195,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
-                    draft.configHash(), draft.input(), null, NO_TURNS, Usage.NONE, draft.createdAt(), null);
+                    draft.configHash(), draft.input(), null, NO_TURNS, NO_TURNS, Usage.NONE, draft.createdAt(), null);
             state.runs.put(runId, record);
             if (key != null) {
                 state.idempotency.put(key, runId);
@@ -660,7 +660,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), RunStatus.CANCELLED,
                     current.callerRef(), current.requestId(), current.configHash(), current.input(),
-                    FinishCause.CANCELLED, current.turnCount(), current.usage(), current.createdAt(), finishedAt));
+                    FinishCause.CANCELLED, current.turnCount(), current.interruptions(), current.usage(),
+                    current.createdAt(), finishedAt));
             return true;
         }
     }

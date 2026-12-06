@@ -37,7 +37,7 @@ class PortVocabularyTest {
 
     private static RunRecord record(RunStatus status, FinishCause cause, String requestId) {
         return new RunRecord(new RunId("r1"), new SessionId("s1"), status, CALLER, requestId,
-                new ConfigSnapshotHash("abc123"), INPUT, cause, NO_TURNS, Usage.NONE, T0, null);
+                new ConfigSnapshotHash("abc123"), INPUT, cause, NO_TURNS, 0, Usage.NONE, T0, null);
     }
 
     @Test

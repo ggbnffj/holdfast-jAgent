@@ -1,15 +1,23 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
+import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.AgentTool;
+import io.github.ggbnffj.holdfast.ToolOption;
+import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.runtime.KernelFixture;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
+import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -20,6 +28,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +37,7 @@ import static io.github.ggbnffj.holdfast.port.EntryType.MESSAGE_ASSISTANT;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_FINISHED;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_RESUMED;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_STARTED;
+import static io.github.ggbnffj.holdfast.port.EntryType.TOOL_RESULT;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -62,7 +72,9 @@ class KillProcessTakeoverTest {
     private JdbcTestDatabase database;
     private Path ready;
     private Path childLog;
+    private Path marker;
     private Process child;
+    private AgentClient client;
 
     @BeforeEach
     void openDatabase() throws IOException {
@@ -70,10 +82,14 @@ class KillProcessTakeoverTest {
         database.drop(TABLE_PREFIX);
         ready = Files.createTempFile("holdfast-takeover-ready", ".txt");
         childLog = Files.createTempFile("holdfast-takeover-child", ".log");
+        marker = Files.createTempFile("holdfast-takeover-marker", ".txt");
     }
 
     @AfterEach
     void cleanUp() {
+        if (client != null) {
+            KernelFixture.shutdown(client);
+        }
         if (child != null && child.isAlive()) {
             child.destroyForcibly();
         }
@@ -82,12 +98,13 @@ class KillProcessTakeoverTest {
         }
         deleteQuietly(ready);
         deleteQuietly(childLog);
+        deleteQuietly(marker);
     }
 
     @Test
     void shouldTakeOverAfterTheHoldersProcessIsKilled() throws Exception {
         ExecutionStore store = database.store(TABLE_PREFIX, true);
-        child = launch();
+        child = launch(TakeoverChildMain.MODE_MODEL, null);
         String content = awaitReady();
         String sessionId = valueOf(content, SESSION_PREFIX);
         String runId = valueOf(content, RUN_PREFIX);
@@ -96,7 +113,7 @@ class KillProcessTakeoverTest {
         assertThat(child.waitFor(START_WAIT.toSeconds(), TimeUnit.SECONDS)).as("子进程已经退出").isTrue();
 
         ScriptedFakeModel model = new ScriptedFakeModel().willReply(ANSWER, new Usage(1, 1));
-        KernelFixture.client(store, model, TakeoverChildMain.definition(), LEASE, SCAN);
+        client = KernelFixture.client(store, model, TakeoverChildMain.definition(), LEASE, SCAN);
         RunStatus status = awaitStatus(store, runId, COMPLETE_WAIT);
         assertThat(status).isEqualTo(RunStatus.COMPLETED);
 
@@ -107,6 +124,53 @@ class KillProcessTakeoverTest {
                 .extracting(entry -> ((EntryPayload.AssistantMessage) entry.payload()).text())
                 .contains(ANSWER);
         assertThat(entries).filteredOn(entry -> entry.type() == RUN_FINISHED).hasSize(1);
+    }
+
+    @Test
+    void shouldNotReplayAnUnreplayableWriteWhenTheHolderIsKilled() throws Exception {
+        ExecutionStore store = database.store(TABLE_PREFIX, true);
+        child = launch(TakeoverChildMain.MODE_WRITE, marker);
+        String content = awaitReady();
+        String sessionId = valueOf(content, SESSION_PREFIX);
+        String runId = valueOf(content, RUN_PREFIX);
+        assertThat(awaitMarker(TakeoverChildMain.CALLED)).withFailMessage("子进程的写工具没有进入：%s",
+                read(childLog)).isTrue();
+
+        child.destroyForcibly();
+        assertThat(child.waitFor(START_WAIT.toSeconds(), TimeUnit.SECONDS)).as("子进程已经退出").isTrue();
+
+        ScriptedFakeModel model = new ScriptedFakeModel();
+        client = KernelFixture.client(store, model, TakeoverChildMain.writeDefinition(), LEASE, SCAN,
+                new SimpleJsonCodec(), new TransferProbe(marker));
+        RunStatus status = awaitStatus(store, runId, COMPLETE_WAIT);
+        assertThat(status).isEqualTo(RunStatus.FAILED);
+
+        RunRecord run = store.run(new RunId(runId)).orElseThrow();
+        assertThat(run.finishCause()).isEqualTo(FinishCause.RECONCILIATION_REQUIRED);
+        assertThat(run.interruptions()).isEqualTo(1);
+        assertThat(store.toolCalls(new RunId(runId))).singleElement()
+                .satisfies(ledger -> assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.DISPATCHING));
+        assertThat(markerLines()).as("不可重放的写调用不重复执行").containsExactly(TakeoverChildMain.CALLED);
+        List<Entry> entries = store.entries(new SessionId(sessionId), 0L);
+        assertThat(entries).filteredOn(entry -> entry.type() == TOOL_RESULT).isEmpty();
+        assertThat(entries).filteredOn(entry -> entry.type() == RUN_RESUMED).isEmpty();
+        assertThat(entries).filteredOn(entry -> entry.type() == RUN_FINISHED).hasSize(1);
+    }
+
+    private boolean awaitMarker(String line) throws InterruptedException {
+        long deadline = System.nanoTime() + START_WAIT.toNanos();
+        while (System.nanoTime() < deadline && !markerLines().contains(line)) {
+            Thread.sleep(POLL.toMillis());
+        }
+        return markerLines().contains(line);
+    }
+
+    private List<String> markerLines() {
+        try {
+            return Files.readAllLines(marker, StandardCharsets.UTF_8);
+        } catch (IOException exception) {
+            return List.of();
+        }
     }
 
     private String awaitReady() throws InterruptedException {
@@ -146,14 +210,15 @@ class KillProcessTakeoverTest {
         return record.status();
     }
 
-    private Process launch() throws IOException {
+    private Process launch(String mode, Path marker) throws IOException {
         String java = ProcessHandle.current().info().command().orElse("java");
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         ProcessBuilder builder = new ProcessBuilder(java, "-cp", classpath, TakeoverChildMain.class.getName(),
                 System.getProperty(PROPERTY_PREFIX + ".url"),
                 System.getProperty(PROPERTY_PREFIX + ".user", DEFAULT_USER),
                 System.getProperty(PROPERTY_PREFIX + ".password", ""),
-                TABLE_PREFIX, String.valueOf(LEASE_MILLIS), ready.toString());
+                TABLE_PREFIX, String.valueOf(LEASE_MILLIS), ready.toString(), mode,
+                marker == null ? "" : marker.toString());
         builder.redirectErrorStream(true);
         builder.redirectOutput(childLog.toFile());
         return builder.start();
@@ -174,6 +239,43 @@ class KillProcessTakeoverTest {
             }
         } catch (IOException exception) {
             // 临时文件删除失败不影响用例结论。
+        }
+    }
+
+    /**
+     * 父进程的写工具替身：注解与参数结构和子进程的工具完全一致，保证配置快照里的工具结构哈希对得上。
+     * 接管方如果错误地重跑这次调用，会在标记文件里留下第二行。
+     */
+    private static final class TransferProbe {
+
+        /** 标记文件。 */
+        private final Path marker;
+
+        /**
+         * 用标记文件构造。
+         *
+         * @param marker 标记文件
+         */
+        TransferProbe(Path marker) {
+            this.marker = marker;
+        }
+
+        /**
+         * 被错误重跑时留下痕迹。
+         *
+         * @param amount 金额
+         * @return 不会用到
+         */
+        @AgentTool(name = TakeoverChildMain.TRANSFER_TOOL, description = "转账", riskLevel = RiskLevel.WRITE,
+                requiresApproval = ToolOption.DISABLED)
+        public String transfer(@ToolParam(value = "金额", name = "amount") String amount) {
+            try {
+                Files.writeString(marker, "REPLAYED\n", StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException exception) {
+                throw new IllegalStateException("写标记文件失败", exception);
+            }
+            return "transferred:" + amount;
         }
     }
 }

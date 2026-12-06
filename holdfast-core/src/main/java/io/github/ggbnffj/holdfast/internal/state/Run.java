@@ -33,6 +33,9 @@ public final class Run {
     /** 每记录一个回合，回合数加一。 */
     private static final int ONE_TURN = 1;
 
+    /** 成功提交新状态之后的被打断次数。 */
+    private static final int NO_INTERRUPTIONS = 0;
+
     /** 当前的运行记录。 */
     private final RunRecord record;
 
@@ -46,7 +49,8 @@ public final class Run {
     }
 
     /**
-     * 用一条已经落库的运行记录恢复聚合，供接管者从收尾中直接走结束路径。不做状态流转。
+     * 用一条已经落库的运行记录恢复聚合：供接管者重建状态、从收尾中直接走结束路径，或转入恢复中之前使用。
+     * 不做状态流转。
      *
      * @param record 运行记录
      * @return 包住这条记录的运行
@@ -90,18 +94,32 @@ public final class Run {
     }
 
     /**
-     * 恢复失败：版本不兼容时从恢复中直接进入失败终态。不猜测、不续跑。
+     * 记一次被打断：进程死亡后由接管者调用，次数加一，其余字段不变。
      *
-     * @param at 结束时间
-     * @return 失败终态的运行
+     * @return 次数加一后的运行
+     */
+    public Run interrupted() {
+        RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
+                record.requestId(), record.configHash(), record.input(), record.finishCause(), record.turnCount(),
+                record.interruptions() + 1, record.usage(), record.createdAt(), record.finishedAt());
+        return new Run(counted);
+    }
+
+    /**
+     * 恢复中直接结束：版本不兼容、待对账或重试超限时，从恢复中进入结束原因对应的终态。不猜测、不续跑。
+     *
+     * @param cause 结束原因
+     * @param at    结束时间
+     * @return 终态的运行
      * @throws IllegalStateException 运行不在恢复中
      */
-    public Run recoveryFailed(Instant at) {
-        RunStatusMachine.requireTransition(record.status(), RunStatus.FAILED);
-        RunRecord failed = new RunRecord(record.runId(), record.sessionId(), RunStatus.FAILED, record.callerRef(),
-                record.requestId(), record.configHash(), record.input(), FinishCause.RECOVERY_FAILED,
-                record.turnCount(), record.usage(), record.createdAt(), at);
-        return new Run(failed);
+    public Run recoverySettled(FinishCause cause, Instant at) {
+        RunStatus terminal = Objects.requireNonNull(cause, "结束原因不能为空").terminalStatus();
+        RunStatusMachine.requireTransition(record.status(), terminal);
+        RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
+                record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
+                record.interruptions(), record.usage(), record.createdAt(), at);
+        return new Run(settled);
     }
 
     /**
@@ -138,13 +156,13 @@ public final class Run {
         RunStatus terminal = Objects.requireNonNull(cause, "结束原因不能为空").terminalStatus();
         RunStatusMachine.requireTransition(record.status(), terminal);
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
-                record.requestId(), record.configHash(), record.input(), cause, record.turnCount(), record.usage(),
-                record.createdAt(), at);
+                record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
+                record.interruptions(), record.usage(), record.createdAt(), at);
         return new Run(settled);
     }
 
     /**
-     * 记录一个回合：回合数加一，用量累加。
+     * 记录一个回合：回合数加一，用量累加。成功提交新状态之后被打断次数清零。
      *
      * @param turnUsage 这个回合的用量
      * @return 计数更新后的运行
@@ -156,12 +174,12 @@ public final class Run {
         }
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount() + ONE_TURN,
-                record.usage().plus(turnUsage), record.createdAt(), null);
+                NO_INTERRUPTIONS, record.usage().plus(turnUsage), record.createdAt(), null);
         return new Run(counted);
     }
 
     /**
-     * 记录一笔不产生回合的用量，例如压缩时的摘要调用：只累加用量，不动回合数。
+     * 记录一笔不产生回合的用量，例如压缩时的摘要调用：只累加用量，不动回合数。成功提交新状态之后被打断次数清零。
      *
      * @param extraUsage 这笔用量
      * @return 用量更新后的运行
@@ -173,7 +191,7 @@ public final class Run {
         }
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount(),
-                record.usage().plus(extraUsage), record.createdAt(), null);
+                NO_INTERRUPTIONS, record.usage().plus(extraUsage), record.createdAt(), null);
         return new Run(counted);
     }
 
@@ -195,7 +213,7 @@ public final class Run {
      */
     private static RunRecord withStatus(RunRecord source, RunStatus status) {
         return new RunRecord(source.runId(), source.sessionId(), status, source.callerRef(), source.requestId(),
-                source.configHash(), source.input(), null, source.turnCount(), source.usage(), source.createdAt(),
-                null);
+                source.configHash(), source.input(), null, source.turnCount(), source.interruptions(),
+                source.usage(), source.createdAt(), null);
     }
 }

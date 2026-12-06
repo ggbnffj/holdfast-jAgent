@@ -108,6 +108,9 @@ final class Kernel implements AgentClient {
     /** 排队巡检的默认周期。 */
     private static final Duration DEFAULT_SCAN_INTERVAL = Duration.ofSeconds(1);
 
+    /** 被打断次数的默认上限。 */
+    private static final int DEFAULT_RESTART_LIMIT = 5;
+
     /** 巡检线程名。 */
     private static final String SWEEP_THREAD_NAME = "holdfast-sweep";
 
@@ -195,6 +198,9 @@ final class Kernel implements AgentClient {
     /** 巡检周期缺失。 */
     private static final String SCAN_INTERVAL_REQUIRED = "巡检周期不能为空";
 
+    /** 被打断次数上限不是正数。 */
+    private static final String RESTART_LIMIT_INVALID = "被打断次数上限必须为正数";
+
     /** 要取消的运行不存在。 */
     private static final String RUN_ABSENT = "运行不存在：";
 
@@ -279,6 +285,9 @@ final class Kernel implements AgentClient {
     /** 是否自动接管租约过期的运行。 */
     private final boolean recoveryEnabled;
 
+    /** 被崩溃打断次数达到这个上限后，运行以重试超限结束。 */
+    private final int restartLimit;
+
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
@@ -316,6 +325,7 @@ final class Kernel implements AgentClient {
      * @param queueLimit 每会话排队运行数上限
      * @param scanInterval 巡检周期，零表示不巡检
      * @param recoveryEnabled 是否自动接管租约过期的运行
+     * @param restartLimit 被打断次数上限
      * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
      * @param contextWindows 模型渠道到上下文窗口的映射
@@ -324,7 +334,7 @@ final class Kernel implements AgentClient {
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
             Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
-            ToolCatalog tools, Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
+            int restartLimit, ToolCatalog tools, Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
             Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
@@ -336,6 +346,7 @@ final class Kernel implements AgentClient {
         this.admissionPolicy = admissionPolicy;
         this.queueLimit = queueLimit;
         this.recoveryEnabled = recoveryEnabled;
+        this.restartLimit = restartLimit;
         this.tools = tools;
         this.channels = channels;
         this.contextWindows = contextWindows;
@@ -1024,6 +1035,15 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 被崩溃打断次数的上限。
+     *
+     * @return 次数上限
+     */
+    int restartLimit() {
+        return restartLimit;
+    }
+
+    /**
      * 工具注册表与执行入口。
      *
      * @return 工具注册表
@@ -1097,6 +1117,9 @@ final class Kernel implements AgentClient {
 
         /** 是否自动接管租约过期的运行，默认开启。 */
         private boolean recoveryEnabled = true;
+
+        /** 被打断次数上限，默认 5。 */
+        private int restartLimit = DEFAULT_RESTART_LIMIT;
 
         /** 注解方法所属的工具对象。 */
         private final List<Object> toolBeans = new ArrayList<>();
@@ -1353,6 +1376,21 @@ final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定被崩溃打断次数的上限，不指定就用 5。达到上限的运行以重试超限结束。
+         *
+         * @param limit 次数上限
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 上限不是正数
+         */
+        public Builder restartLimit(int limit) {
+            if (limit < 1) {
+                throw new IllegalArgumentException(RESTART_LIMIT_INVALID);
+            }
+            this.restartLimit = limit;
+            return this;
+        }
+
+        /**
          * 登记注解了工具方法的对象，构建时扫描。
          *
          * @param beans 工具对象
@@ -1455,8 +1493,8 @@ final class Kernel implements AgentClient {
                 tools.specs(definition.tools());
             }
             return new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval, progressPersistInterval,
-                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, recoveryEnabled, tools,
-                    Map.copyOf(channels), Map.copyOf(contextWindows), Map.copyOf(agents));
+                    cancelGrace, telemetry, admissionPolicy, sessionQueueLimit, scanInterval, recoveryEnabled,
+                    restartLimit, tools, Map.copyOf(channels), Map.copyOf(contextWindows), Map.copyOf(agents));
         }
     }
 }

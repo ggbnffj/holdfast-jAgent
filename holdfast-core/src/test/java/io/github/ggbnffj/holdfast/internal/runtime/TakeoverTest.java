@@ -256,6 +256,8 @@ class TakeoverTest {
             List<Entry> entries = store.entries(session.sessionId(), 0L);
             EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, RUN_RESUMED,
                     MESSAGE_ASSISTANT, RUN_FINISHED);
+            assertThat(store.run(handle.runId()).orElseThrow().interruptions())
+                    .as("优雅停机不计入被打断次数").isZero();
         } finally {
             second.shutdown();
         }
