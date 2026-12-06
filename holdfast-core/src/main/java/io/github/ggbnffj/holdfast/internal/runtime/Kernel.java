@@ -113,6 +113,9 @@ final class Kernel implements AgentClient {
     /** 工具结果落库的默认字节上限，256 KB。 */
     private static final int DEFAULT_TOOL_RESULT_MAX_BYTES = 256 * 1024;
 
+    /** 模型渠道默认的上下文窗口，按 token 计。 */
+    private static final int DEFAULT_CONTEXT_WINDOW_TOKENS = 16_000;
+
     /** 内存映射的初始容量，避免按默认值反复扩容。 */
     private static final int INITIAL_CAPACITY = 16;
 
@@ -134,6 +137,12 @@ final class Kernel implements AgentClient {
 
     /** 智能体引用的模型渠道没有注册模型端口。 */
     private static final String CHANNEL_UNBOUND = "智能体引用的模型渠道没有注册模型端口：";
+
+    /** 上下文窗口配置引用了没有注册的模型渠道。 */
+    private static final String CHANNEL_WINDOW_UNKNOWN = "上下文窗口配置引用了没有注册的模型渠道：";
+
+    /** 上下文窗口不是正数。 */
+    private static final String CONTEXT_WINDOW_INVALID = "上下文窗口必须是正数";
 
     /** 租约时长不是正数。 */
     private static final String LEASE_INVALID = "租约时长必须为正数";
@@ -240,6 +249,9 @@ final class Kernel implements AgentClient {
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
 
+    /** 模型渠道到上下文窗口的映射，按 token 计；没有配置的渠道取默认值。 */
+    private final Map<String, Integer> contextWindows;
+
     /** 智能体键到定义的映射。 */
     private final Map<String, AgentDefinition> agents;
 
@@ -268,12 +280,14 @@ final class Kernel implements AgentClient {
      * @param scanInterval 排队巡检周期，零表示不巡检
      * @param tools 工具注册表
      * @param channels 模型渠道到模型端口的映射
+     * @param contextWindows 模型渠道到上下文窗口的映射
      * @param agents   智能体键到定义的映射
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
             Duration progressPersistInterval, Duration cancelGrace, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, ToolCatalog tools,
-            Map<String, ModelPort> channels, Map<String, AgentDefinition> agents) {
+            Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
+            Map<String, AgentDefinition> agents) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
@@ -285,6 +299,7 @@ final class Kernel implements AgentClient {
         this.queueLimit = queueLimit;
         this.tools = tools;
         this.channels = channels;
+        this.contextWindows = contextWindows;
         this.agents = agents;
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
         for (AgentDefinition definition : agents.values()) {
@@ -736,6 +751,17 @@ final class Kernel implements AgentClient {
     }
 
     /**
+     * 按模型渠道取上下文窗口，没有配置的渠道取默认值。
+     *
+     * @param channel 模型渠道
+     * @return 上下文窗口，按 token 计
+     */
+    int contextWindow(String channel) {
+        Integer tokens = contextWindows.get(channel);
+        return tokens == null ? DEFAULT_CONTEXT_WINDOW_TOKENS : tokens;
+    }
+
+    /**
      * 按编排模式取策略。
      *
      * @param mode 编排模式
@@ -835,6 +861,9 @@ final class Kernel implements AgentClient {
 
         /** 模型渠道到模型端口的映射，按登记顺序。 */
         private final Map<String, ModelPort> channels = new LinkedHashMap<>(INITIAL_CAPACITY);
+
+        /** 模型渠道到上下文窗口的映射，按登记顺序。 */
+        private final Map<String, Integer> contextWindows = new LinkedHashMap<>(INITIAL_CAPACITY);
 
         /** 智能体键到定义的映射，按登记顺序。 */
         private final Map<String, AgentDefinition> agents = new LinkedHashMap<>(INITIAL_CAPACITY);
@@ -965,6 +994,23 @@ final class Kernel implements AgentClient {
             if (channels.putIfAbsent(channel, port) != null) {
                 throw new IllegalArgumentException(CHANNEL_DUPLICATED + channel);
             }
+            return this;
+        }
+
+        /**
+         * 指定一个模型渠道的上下文窗口，不指定就用默认的 16000 个 token。窗口用于回合末判断是否需要压缩。
+         *
+         * @param channel 渠道名
+         * @param tokens  上下文窗口的 token 数
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 渠道名为空或 token 数不是正数
+         */
+        public Builder contextWindow(String channel, int tokens) {
+            Objects.requireNonNull(channel, "渠道名不能为空");
+            if (tokens <= 0) {
+                throw new IllegalArgumentException(CONTEXT_WINDOW_INVALID);
+            }
+            contextWindows.put(channel, tokens);
             return this;
         }
 
@@ -1169,6 +1215,11 @@ final class Kernel implements AgentClient {
                             + definition.modelChannel());
                 }
             }
+            for (String channel : contextWindows.keySet()) {
+                if (!channels.containsKey(channel)) {
+                    throw new IllegalStateException(CHANNEL_WINDOW_UNKNOWN + channel);
+                }
+            }
             RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
             ToolCatalog tools = new ToolCatalog(jsonCodec, new ToolExecutor(maxConcurrentRuns), toolTimeout,
                     toolResultMaxBytes, toolPermissionPolicy);
@@ -1183,7 +1234,7 @@ final class Kernel implements AgentClient {
             }
             return new Kernel(executionStore, clock, runs, leaseTtl, progressPersistInterval, cancelGrace, telemetry,
                     admissionPolicy, sessionQueueLimit, scanInterval, tools, Map.copyOf(channels),
-                    Map.copyOf(agents));
+                    Map.copyOf(contextWindows), Map.copyOf(agents));
         }
     }
 }

@@ -27,6 +27,9 @@ public final class Run {
     /** 运行不在运行中却要记录回合时报告的原因。 */
     private static final String TURN_REJECTED = "只有运行中的运行才能记录回合，实际是 ";
 
+    /** 运行不在运行中却要记录用量时报告的原因。 */
+    private static final String USAGE_REJECTED = "只有运行中的运行才能记录用量，实际是 ";
+
     /** 每记录一个回合，回合数加一。 */
     private static final int ONE_TURN = 1;
 
@@ -96,6 +99,23 @@ public final class Run {
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount() + ONE_TURN,
                 record.usage().plus(turnUsage), record.createdAt(), null);
+        return new Run(counted);
+    }
+
+    /**
+     * 记录一笔不产生回合的用量，例如压缩时的摘要调用：只累加用量，不动回合数。
+     *
+     * @param extraUsage 这笔用量
+     * @return 用量更新后的运行
+     * @throws IllegalStateException 运行不在运行中
+     */
+    public Run recordUsage(Usage extraUsage) {
+        if (record.status() != RunStatus.RUNNING) {
+            throw new IllegalStateException(USAGE_REJECTED + record.status());
+        }
+        RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
+                record.requestId(), record.configHash(), record.input(), null, record.turnCount(),
+                record.usage().plus(extraUsage), record.createdAt(), null);
         return new Run(counted);
     }
 

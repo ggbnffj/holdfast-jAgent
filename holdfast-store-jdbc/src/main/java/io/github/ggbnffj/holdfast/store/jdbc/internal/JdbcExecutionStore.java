@@ -1275,6 +1275,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
             case TOOL_CALL -> EntryPayload.ToolCallRequest.class;
             case TOOL_RESULT -> EntryPayload.ToolResult.class;
             case RUN_FINISHED -> EntryPayload.RunFinished.class;
+            case SUMMARY_COMPACTION -> EntryPayload.SummaryCompaction.class;
             default -> throw new IllegalArgumentException("没有这个条目类型：" + type);
         };
     }

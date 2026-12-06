@@ -31,6 +31,9 @@ import java.util.Objects;
  *
  * 规模估算用字符数启发式，并以供应商报的实际输入量为锚点校准；核心不依赖分词库。
  *
+ * 压缩规划也从这里出：近期条目自最近摘要的保留边界起算，切点只落在用户或助手消息上，工具调用与结果不被拆开；
+ * 单个用户消息段超过保留预算时，切在其中的助手消息处，生成两段摘要。
+ *
  * 约束说明：
  * 属于内核内部，不在公开面上，仅供编排层使用。装配器带校准状态，一次运行用一个实例。
  *
@@ -138,6 +141,20 @@ public final class ModelInputAssembler {
     }
 
     /**
+     * 按上下文窗口的 token 数换算模型输入的初始字符预算。
+     *
+     * @param contextWindowTokens 上下文窗口的 token 数
+     * @return 字符预算
+     * @throws IllegalArgumentException token 数不是正数
+     */
+    public static int charBudget(int contextWindowTokens) {
+        if (contextWindowTokens <= 0) {
+            throw new IllegalArgumentException("上下文窗口必须是正数，实际是 " + contextWindowTokens);
+        }
+        return (int) (contextWindowTokens * DEFAULT_CHARS_PER_TOKEN);
+    }
+
+    /**
      * 由智能体定义、会话标识、会话条目与工具描述装配模型输入。
      *
      * @param definition       智能体定义
@@ -216,6 +233,73 @@ public final class ModelInputAssembler {
         }
         double ratio = (double) estimatedChars / usage.inputTokens();
         charsPerToken = Math.max(MIN_CHARS_PER_TOKEN, Math.min(MAX_CHARS_PER_TOKEN, ratio));
+    }
+
+    /**
+     * 估算下一次请求的 token 数：按当前条目重新装配一次，再按校准后的比例换算。
+     *
+     * @param definition 智能体定义
+     * @param sessionId  稳定的会话标识
+     * @param entries    已落库的条目
+     * @param tools      模型可见的工具描述
+     * @return 估算的 token 数
+     */
+    public int estimateNextTokens(AgentDefinition definition, SessionId sessionId, List<Entry> entries,
+            List<ToolSpec> tools) {
+        return estimateTokens(estimateChars(assemble(definition, sessionId, entries, tools, null)));
+    }
+
+    /**
+     * 规划一次压缩：切点落在用户或助手消息的边界，工具调用与结果不会被拆开。
+     *
+     * 近期条目自最近摘要的保留边界起算。单个用户消息段超过保留预算时，在这个段里的助手消息处切一刀，
+     * 生成此前的历史与该段的前半两段摘要；否则从保留边界起找最早的一个切点，使切点之后的规模回到保留预算内。
+     *
+     * @param definition     智能体定义
+     * @param sessionId      稳定的会话标识
+     * @param entries        已落库的条目，按顺序号升序
+     * @param tools          模型可见的工具描述
+     * @param retentionTokens 压缩后近期条目允许占用的 token 预算
+     * @return 压缩计划，没有可压缩内容时段为空
+     * @throws IllegalArgumentException 保留预算不是正数
+     */
+    public CompactionPlan planCompaction(AgentDefinition definition, SessionId sessionId, List<Entry> entries,
+            List<ToolSpec> tools, int retentionTokens) {
+        Objects.requireNonNull(definition, "智能体定义不能为空");
+        Objects.requireNonNull(sessionId, "会话标识不能为空");
+        Objects.requireNonNull(entries, "条目列表不能为空");
+        Objects.requireNonNull(tools, "工具描述不能为空");
+        if (retentionTokens <= 0) {
+            throw new IllegalArgumentException("保留预算必须是正数，实际是 " + retentionTokens);
+        }
+        LatestSummary summary = latestSummary(entries);
+        int start = retainedFrom(entries, summary);
+        String previous = summary == null ? "" : summary.payload().text();
+        int sizeBefore = estimateChars(assemble(definition, sessionId, entries, tools, null));
+        int end = entries.size();
+        if (start >= end) {
+            return CompactionPlan.empty(sizeBefore, previous);
+        }
+        int retentionChars = Math.max(1, (int) Math.floor(retentionTokens * charsPerToken));
+        Map<TurnKey, List<ToolCall>> callsByTurn = callsByTurn(entries);
+        Map<CallKey, String> toolNames = toolNames(entries);
+        int lastUser = lastUser(entries, start, end);
+        if (lastUser > start
+                && charsBetween(entries, lastUser, end, callsByTurn, toolNames) > retentionChars) {
+            int innerCut = firstAssistantThatFits(entries, lastUser, end, retentionChars, callsByTurn, toolNames);
+            if (innerCut > 0) {
+                List<CompactionPlan.Segment> segments = new ArrayList<>(CALL_CAPACITY);
+                segments.add(segment(entries, start, lastUser, callsByTurn, toolNames));
+                segments.add(segment(entries, lastUser, innerCut, callsByTurn, toolNames));
+                return new CompactionPlan(sizeBefore, previous, segments);
+            }
+        }
+        int cut = firstBoundaryThatFits(entries, start, end, retentionChars, callsByTurn, toolNames);
+        if (cut > 0) {
+            return new CompactionPlan(sizeBefore, previous,
+                    List.of(segment(entries, start, cut, callsByTurn, toolNames)));
+        }
+        return CompactionPlan.empty(sizeBefore, previous);
     }
 
     /**
@@ -410,13 +494,23 @@ public final class ModelInputAssembler {
      * @return 近期条目
      */
     private static List<Entry> recentEntries(List<Entry> entries, LatestSummary summary) {
+        return new ArrayList<>(entries.subList(retainedFrom(entries, summary), entries.size()));
+    }
+
+    /**
+     * 最近摘要的保留边界在条目列表里的下标，并按工具配对向前回退。
+     *
+     * @param entries 全部条目，按顺序号升序
+     * @param summary 最近的摘要，没有时为空
+     * @return 近期条目的起始下标
+     */
+    private static int retainedFrom(List<Entry> entries, LatestSummary summary) {
         long boundary = summary == null ? 0L : summary.payload().firstRetainedSeq();
         int start = 0;
         while (start < entries.size() && entries.get(start).seq() < boundary) {
             start++;
         }
-        start = includeToolPartner(entries, start);
-        return new ArrayList<>(entries.subList(start, entries.size()));
+        return includeToolPartner(entries, start);
     }
 
     /**
@@ -444,6 +538,112 @@ public final class ModelInputAssembler {
             }
         }
         return start;
+    }
+
+    /**
+     * 一段条目投影成消息之后的字符数。
+     *
+     * @param entries     全部条目
+     * @param from        起始下标，含
+     * @param to          结束下标，不含
+     * @param callsByTurn 回合序号到工具调用的映射
+     * @param toolNames   调用标识到工具名的映射
+     * @return 字符数
+     */
+    private static int charsBetween(List<Entry> entries, int from, int to,
+            Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
+        boolean[] truncated = new boolean[1];
+        return messageChars(messages(entries.subList(from, to), callsByTurn, toolNames, truncated));
+    }
+
+    /**
+     * 保留边界之后最后一条用户消息的下标。
+     *
+     * @param entries 全部条目
+     * @param start   保留边界
+     * @param end     结束下标
+     * @return 下标，没有用户消息时为 -1
+     */
+    private static int lastUser(List<Entry> entries, int start, int end) {
+        int found = -1;
+        for (int index = start; index < end; index++) {
+            if (entries.get(index).payload() instanceof EntryPayload.UserMessage) {
+                found = index;
+            }
+        }
+        return found;
+    }
+
+    /**
+     * 用户消息段内第一个足以让尾部落回保留预算的助手消息下标。
+     *
+     * @param entries        全部条目
+     * @param from           用户消息的下标
+     * @param end            结束下标
+     * @param retentionChars 保留预算的字符数
+     * @param callsByTurn    回合序号到工具调用的映射
+     * @param toolNames      调用标识到工具名的映射
+     * @return 下标，没有合适的助手消息时为 -1
+     */
+    private static int firstAssistantThatFits(List<Entry> entries, int from, int end, int retentionChars,
+            Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
+        for (int index = from + 1; index < end; index++) {
+            if (entries.get(index).payload() instanceof EntryPayload.AssistantMessage
+                    && charsBetween(entries, index, end, callsByTurn, toolNames) <= retentionChars) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 保留边界之后第一个用户或助手消息的切点，使尾部落回保留预算。
+     *
+     * @param entries        全部条目
+     * @param start          保留边界
+     * @param end            结束下标
+     * @param retentionChars 保留预算的字符数
+     * @param callsByTurn    回合序号到工具调用的映射
+     * @param toolNames      调用标识到工具名的映射
+     * @return 下标，没有合适的切点时为 -1
+     */
+    private static int firstBoundaryThatFits(List<Entry> entries, int start, int end, int retentionChars,
+            Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
+        for (int index = start + 1; index < end; index++) {
+            if (isMessageBoundary(entries.get(index).payload())
+                    && charsBetween(entries, start, index, callsByTurn, toolNames) > 0
+                    && charsBetween(entries, index, end, callsByTurn, toolNames) <= retentionChars) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 内容是不是可以落切点的消息：用户或助手消息。工具调用与结果不能作为切点。
+     *
+     * @param payload 条目内容
+     * @return 是消息边界时为 true
+     */
+    private static boolean isMessageBoundary(EntryPayload payload) {
+        return payload instanceof EntryPayload.UserMessage || payload instanceof EntryPayload.AssistantMessage;
+    }
+
+    /**
+     * 由一段条目构造一个摘要段，保留位置是结束下标对应的条目。
+     *
+     * @param entries     全部条目
+     * @param from        起始下标，含
+     * @param to          结束下标，不含，也是保留位置的开始
+     * @param callsByTurn 回合序号到工具调用的映射
+     * @param toolNames   调用标识到工具名的映射
+     * @return 摘要段
+     */
+    private static CompactionPlan.Segment segment(List<Entry> entries, int from, int to,
+            Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
+        boolean[] truncated = new boolean[1];
+        List<ModelMessage> messages = messages(entries.subList(from, to), callsByTurn, toolNames, truncated);
+        return new CompactionPlan.Segment(entries.get(to).seq(), messages);
     }
 
     /**

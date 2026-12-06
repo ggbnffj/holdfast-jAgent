@@ -79,6 +79,15 @@ class RunTest {
     }
 
     @Test
+    void shouldAccumulateUsageWithoutCountingATurn() {
+        Run run = Run.acquire(recordWithStatus(RunStatus.QUEUED)).recordTurn(new Usage(3, 5))
+                .recordUsage(new Usage(2, 1));
+
+        assertThat(run.record().turnCount()).isEqualTo(1);
+        assertThat(run.record().usage()).isEqualTo(new Usage(5, 6));
+    }
+
+    @Test
     void shouldRefuseToSettleARunThatIsNotFinishing() {
         Run running = Run.acquire(recordWithStatus(RunStatus.QUEUED));
 
@@ -92,6 +101,7 @@ class RunTest {
                 .settle(FinishCause.GOAL_REACHED, T0);
 
         assertThatThrownBy(() -> completed.recordTurn(new Usage(1, 1))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> completed.recordUsage(new Usage(1, 1))).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(completed::beginFinishing).isInstanceOf(IllegalStateException.class);
     }
 }

@@ -501,6 +501,22 @@ public abstract class AbstractExecutionStoreContract {
     }
 
     @Test
+    void shouldRoundTripASummaryCompactionEntry() {
+        SessionRecord session = newSession();
+        RunRecord run = admit(session.sessionId());
+        HolderToken mine = HolderToken.issue();
+        store().acquire(session.sessionId(), run.runId(), mine, LEASE);
+        Entry question = new Entry(session.sessionId(), run.runId(), FIRST_SEQ, TURN_ZERO,
+                new EntryPayload.UserMessage(INPUT));
+        Entry summary = new Entry(session.sessionId(), run.runId(), SECOND_SEQ, TURN_ZERO,
+                new EntryPayload.SummaryCompaction("摘要", THIRD_SEQ, 1200, new Usage(30, 10)));
+        store().commit(session.sessionId(), run.runId(), mine, LEASE,
+                List.of(new AppendEntry(question), new AppendEntry(summary)));
+
+        assertThat(store().entries(session.sessionId(), 0)).containsExactly(question, summary);
+    }
+
+    @Test
     void shouldAppendALedgerRowWithTheToolCallAndReadItByRun() {
         SessionRecord session = newSession();
         RunRecord run = admit(session.sessionId());

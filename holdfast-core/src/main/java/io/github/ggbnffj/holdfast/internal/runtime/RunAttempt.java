@@ -9,15 +9,19 @@ import io.github.ggbnffj.holdfast.internal.governance.Holder;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecution;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
+import io.github.ggbnffj.holdfast.internal.orchestration.ContextCompactor;
+import io.github.ggbnffj.holdfast.internal.orchestration.ModelStreamObserver;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
 import io.github.ggbnffj.holdfast.internal.state.Run;
 import io.github.ggbnffj.holdfast.internal.state.SessionState;
+import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunInputRecord;
@@ -59,6 +63,11 @@ import java.util.concurrent.TimeoutException;
  * 安全点检查内存取消令牌，并顺带读一次运行行上的取消标志，跨实例广播丢失时最晚在下一个安全点发现。
  * 已取消就不再派发工具、不再输出。收尾先进入收尾中，给在途工具一段宽限时间退出；超过宽限的记为遗留，
  * 继续占用并发许可，工具真正退出后才归还。每个尚未返回的调用补一条「已取消」结果，迟到结果一律丢弃。
+ *
+ * 压缩：
+ * 回合结束时估算下一次请求的规模，超过上下文窗口减预留空间时先生成摘要条目再继续；模型端口报上下文超长时
+ * 同样先压缩，再把同一个回合重试一次。摘要调用走模型端口，用量记入运行；摘要生成失败时本次请求不发出，
+ * 运行以调用失败结束。
  *
  * 约束说明：
  * 过闸被拒意味着本实例已经失去执行权，立刻停在安全点：不再提交，也不释放别人的执行权。
@@ -107,6 +116,18 @@ final class RunAttempt {
 
     /** 模型调用失败时记录的说明。 */
     private static final String MODEL_FAILED = "模型调用失败，运行以调用失败结束";
+
+    /** 压缩失败时记录的说明。 */
+    private static final String COMPACTION_FAILED = "压缩失败，本次请求不发出，运行以调用失败结束";
+
+    /** 上下文窗口里为下一回合预留空间的比例分母。 */
+    private static final int RESERVE_DIVISOR = 4;
+
+    /** 压缩之后近期条目占可用窗口的比例分母。 */
+    private static final int RETENTION_DIVISOR = 2;
+
+    /** 比例算出来的 token 预算至少留一个。 */
+    private static final int MIN_BUDGET_TOKENS = 1;
 
     /** 会话行找不到时报告的原因。 */
     private static final String SESSION_ABSENT = "会话不存在：";
@@ -214,10 +235,13 @@ final class RunAttempt {
     private void run(RunRecord queued, HolderToken token) {
         Run run = Run.acquire(queued);
         SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
-        ModelInputAssembler assembler = new ModelInputAssembler();
+        AgentDefinition definition = kernel.definition(queued.configHash());
+        int contextWindow = kernel.contextWindow(definition.modelChannel());
+        ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow));
+        int triggerTokens = contextWindow - Math.max(MIN_BUDGET_TOKENS, contextWindow / RESERVE_DIVISOR);
+        int retentionTokens = Math.max(MIN_BUDGET_TOKENS, triggerTokens / RETENTION_DIVISOR);
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
-        AgentDefinition definition = kernel.definition(queued.configHash());
         RunBudget budget = RunBudget.restore(queued, definition, state.entries());
 
         List<ExecutionStore.Write> opening = new ArrayList<>(OPENING_CAPACITY);
@@ -239,6 +263,7 @@ final class RunAttempt {
 
         int turnNo = FIRST_TURN;
         boolean rejectedWrite = false;
+        boolean overflowRetried = false;
         while (true) {
             if (cancelled()) {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
@@ -261,16 +286,43 @@ final class RunAttempt {
             }
             if (!(turn instanceof TurnResult.Replied replied)) {
                 TurnResult.Failed failed = (TurnResult.Failed) turn;
+                if (failed.category() == ModelErrorCategory.CONTEXT_OVERFLOW && !overflowRetried) {
+                    overflowRetried = true;
+                    CompactResult compacted = compact(run, state, holder, definition, assembler, retentionTokens);
+                    if (compacted.status() == CompactStatus.LOST) {
+                        return;
+                    }
+                    if (compacted.status() == CompactStatus.CANCELLED) {
+                        settleCancelled(compacted.run(), state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+                        return;
+                    }
+                    if (compacted.status() != CompactStatus.COMPACTED) {
+                        LOGGER.warn("{}：类别 {}，{}", COMPACTION_FAILED, failed.category(), failed.detail());
+                        settle(compacted.run(), state, holder, FinishCause.CALL_FAILED, lastAssistantText);
+                        return;
+                    }
+                    run = compacted.run();
+                    continue;
+                }
                 LOGGER.warn("{}：类别 {}，{}", MODEL_FAILED, failed.category(), failed.detail());
                 settle(run, state, holder, FinishCause.CALL_FAILED, "");
                 return;
             }
+            overflowRetried = false;
             if (replied.toolCalls().isEmpty()) {
-                if (reply(run, state, holder, turnNo, replied, rejectedWrite, budget)) {
-                    turnNo++;
-                    continue;
+                Run next = reply(run, state, holder, turnNo, replied, rejectedWrite, budget);
+                if (next == null) {
+                    return;
                 }
-                return;
+                run = next;
+                turnNo++;
+                TurnCheck check = checkpoint(run, state, holder, definition, assembler, budget, false,
+                        triggerTokens, retentionTokens);
+                run = check.run();
+                if (!check.proceed()) {
+                    return;
+                }
+                continue;
             }
             ToolTurn toolTurn = assistantWithCalls(run, state, holder, turnNo, replied, definition);
             if (toolTurn == null) {
@@ -291,21 +343,127 @@ final class RunAttempt {
             if (consumeInbox(state, holder, turnNo + 1) == InboxResult.LOST) {
                 return;
             }
-            // 排队的跟进由释放执行权后的接力与巡检推进；压缩是 ticket 14 的空位；持有者校验由每次提交完成。
-            if (budget.noProgress(repeatedCall)) {
-                kernel.telemetry().noProgress(runId, budget.idleTurns(), repeatedCall);
-                settle(run, state, holder, FinishCause.NO_PROGRESS, lastAssistantText);
-                return;
-            }
-            RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(),
-                    kernel.clock().now());
-            if (breach != null) {
-                reportBudget(breach);
-                settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, lastAssistantText);
+            // 排队的跟进由释放执行权后的接力与巡检推进；持有者校验由每次提交完成。
+            TurnCheck check = checkpoint(run, state, holder, definition, assembler, budget, repeatedCall,
+                    triggerTokens, retentionTokens);
+            run = check.run();
+            if (!check.proceed()) {
                 return;
             }
             turnNo++;
         }
+    }
+
+    /**
+     * 回合结束检查清单里的压缩、无进展与预算三项，按这个顺序检查。
+     *
+     * 压缩在预算之前：规模超过阈值时先生成摘要，摘要用量也进入这次运行的累计用量，
+     * 再由预算闸决定还能不能开始下一回合。
+     *
+     * @param run             运行中的运行
+     * @param state           会话状态
+     * @param holder          持有者
+     * @param definition      运行钉住的智能体定义
+     * @param assembler       这次运行的装配器
+     * @param budget          预算记账
+     * @param repeatedCall    这个回合是否重复发起了调用
+     * @param triggerTokens   阻塞档的触发阈值
+     * @param retentionTokens 压缩后近期条目允许占用的 token 预算
+     * @return 检查结果，proceed 为 true 时继续下一回合
+     */
+    private TurnCheck checkpoint(Run run, SessionState state, Holder holder, AgentDefinition definition,
+            ModelInputAssembler assembler, RunBudget budget, boolean repeatedCall, int triggerTokens,
+            int retentionTokens) {
+        CompactResult compacted = compactIfNeeded(run, state, holder, definition, assembler, triggerTokens,
+                retentionTokens);
+        if (compacted.status() == CompactStatus.LOST) {
+            return new TurnCheck(compacted.run(), false);
+        }
+        if (compacted.status() == CompactStatus.CANCELLED) {
+            settleCancelled(compacted.run(), state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+            return new TurnCheck(compacted.run(), false);
+        }
+        if (compacted.status() == CompactStatus.FAILED || compacted.status() == CompactStatus.NOTHING) {
+            LOGGER.warn("{}", COMPACTION_FAILED);
+            settle(compacted.run(), state, holder, FinishCause.CALL_FAILED, lastAssistantText);
+            return new TurnCheck(compacted.run(), false);
+        }
+        Run current = compacted.run();
+        if (budget.noProgress(repeatedCall)) {
+            kernel.telemetry().noProgress(runId, budget.idleTurns(), repeatedCall);
+            settle(current, state, holder, FinishCause.NO_PROGRESS, lastAssistantText);
+            return new TurnCheck(current, false);
+        }
+        RunBudget.Breach breach = budget.gate(current.record().turnCount(), current.record().usage(),
+                kernel.clock().now());
+        if (breach != null) {
+            reportBudget(breach);
+            settle(current, state, holder, FinishCause.BUDGET_EXHAUSTED, lastAssistantText);
+            return new TurnCheck(current, false);
+        }
+        return new TurnCheck(current, true);
+    }
+
+    /**
+     * 估算下一次请求的规模，超过上下文窗口减预留空间时先压缩。
+     *
+     * @param run             运行中的运行
+     * @param state           会话状态
+     * @param holder          持有者
+     * @param definition      运行钉住的智能体定义
+     * @param assembler       这次运行的装配器
+     * @param triggerTokens   阻塞档的触发阈值
+     * @param retentionTokens 压缩后近期条目允许占用的 token 预算
+     * @return 压缩结果
+     */
+    private CompactResult compactIfNeeded(Run run, SessionState state, Holder holder, AgentDefinition definition,
+            ModelInputAssembler assembler, int triggerTokens, int retentionTokens) {
+        int estimate = assembler.estimateNextTokens(definition, sessionId, state.entries(),
+                kernel.toolSpecs(definition));
+        if (estimate <= triggerTokens) {
+            return new CompactResult(CompactStatus.NOT_NEEDED, run);
+        }
+        return compact(run, state, holder, definition, assembler, retentionTokens);
+    }
+
+    /**
+     * 生成摘要条目：每条摘要与它的用量在同一次提交里落库，原文不删除；失败时已经生成的摘要照样落库。
+     *
+     * @param run             运行中的运行
+     * @param state           会话状态
+     * @param holder          持有者
+     * @param definition      运行钉住的智能体定义
+     * @param assembler       这次运行的装配器
+     * @param retentionTokens 压缩后近期条目允许占用的 token 预算
+     * @return 压缩结果
+     */
+    private CompactResult compact(Run run, SessionState state, Holder holder, AgentDefinition definition,
+            ModelInputAssembler assembler, int retentionTokens) {
+        ContextCompactor.Outcome outcome = ContextCompactor.compact(kernel.model(definition.modelChannel()),
+                assembler, definition, sessionId, state.entries(), kernel.toolSpecs(definition), retentionTokens,
+                new QuietObserver(cancellation));
+        Run current = run;
+        for (EntryPayload.SummaryCompaction summary : outcome.summaries()) {
+            Run counted = current.recordUsage(summary.usage());
+            Entry entry = state.propose(runId, OUTSIDE_TURNS, summary);
+            if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
+                    new ExecutionStore.UpdateRun(counted.record())))) {
+                lost();
+                return new CompactResult(CompactStatus.LOST, current);
+            }
+            state.confirm();
+            current = counted;
+        }
+        if (outcome.cancelled()) {
+            return new CompactResult(CompactStatus.CANCELLED, current);
+        }
+        if (outcome.failure() != null) {
+            return new CompactResult(CompactStatus.FAILED, current);
+        }
+        if (!outcome.produced()) {
+            return new CompactResult(CompactStatus.NOTHING, current);
+        }
+        return new CompactResult(CompactStatus.COMPACTED, current);
     }
 
     /**
@@ -321,11 +479,11 @@ final class RunAttempt {
 
     /**
      * 回合有最终回复：写助手条目并累计回合。收件箱里有插话时，把这些插话落成条目并在同一次提交里取走，
-     * 然后继续下一回合；没有插话才收尾。
+     * 然后回到回合末检查清单；没有插话才收尾。
      *
      * 如果上一个工具回合里有写调用被确认策略拒绝，说明这次运行是被拒绝终止的，
-     * 结束原因记 REJECTED；否则按目标完成收尾。回合结束时先看预算：任一闸超出就以预算耗尽收尾，
-     * 有插话还要看是否还剩得下下一回合。
+     * 结束原因记 REJECTED；否则按目标完成收尾。回复本身已经超出某道闸时直接以预算耗尽收尾；
+     * 还能继续时把累计后的运行交给调用方，由回合末检查清单决定下一步。
      *
      * @param run           运行中的运行
      * @param state         会话状态
@@ -334,9 +492,9 @@ final class RunAttempt {
      * @param replied       这个回合的回复
      * @param rejectedWrite 上一个工具回合是否有写调用被拒绝
      * @param budget        这次运行的预算记账
-     * @return 收件箱里有插话、预算允许并需要继续下一回合时为 true；已经收尾时为 false
+     * @return 收件箱里有插话、需要继续下一回合时是累计后的运行；已经收尾时为空
      */
-    private boolean reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
+    private Run reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
             boolean rejectedWrite, RunBudget budget) {
         Run counted = run.recordTurn(replied.usage());
         Entry assistant = state.propose(runId, turnNo,
@@ -356,7 +514,7 @@ final class RunAttempt {
         }
         if (!holder.commit(writes)) {
             lost();
-            return false;
+            return null;
         }
         state.confirm();
         lastAssistantText = replied.text();
@@ -366,21 +524,14 @@ final class RunAttempt {
         if (overrun != null) {
             reportBudget(overrun);
             settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, replied.text());
-            return false;
+            return null;
         }
         if (!inputs.isEmpty()) {
-            RunBudget.Breach gate = budget.gate(counted.record().turnCount(), counted.record().usage(),
-                    kernel.clock().now());
-            if (gate != null) {
-                reportBudget(gate);
-                settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, replied.text());
-                return false;
-            }
-            return true;
+            return counted;
         }
         settle(counted, state, holder,
                 rejectedWrite ? FinishCause.REJECTED : FinishCause.GOAL_REACHED, replied.text());
-        return false;
+        return null;
     }
 
     /**
@@ -822,5 +973,101 @@ final class RunAttempt {
 
         /** 提交被拒，运行停在安全点。 */
         LOST
+    }
+
+    /**
+     * 一次压缩尝试的结果。
+     */
+    private enum CompactStatus {
+
+        /** 估算规模没有超过触发阈值，不需要压缩。 */
+        NOT_NEEDED,
+
+        /** 至少生成了一条摘要并落库。 */
+        COMPACTED,
+
+        /** 超过阈值但没有可压缩的切点。 */
+        NOTHING,
+
+        /** 摘要调用失败。 */
+        FAILED,
+
+        /** 摘要调用期间运行被取消。 */
+        CANCELLED,
+
+        /** 落库时过闸被拒。 */
+        LOST
+    }
+
+    /**
+     * 压缩尝试的结果：状态与压缩之后的运行。
+     *
+     * @param status 结果状态
+     * @param run    压缩之后的运行
+     */
+    private record CompactResult(CompactStatus status, Run run) {
+    }
+
+    /**
+     * 回合末检查的结果。
+     *
+     * @param run     检查之后的运行
+     * @param proceed 是否继续下一个回合
+     */
+    private record TurnCheck(Run run, boolean proceed) {
+    }
+
+    /**
+     * 摘要调用的观察者：不推送增量，只把取消令牌交给模型调用。
+     */
+    private static final class QuietObserver implements ModelStreamObserver {
+
+        /** 这个运行的取消令牌。 */
+        private final CancellationToken cancellation;
+
+        /**
+         * 用取消令牌构造。
+         *
+         * @param cancellation 取消令牌
+         */
+        QuietObserver(CancellationToken cancellation) {
+            this.cancellation = cancellation;
+        }
+
+        /**
+         * 摘要内容不推送给订阅者。
+         *
+         * @param text 文本增量
+         */
+        @Override
+        public void onDelta(String text) {
+        }
+
+        /**
+         * 摘要调用不需要定时唤醒。
+         *
+         * @return 零
+         */
+        @Override
+        public long idleMillis() {
+            return 0L;
+        }
+
+        /**
+         * 摘要调用不落进度。
+         */
+        @Override
+        public void onIdle() {
+        }
+
+        /**
+         * 运行是否已经请求取消。接口说明见模型流观察者。
+         *
+         * @return 已请求取消时为 true
+         */
+        @Override
+        public boolean cancelled() {
+            return cancellation.isCancelled();
+        }
     }
 }
