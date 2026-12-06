@@ -3,6 +3,7 @@ package io.github.ggbnffj.holdfast.web.internal;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentSession;
+import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletResponse;
@@ -82,13 +83,17 @@ public final class SseStreams implements AutoCloseable {
     /** 轮询间隔。 */
     private final Duration pollInterval;
 
+    /** 遥测发射器。 */
+    private final TelemetryEmitter telemetry;
+
     /**
-     * 用 JSON 编码器与轮询间隔构造。
+     * 用 JSON 编码器、轮询间隔与遥测发射器构造。
      *
      * @param mapper       JSON 编码器
      * @param pollInterval 轮询间隔，必须是正数
+     * @param telemetry    遥测发射器
      */
-    public SseStreams(ObjectMapper mapper, Duration pollInterval) {
+    public SseStreams(ObjectMapper mapper, Duration pollInterval, TelemetryEmitter telemetry) {
         Objects.requireNonNull(mapper, "JSON 编码器不能为空");
         Objects.requireNonNull(pollInterval, "轮询间隔不能为空");
         if (pollInterval.isZero() || pollInterval.isNegative()) {
@@ -96,6 +101,7 @@ public final class SseStreams implements AutoCloseable {
         }
         this.encoder = new SseEventEncoder(mapper);
         this.pollInterval = pollInterval;
+        this.telemetry = telemetry == null ? TelemetryEmitter.NONE : telemetry;
         ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(POLL_THREADS, THREAD_FACTORY);
         executor.setRemoveOnCancelPolicy(true);
         this.scheduler = executor;
@@ -115,7 +121,7 @@ public final class SseStreams implements AutoCloseable {
             HttpServletResponse response) throws IOException {
         ServletOutputStream output = configure(response);
         SseConnection connection = new SseConnection(client, session, run, afterSeq,
-                new SseOutboundQueue(QUEUE_CAPACITY), encoder, scheduler, pollInterval, output);
+                new SseOutboundQueue(QUEUE_CAPACITY), encoder, scheduler, pollInterval, output, telemetry);
         try {
             connection.run();
         } catch (RuntimeException exception) {

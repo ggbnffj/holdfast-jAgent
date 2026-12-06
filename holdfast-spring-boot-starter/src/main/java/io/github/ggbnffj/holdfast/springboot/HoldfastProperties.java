@@ -10,7 +10,7 @@ import java.util.Map;
  * 宿主在 application.yml 里写的 holdfast 配置。
  *
  * 职责说明：
- * 绑定模型渠道、智能体、执行器、会话、租约、恢复、取消、进度、工具、模型超时与 JDBC 存储的各组参数。
+ * 绑定模型渠道、智能体、执行器、会话、租约、恢复、取消、进度、工具、模型超时、遥测与 JDBC 存储的各组参数。
  * 缺省字段在装配时取设计里的初始值；这里只承载值，不执行任何治理规则。
  *
  * 约束说明：
@@ -23,7 +23,8 @@ import java.util.Map;
 public record HoldfastProperties(Map<String, ModelProperties> models, Map<String, AgentProperties> agents,
         ExecutorProperties executor, SessionProperties session, LeaseProperties lease,
         RecoveryProperties recovery, CancelProperties cancel, ProgressProperties progress,
-        ToolsProperties tools, ModelTimeoutsProperties model, JdbcProperties jdbc) {
+        ToolsProperties tools, ModelTimeoutsProperties model, JdbcProperties jdbc,
+        TelemetryProperties telemetry) {
 
     /**
      * 冻结映射，缺失的组给一个全空对象。
@@ -40,6 +41,7 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
         tools = tools == null ? new ToolsProperties(null, null) : tools;
         model = model == null ? new ModelTimeoutsProperties(null, null, null) : model;
         jdbc = jdbc == null ? new JdbcProperties(null, null) : jdbc;
+        telemetry = telemetry == null ? new TelemetryProperties(null) : telemetry;
     }
 
     /**
@@ -131,5 +133,11 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
      * JDBC 执行存储配置。
      */
     public record JdbcProperties(String tablePrefix, Boolean autoUpgrade) {
+    }
+
+    /**
+     * 遥测配置：默认开启，关闭后不创建遥测调度器与监听器。
+     */
+    public record TelemetryProperties(Boolean enabled) {
     }
 }

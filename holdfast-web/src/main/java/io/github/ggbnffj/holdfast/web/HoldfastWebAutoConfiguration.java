@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.web.internal.AgentEndpoints;
 import io.github.ggbnffj.holdfast.web.internal.SseStreams;
 import org.springframework.beans.factory.ObjectProvider;
@@ -53,15 +54,17 @@ public class HoldfastWebAutoConfiguration {
      *
      * @param mappers     JSON 编码器，没有时用默认配置
      * @param environment 环境，用来读轮询间隔
+     * @param telemetry   遥测发射器
      * @return SSE 连接入口
      */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(SseStreams.class)
-    public SseStreams holdfastSseStreams(ObjectProvider<ObjectMapper> mappers, Environment environment) {
+    public SseStreams holdfastSseStreams(ObjectProvider<ObjectMapper> mappers, Environment environment,
+            ObjectProvider<TelemetryEmitter> telemetry) {
         ObjectMapper mapper = mappers.getIfAvailable(ObjectMapper::new);
         Duration pollInterval = environment.getProperty("holdfast.events.poll-interval", Duration.class,
                 Duration.ofSeconds(1));
-        return new SseStreams(mapper, pollInterval);
+        return new SseStreams(mapper, pollInterval, telemetry.getIfAvailable(() -> TelemetryEmitter.NONE));
     }
 
     /**

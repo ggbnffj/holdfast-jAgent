@@ -28,6 +28,9 @@ class io.github.ggbnffj.holdfast.RunHandle
 class io.github.ggbnffj.holdfast.RunOutcome
 class io.github.ggbnffj.holdfast.RunSpec
 class io.github.ggbnffj.holdfast.SessionSpec
+class io.github.ggbnffj.holdfast.TelemetryEmitter
+class io.github.ggbnffj.holdfast.TelemetryEvent
+class io.github.ggbnffj.holdfast.TelemetryListener
 class io.github.ggbnffj.holdfast.ToolContext
 class io.github.ggbnffj.holdfast.ToolOption
 class io.github.ggbnffj.holdfast.ToolParam
@@ -131,10 +134,17 @@ class io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy
 class io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel
 class io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig
 class io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable
+class io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics
 
 # Spring Boot 自动装配：配置属性与自动配置入口。宿主只引 starter 与按需的适配器。
 class io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration
 class io.github.ggbnffj.holdfast.springboot.HoldfastProperties
+
+# 指标适配：把遥测事件接到 Micrometer。宿主引入本制品并提供 MeterRegistry 即可。
+class io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry
+
+# 遥测开关：默认开启。
+property holdfast.telemetry.enabled
 
 # 内置端点：默认关闭，基础路径可配置，默认 /agent。一期只做 Servlet 栈。
 # 调用者解析扩展点默认取 Servlet 请求主体，宿主可以替换成自己的登录态。

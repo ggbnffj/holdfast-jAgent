@@ -1,8 +1,12 @@
 package io.github.ggbnffj.holdfast.internal.runtime;
 
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallStatus;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,6 +38,78 @@ final class LoggingRunTelemetry implements RunTelemetry {
     }
 
     /**
+     * 运行已受理并排队。接口说明见运行遥测。
+     *
+     * @param runId      运行标识
+     * @param configHash 配置快照哈希
+     */
+    @Override
+    public void runQueued(RunId runId, ConfigSnapshotHash configHash) {
+        LOGGER.info("run.queued runId={} configHash={}", runId.value(), configHash.value());
+    }
+
+    /**
+     * 运行开始执行。接口说明见运行遥测。
+     *
+     * @param runId           运行标识
+     * @param queueWaitMillis 排队毫秒数
+     */
+    @Override
+    public void runStarted(RunId runId, long queueWaitMillis) {
+        LOGGER.info("run.started runId={} queueWaitMillis={}", runId.value(), queueWaitMillis);
+    }
+
+    /**
+     * 运行进入收尾中。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     */
+    @Override
+    public void runFinishing(RunId runId) {
+        LOGGER.info("run.finishing runId={}", runId.value());
+    }
+
+    /**
+     * 运行进入终态。接口说明见运行遥测。
+     *
+     * @param runId          运行标识
+     * @param status         终态
+     * @param cause          结束原因
+     * @param usage          累计用量
+     * @param responseMillis 本次尝试的响应毫秒数
+     */
+    @Override
+    public void runFinished(RunId runId, RunStatus status, FinishCause cause, Usage usage, long responseMillis) {
+        LOGGER.info("run.finished runId={} status={} cause={} inputTokens={} outputTokens={} responseMillis={}",
+                runId.value(), status, cause, usage.inputTokens(), usage.outputTokens(), responseMillis);
+    }
+
+    /**
+     * 一次工具调用结束。接口说明见运行遥测。
+     *
+     * @param runId          运行标识
+     * @param toolName       工具名
+     * @param status         结果状态
+     * @param durationMillis 耗时毫秒数
+     */
+    @Override
+    public void toolCall(RunId runId, String toolName, ToolStatus status, long durationMillis) {
+        LOGGER.info("run.tool.call runId={} toolName={} status={} durationMillis={}", runId.value(), toolName, status,
+                durationMillis);
+    }
+
+    /**
+     * 一次存储提交完成。接口说明见运行遥测。
+     *
+     * @param durationMillis 提交耗时毫秒数
+     * @param committed      是否过闸成功
+     */
+    @Override
+    public void storeCommit(long durationMillis, boolean committed) {
+        LOGGER.debug("store.commit durationMillis={} committed={}", durationMillis, committed);
+    }
+
+    /**
      * 取消受理。接口说明见运行遥测。
      *
      * @param runId  运行标识
@@ -59,13 +135,15 @@ final class LoggingRunTelemetry implements RunTelemetry {
     /**
      * 后台清理完成。接口说明见运行遥测。
      *
-     * @param runId     运行标识
-     * @param at        清理完成时刻
-     * @param leftovers 遗留工具数
+     * @param runId         运行标识
+     * @param at            清理完成时刻
+     * @param leftovers     遗留工具数
+     * @param cleanupMillis 清理耗时毫秒数
      */
     @Override
-    public void cleanupCompleted(RunId runId, Instant at, int leftovers) {
-        LOGGER.info("run.cancel.cleanup-completed runId={} at={} leftovers={}", runId.value(), at, leftovers);
+    public void cleanupCompleted(RunId runId, Instant at, int leftovers, long cleanupMillis) {
+        LOGGER.info("run.cancel.cleanup-completed runId={} at={} leftovers={} cleanupMillis={}", runId.value(), at,
+                leftovers, cleanupMillis);
     }
 
     /**

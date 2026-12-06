@@ -5,8 +5,10 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
 import io.github.ggbnffj.holdfast.BusyPolicy;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
+import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.internal.runtime.Kernel;
+import io.github.ggbnffj.holdfast.internal.runtime.RunTelemetry;
 import io.github.ggbnffj.holdfast.internal.runtime.ThreadMode;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
@@ -133,11 +135,14 @@ public final class StarterAssembler {
      * @param admission       宿主的受理权限策略，可以为空
      * @param toolPermission  宿主的工具权限策略，可以为空
      * @param prices          单价表，可以为空
+     * @param telemetry       运行遥测
+     * @param emitter         遥测发射器
      * @return 内核
      */
     public static Kernel assemble(HoldfastProperties properties, ExecutionStore store, JsonCodec codec,
             List<Object> toolBeans, ResourceLoader resources, AdmissionPermissionPolicy admission,
-            ToolPermissionPolicy toolPermission, ModelPriceTable prices) {
+            ToolPermissionPolicy toolPermission, ModelPriceTable prices, RunTelemetry telemetry,
+            TelemetryEmitter emitter) {
         Objects.requireNonNull(properties, "配置不能为空");
         if (properties.models().isEmpty()) {
             throw new IllegalArgumentException(MODELS_REQUIRED);
@@ -147,6 +152,7 @@ public final class StarterAssembler {
         }
         Duration cancelGrace = duration(properties.cancel().grace(), DEFAULT_CANCEL_GRACE);
         Kernel.Builder builder = Kernel.builder()
+                .telemetry(telemetry == null ? RunTelemetry.NONE : telemetry)
                 .executionStore(store)
                 .jsonCodec(codec)
                 .executorMode(threadMode(properties.executor().mode()))
@@ -178,7 +184,8 @@ public final class StarterAssembler {
             builder.tools(toolBeans.toArray());
         }
         for (Map.Entry<String, HoldfastProperties.ModelProperties> entry : properties.models().entrySet()) {
-            ModelPort port = AdapterFactory.openAiModel(entry.getKey(), entry.getValue(), codec, cancelGrace);
+            ModelPort port = AdapterFactory.openAiModel(entry.getKey(), entry.getValue(), codec, cancelGrace,
+                    emitter == null ? TelemetryEmitter.NONE : emitter);
             builder.model(entry.getKey(), port);
             Integer window = entry.getValue().contextWindow();
             if (window != null && window > 0) {

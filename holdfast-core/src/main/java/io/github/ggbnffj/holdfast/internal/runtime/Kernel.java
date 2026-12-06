@@ -580,6 +580,9 @@ public final class Kernel implements AgentClient {
         RunRecord record = result.run();
         RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
         boolean duplicate = result.status() == AdmissionResult.Status.EXISTING;
+        if (!duplicate) {
+            telemetry.runQueued(record.runId(), record.configHash());
+        }
         if (duplicate) {
             completeIfTerminal(signals, record);
         } else {
@@ -775,7 +778,8 @@ public final class Kernel implements AgentClient {
         RunRecord current = store.run(runId).orElse(record);
         if (current.status() == RunStatus.QUEUED && store.cancelQueued(runId, now)) {
             telemetry.outputStopped(runId, now);
-            telemetry.cleanupCompleted(runId, now, 0);
+            telemetry.cleanupCompleted(runId, now, 0, 0L);
+            telemetry.runFinished(runId, RunStatus.CANCELLED, FinishCause.CANCELLED, current.usage(), 0L);
             RunOutcome outcome = new RunOutcome(runId, current.sessionId(), RunStatus.CANCELLED,
                     FinishCause.CANCELLED, "", current.usage());
             RunSignals signals = pending.remove(runId);
@@ -1480,12 +1484,12 @@ public final class Kernel implements AgentClient {
         }
 
         /**
-         * 指定运行遥测，不指定就把三个时刻与遗留写进日志。
+         * 指定运行遥测，不指定就把生命周期与治理事件写进日志。
          *
          * @param sink 运行遥测
          * @return 自身，便于链式调用
          */
-        Builder telemetry(RunTelemetry sink) {
+        public Builder telemetry(RunTelemetry sink) {
             this.telemetry = Objects.requireNonNull(sink, "运行遥测不能为空");
             return this;
         }

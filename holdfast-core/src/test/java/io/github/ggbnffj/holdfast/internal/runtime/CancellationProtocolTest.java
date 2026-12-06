@@ -161,9 +161,10 @@ class CancellationProtocolTest {
          * @param runId         运行标识
          * @param at            清理完成时刻
          * @param leftoverTools 遗留工具数
+         * @param cleanupMillis 清理毫秒数
          */
         @Override
-        public void cleanupCompleted(RunId runId, Instant at, int leftoverTools) {
+        public void cleanupCompleted(RunId runId, Instant at, int leftoverTools, long cleanupMillis) {
             events.add("cleanupCompleted");
             leftovers.addAndGet(leftoverTools);
         }

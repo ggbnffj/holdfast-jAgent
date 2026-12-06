@@ -4,6 +4,8 @@ import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.TelemetryEmitter;
+import io.github.ggbnffj.holdfast.TelemetryEvent;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.RunRecord;
@@ -44,9 +46,6 @@ final class SseConnection {
     /** 连接日志。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(SseConnection.class);
 
-    /** 丢弃事件的遥测日志。 */
-    private static final Logger TELEMETRY = LoggerFactory.getLogger("holdfast.web.telemetry");
-
     /** 轮询读取条目失败时的说明。 */
     private static final String POLL_FAILED = "SSE 连接轮询条目失败，已断开";
 
@@ -85,6 +84,9 @@ final class SseConnection {
 
     /** 连接的响应输出。 */
     private final ServletOutputStream output;
+
+    /** 遥测发射器。 */
+    private final TelemetryEmitter telemetry;
 
     /** 保护投递状态、游标与实时订阅的锁。 */
     private final Object deliveryLock = new Object();
@@ -125,10 +127,11 @@ final class SseConnection {
      * @param scheduler    轮询调度器
      * @param pollInterval 轮询间隔
      * @param output       响应输出
+     * @param telemetry    遥测发射器
      */
     SseConnection(AgentClient client, AgentSession session, RunRecord run, long afterSeq, SseOutboundQueue queue,
             SseEventEncoder encoder, ScheduledExecutorService scheduler, Duration pollInterval,
-            ServletOutputStream output) {
+            ServletOutputStream output, TelemetryEmitter telemetry) {
         this.client = client;
         this.session = session;
         this.run = run;
@@ -138,6 +141,7 @@ final class SseConnection {
         this.scheduler = scheduler;
         this.pollInterval = pollInterval;
         this.output = output;
+        this.telemetry = telemetry;
         this.readSeq = afterSeq;
         this.deliveredSeq = afterSeq;
     }
@@ -430,12 +434,10 @@ final class SseConnection {
         long droppedDeltas = queue.droppedDeltas();
         long droppedOther = queue.droppedOther();
         long droppedPersistent = queue.droppedPersistent();
-        if (droppedDeltas + droppedOther + droppedPersistent == 0L) {
-            return;
+        long total = droppedDeltas + droppedOther + droppedPersistent;
+        if (total > 0L) {
+            telemetry.emit(new TelemetryEvent.EventsDropped("sse", total));
         }
-        TELEMETRY.info("event=sse.events.dropped runId={} sessionId={} droppedDeltas={} droppedOther={} "
-                + "droppedPersistent={}", run.runId().value(), run.sessionId().value(), droppedDeltas, droppedOther,
-                droppedPersistent);
     }
 
     /**

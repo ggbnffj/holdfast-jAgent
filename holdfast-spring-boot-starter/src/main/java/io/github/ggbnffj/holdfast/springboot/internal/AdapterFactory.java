@@ -1,10 +1,14 @@
 package io.github.ggbnffj.holdfast.springboot.internal;
 
+import io.github.ggbnffj.holdfast.TelemetryEmitter;
+import io.github.ggbnffj.holdfast.TelemetryListener;
 import io.github.ggbnffj.holdfast.port.ConfigCredentials;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.springboot.HoldfastProperties;
+import org.springframework.beans.BeansException;
+import org.springframework.context.ApplicationContext;
 
 import javax.sql.DataSource;
 import java.lang.reflect.Constructor;
@@ -49,6 +53,16 @@ public final class AdapterFactory {
 
     /** OpenAI 诊断事件的类名。 */
     public static final String OPENAI_DIAGNOSTICS = "io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics";
+
+    /** OpenAI 诊断到遥测的适配器类名。 */
+    public static final String OPENAI_TELEMETRY_DIAGNOSTICS =
+            "io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics";
+
+    /** Micrometer 遥测适配器类名。 */
+    public static final String MICROMETER_TELEMETRY = "io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry";
+
+    /** Micrometer 指标注册表类名。 */
+    public static final String METER_REGISTRY = "io.micrometer.core.instrument.MeterRegistry";
 
     /** 支持的模型协议。 */
     private static final String OPENAI_COMPATIBLE = "openai-compatible";
@@ -121,10 +135,11 @@ public final class AdapterFactory {
      * @param properties         渠道配置
      * @param codec              JSON 编解码端口
      * @param cancelExitDeadline 取消之后等待底层调用退出的时限
+     * @param emitter            遥测发射器
      * @return 模型端口
      */
     public static ModelPort openAiModel(String channel, HoldfastProperties.ModelProperties properties,
-            JsonCodec codec, Duration cancelExitDeadline) {
+            JsonCodec codec, Duration cancelExitDeadline, TelemetryEmitter emitter) {
         Objects.requireNonNull(properties, "模型渠道配置不能为空");
         String provider = properties.provider();
         if (provider != null && !provider.isBlank()
@@ -152,17 +167,52 @@ public final class AdapterFactory {
             Object config = configClass.getConstructor(String.class, List.class, String.class, String.class)
                     .newInstance(channel, endpoints, model, properties.apiKey());
             Object policy = policy(policyClass, properties);
+            Object diagnostics = diagnostics(channel, emitter);
             ConfigCredentials credentials = new ConfigCredentials(Map.of(channel,
                     properties.apiKey() == null ? "" : properties.apiKey()));
             Constructor<?> constructor = modelClass.getConstructor(configClass, JsonCodec.class,
                     diagnosticsClass, io.github.ggbnffj.holdfast.port.CredentialProvider.class, policyClass,
                     Duration.class);
-            return (ModelPort) constructor.newInstance(config, codec, null, credentials, policy,
+            return (ModelPort) constructor.newInstance(config, codec, diagnostics, credentials, policy,
                     cancelExitDeadline);
         } catch (InvocationTargetException exception) {
             throw new IllegalStateException(CREATE_FAILED + messageOf(exception), exception.getCause());
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException(CREATE_FAILED + messageOf(exception), exception);
+        }
+    }
+
+    /**
+     * 创建 OpenAI 诊断到遥测的适配器；适配器不存在时返回空，让模型使用什么也不做的诊断。
+     *
+     * @param channel 渠道名
+     * @param emitter 遥测发射器
+     * @return 诊断适配器，没有时为空
+     */
+    private static Object diagnostics(String channel, TelemetryEmitter emitter) {
+        try {
+            Class<?> adapter = Class.forName(OPENAI_TELEMETRY_DIAGNOSTICS);
+            return adapter.getConstructor(String.class, TelemetryEmitter.class).newInstance(channel, emitter);
+        } catch (ReflectiveOperationException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * 创建 Micrometer 遥测监听器；指标注册表或适配器不存在时返回一个什么也不做的监听器。
+     *
+     * @param context Spring 应用上下文
+     * @return 遥测监听器
+     */
+    public static TelemetryListener micrometerTelemetry(ApplicationContext context) {
+        try {
+            Class<?> registryClass = Class.forName(METER_REGISTRY);
+            Object registry = context.getBean(registryClass);
+            Class<?> telemetryClass = Class.forName(MICROMETER_TELEMETRY);
+            return (TelemetryListener) telemetryClass.getConstructor(registryClass).newInstance(registry);
+        } catch (ReflectiveOperationException | BeansException exception) {
+            return event -> {
+            };
         }
     }
 

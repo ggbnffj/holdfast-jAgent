@@ -44,6 +44,12 @@ public final class Holder {
     /** 提交成功后发现取消标志时的回调，没有回调时是空操作。 */
     private final Consumer<String> onCancelRequested;
 
+    /** 运行遥测，用于记录提交耗时。 */
+    private final CommitObserver observer;
+
+    /** 纳秒到毫秒的换算。 */
+    private static final long NANOS_PER_MILLI = 1_000_000L;
+
     /**
      * 用存储、会话、运行、令牌与租约时长构造，不关心取消标志。
      *
@@ -55,7 +61,7 @@ public final class Holder {
      */
     public Holder(ExecutionStore store, SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
         this(store, sessionId, runId, token, lease, reason -> {
-        });
+        }, CommitObserver.NONE);
     }
 
     /**
@@ -70,12 +76,29 @@ public final class Holder {
      */
     public Holder(ExecutionStore store, SessionId sessionId, RunId runId, HolderToken token, Duration lease,
             Consumer<String> onCancelRequested) {
+        this(store, sessionId, runId, token, lease, onCancelRequested, CommitObserver.NONE);
+    }
+
+    /**
+     * 用存储、会话、运行、令牌、租约时长、取消回调与提交观察者构造。
+     *
+     * @param store             执行存储
+     * @param sessionId         会话标识
+     * @param runId             运行标识
+     * @param token             获取执行权时写入的令牌
+     * @param lease             续租的时长
+     * @param onCancelRequested 提交成功后发现取消标志时的回调
+     * @param observer          提交观察者
+     */
+    public Holder(ExecutionStore store, SessionId sessionId, RunId runId, HolderToken token, Duration lease,
+            Consumer<String> onCancelRequested, CommitObserver observer) {
         this.store = Objects.requireNonNull(store, "执行存储不能为空");
         this.sessionId = Objects.requireNonNull(sessionId, "会话标识不能为空");
         this.runId = Objects.requireNonNull(runId, "运行标识不能为空");
         this.token = Objects.requireNonNull(token, "持有者令牌不能为空");
         this.lease = Objects.requireNonNull(lease, "租约时长不能为空");
         this.onCancelRequested = Objects.requireNonNull(onCancelRequested, "取消回调不能为空");
+        this.observer = Objects.requireNonNull(observer, "提交观察者不能为空");
     }
 
     /**
@@ -85,10 +108,29 @@ public final class Holder {
      * @return 过闸通过并全部写入时为 true；过闸不通过时为 false，写入全部作废
      */
     public boolean commit(List<ExecutionStore.Write> writes) {
-        boolean committed = store.commit(sessionId, runId, token, lease, writes);
+        long started = System.nanoTime();
+        boolean committed;
+        try {
+            committed = store.commit(sessionId, runId, token, lease, writes);
+        } catch (RuntimeException exception) {
+            observer.observe(elapsedMillis(started), false);
+            throw exception;
+        }
+        observer.observe(elapsedMillis(started), committed);
         if (committed && store.cancelRequested(runId)) {
             onCancelRequested.accept(null);
         }
         return committed;
+    }
+
+    /**
+     * 从单调时钟读出的纳秒间隔换算成毫秒，负数按 0 处理。
+     *
+     * @param startedNanos 开始时的纳秒读数
+     * @return 耗时毫秒数
+     */
+    private static long elapsedMillis(long startedNanos) {
+        long elapsed = System.nanoTime() - startedNanos;
+        return elapsed <= 0L ? 0L : elapsed / NANOS_PER_MILLI;
     }
 }

@@ -6,8 +6,13 @@ import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.TelemetryEvent;
+import io.github.ggbnffj.holdfast.TelemetryListener;
 import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
+import io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher;
+import io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -15,13 +20,18 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -67,6 +77,51 @@ class HoldfastAutoConfigurationTest {
                     assertThat(context).hasSingleBean(AgentClient.class);
                     assertThat(context).doesNotHaveBean(ExecutionStore.class);
                 });
+    }
+
+    @Test
+    void shouldCreateTelemetryDispatcherByDefault() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(TelemetryDispatcher.class);
+        });
+    }
+
+    @Test
+    void shouldNotCreateTelemetryDispatcherWhenDisabled() {
+        runner.withPropertyValues(modelAndAgent())
+                .withPropertyValues("holdfast.telemetry.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(TelemetryDispatcher.class);
+                });
+    }
+
+    @Test
+    void shouldDeliverTelemetryToAHostListener() {
+        List<TelemetryEvent> events = new CopyOnWriteArrayList<>();
+        CountDownLatch seen = new CountDownLatch(1);
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(TelemetryListener.class, () -> event -> {
+                    events.add(event);
+                    seen.countDown();
+                })
+                .run(context -> {
+                    TelemetryDispatcher dispatcher = context.getBean(TelemetryDispatcher.class);
+                    dispatcher.emit(new TelemetryEvent.RunQueued(new RunId("r1"),
+                            new ConfigSnapshotHash("hash-1")));
+
+                    assertThat(seen.await(5L, TimeUnit.SECONDS)).isTrue();
+                    assertThat(events).hasSize(1);
+                });
+    }
+
+    @Test
+    void shouldExposeMicrometerTelemetryWhenAMeterRegistryIsPresent() {
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(SimpleMeterRegistry.class, SimpleMeterRegistry::new)
+                .run(context -> assertThat(context.getBean("holdfastMicrometerTelemetry"))
+                        .isInstanceOf(MicrometerTelemetry.class));
     }
 
     @Test

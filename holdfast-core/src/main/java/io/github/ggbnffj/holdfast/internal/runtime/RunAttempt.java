@@ -45,6 +45,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -177,6 +178,9 @@ final class RunAttempt {
     /** 这个运行的内存取消令牌。 */
     private final RunCancellation cancellation;
 
+    /** 本次尝试开始的单调时钟读数，用于终态事件的响应耗时。 */
+    private final long attemptStartedNanos;
+
     /** 心跳是否已经报告失去执行权，由心跳线程写、运行线程读。 */
     private volatile boolean executionRightLost;
 
@@ -203,6 +207,7 @@ final class RunAttempt {
         this.callerRef = record.callerRef();
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
         this.cancellation = signals.cancellation();
+        this.attemptStartedNanos = kernel.clock().nanoTime();
     }
 
     /**
@@ -246,6 +251,7 @@ final class RunAttempt {
                 signals.fail(new IllegalStateException(RUN_CHANGED));
                 return;
             }
+            kernel.telemetry().runStarted(runId, queueWaitMillis(current));
             List<Entry> stored = kernel.store().entries(sessionId, FIRST_SEQ);
             if (hasRunStarted(stored)) {
                 recover(current, token, stored, false);
@@ -305,7 +311,8 @@ final class RunAttempt {
                 Run stopped = Run.restore(current).beginFinishing()
                         .settle(FinishCause.STORAGE_FAILED, kernel.clock().now());
                 SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
-                Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease());
+                Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(), reason -> {
+                }, kernel.telemetry()::storeCommit);
                 Entry entry = state.propose(runId, OUTSIDE_TURNS,
                         new EntryPayload.RunFinished(RunStatus.FAILED, FinishCause.STORAGE_FAILED,
                                 stopped.record().usage()));
@@ -313,6 +320,9 @@ final class RunAttempt {
                         new ExecutionStore.UpdateRun(stopped.record()), new ExecutionStore.UpdateProgress(""),
                         new ExecutionStore.ReleaseExecutionRight()))) {
                     state.confirm();
+                    kernel.telemetry().runFinishing(runId);
+                    kernel.telemetry().runFinished(runId, RunStatus.FAILED, FinishCause.STORAGE_FAILED,
+                            stopped.record().usage(), elapsedMillis(attemptStartedNanos));
                     RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED,
                             FinishCause.STORAGE_FAILED, "", stopped.record().usage());
                     signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
@@ -355,6 +365,8 @@ final class RunAttempt {
             signals.publish(new AgentEvent.RunFailed(sessionId, seq, runId, outcome));
         }
         signals.complete(outcome);
+        kernel.telemetry().runFinished(runId, current.status(), current.finishCause(), current.usage(),
+                elapsedMillis(attemptStartedNanos));
         kernel.relay(sessionId);
     }
 
@@ -403,7 +415,7 @@ final class RunAttempt {
         }
         SessionState state = SessionState.load(sessionId, stored);
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
-                reason -> cancellation.cancel(reason, kernel.clock().now()));
+                reason -> cancellation.cancel(reason, kernel.clock().now()), kernel.telemetry()::storeCommit);
         if (!holder.commit(List.of(new ExecutionStore.UpdateRun(recovering.record())))) {
             lost();
             return;
@@ -490,7 +502,7 @@ final class RunAttempt {
         Run finished = Run.restore(current).interrupted().settle(cause, kernel.clock().now());
         SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
-                reason -> cancellation.cancel(reason, kernel.clock().now()));
+                reason -> cancellation.cancel(reason, kernel.clock().now()), kernel.telemetry()::storeCommit);
         Entry entry = state.propose(runId, OUTSIDE_TURNS,
                 new EntryPayload.RunFinished(finished.record().status(), cause, finished.record().usage()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
@@ -500,6 +512,8 @@ final class RunAttempt {
             return;
         }
         state.confirm();
+        kernel.telemetry().runFinished(runId, finished.record().status(), cause, finished.record().usage(),
+                elapsedMillis(attemptStartedNanos));
         kernel.telemetry().runTakenOver(runId, finished.record().interruptions());
         RunOutcome outcome = new RunOutcome(runId, sessionId, finished.record().status(), cause,
                 cancelled ? lastAssistantText(state.entries()) : "", finished.record().usage());
@@ -545,6 +559,9 @@ final class RunAttempt {
             return;
         }
         state.confirm();
+        kernel.telemetry().runFinishing(runId);
+        kernel.telemetry().runFinished(runId, RunStatus.FAILED, cause, stopped.record().usage(),
+                elapsedMillis(attemptStartedNanos));
         RunOutcome outcome = new RunOutcome(runId, sessionId, RunStatus.FAILED, cause, "",
                 stopped.record().usage());
         signals.publish(new AgentEvent.RunFailed(sessionId, entry.seq(), runId, outcome));
@@ -697,6 +714,7 @@ final class RunAttempt {
             state.confirm();
             signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId,
                     recovery.call().callId(), recovery.call().toolName(), invocation.status()));
+            kernel.telemetry().toolCall(runId, recovery.call().toolName(), invocation.status(), durationMillis);
         }
         return new ToolReplay(true, rejectedWrite);
     }
@@ -733,6 +751,7 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, recovery.call().callId(),
                 recovery.call().toolName(), ToolStatus.CANCELLED));
+        kernel.telemetry().toolCall(runId, recovery.call().toolName(), ToolStatus.CANCELLED, durationMillis);
         return true;
     }
 
@@ -784,6 +803,7 @@ final class RunAttempt {
         state.confirm();
         signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
                 call.toolName(), ToolStatus.FAILED));
+        kernel.telemetry().toolCall(runId, call.toolName(), ToolStatus.FAILED, 0L);
         return true;
     }
 
@@ -826,7 +846,7 @@ final class RunAttempt {
         int contextWindow = kernel.contextWindow(definition.modelChannel());
         ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow));
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
-                reason -> cancellation.cancel(reason, kernel.clock().now()));
+                reason -> cancellation.cancel(reason, kernel.clock().now()), kernel.telemetry()::storeCommit);
         RunBudget budget = RunBudget.restore(queued, definition, state.entries());
 
         List<ExecutionStore.Write> opening = new ArrayList<>(OPENING_CAPACITY);
@@ -1331,6 +1351,7 @@ final class RunAttempt {
             succeeded = succeeded || invocation.status() == ToolStatus.SUCCEEDED;
             signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
                     call.toolName(), invocation.status()));
+            kernel.telemetry().toolCall(runId, call.toolName(), invocation.status(), durationMillis);
         }
         return new ToolRound(true, rejectedWrite, succeeded);
     }
@@ -1351,11 +1372,13 @@ final class RunAttempt {
      */
     private void settleCancelled(Run run, SessionState state, Holder holder, int turnNo, List<Entry> calls,
             int fromIndex, ToolExecution inFlight, long inFlightMillis) {
+        long cleanupStartedNanos = kernel.clock().nanoTime();
         if (!outputStopped) {
             outputStopped = true;
             kernel.telemetry().outputStopped(runId, kernel.clock().now());
         }
         Run finishing = run.record().status() == RunStatus.FINISHING ? run : run.beginFinishing();
+        kernel.telemetry().runFinishing(runId);
         if (!holder.commit(List.of(new ExecutionStore.UpdateRun(finishing.record())))) {
             lost();
             return;
@@ -1406,11 +1429,16 @@ final class RunAttempt {
             EntryPayload.ToolCallRequest call = cancelledCalls.get(index);
             signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
                     call.toolName(), ToolStatus.CANCELLED));
+            kernel.telemetry().toolCall(runId, call.toolName(), ToolStatus.CANCELLED, 0L);
         }
         RunOutcome outcome = cancelledOutcome(record);
         signals.publish(new AgentEvent.RunCancelled(sessionId, runId, outcome));
         signals.complete(outcome);
-        kernel.telemetry().cleanupCompleted(runId, kernel.clock().now(), leftover ? 1 : 0);
+        Instant cleanupNow = kernel.clock().now();
+        long cleanupMillis = elapsedMillis(cleanupStartedNanos);
+        kernel.telemetry().cleanupCompleted(runId, cleanupNow, leftover ? 1 : 0, cleanupMillis);
+        kernel.telemetry().runFinished(runId, record.status(), FinishCause.CANCELLED, record.usage(),
+                elapsedMillis(attemptStartedNanos));
         if (!permitDeferred) {
             kernel.releaseRun(runId);
         }
@@ -1521,6 +1549,17 @@ final class RunAttempt {
     }
 
     /**
+     * 从受理时刻到现在的排队毫秒数，负数按 0 处理。
+     *
+     * @param record 运行记录
+     * @return 排队毫秒数
+     */
+    private long queueWaitMillis(RunRecord record) {
+        long millis = Duration.between(record.createdAt(), kernel.clock().now()).toMillis();
+        return Math.max(0L, millis);
+    }
+
+    /**
      * 上报预算耗尽：标明是哪一道闸、已经用了多少、上限是多少。
      *
      * @param breach 预算判断结果
@@ -1541,6 +1580,7 @@ final class RunAttempt {
     private void settle(Run run, SessionState state, Holder holder, FinishCause cause, String text) {
         Run finished = run.beginFinishing().settle(cause, kernel.clock().now());
         RunRecord record = finished.record();
+        kernel.telemetry().runFinishing(runId);
         Entry entry = state.propose(runId, OUTSIDE_TURNS,
                 new EntryPayload.RunFinished(record.status(), cause, record.usage()));
         if (!holder.commit(List.of(new ExecutionStore.AppendEntry(entry), new ExecutionStore.UpdateRun(record),
@@ -1549,6 +1589,8 @@ final class RunAttempt {
             return;
         }
         state.confirm();
+        kernel.telemetry().runFinished(runId, record.status(), cause, record.usage(),
+                elapsedMillis(attemptStartedNanos));
         RunOutcome outcome = new RunOutcome(runId, sessionId, record.status(), cause, text, record.usage());
         if (outcome.succeeded()) {
             signals.publish(new AgentEvent.RunCompleted(sessionId, entry.seq(), runId, outcome));
@@ -1566,7 +1608,8 @@ final class RunAttempt {
      * @param token 获取执行权时写入的令牌
      */
     private void release(HolderToken token) {
-        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease());
+        Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(), reason -> {
+        }, kernel.telemetry()::storeCommit);
         if (holder.commit(List.of(new ExecutionStore.ReleaseExecutionRight()))) {
             kernel.releaseRun(runId);
             kernel.relay(sessionId);
