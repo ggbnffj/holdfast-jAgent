@@ -9,8 +9,8 @@ import java.util.Set;
  * 智能体定义：一份配置在内核里的形式，可以编程构造，不依赖 Spring 或配置文件格式。
  *
  * 职责说明：
- * 定义由系统提示词、模型渠道、工具白名单、编排模式、预算与默认繁忙策略组成。内核按内容算出配置快照哈希，
- * 运行受理时钉住这个哈希，之后配置怎么改都不影响进行中的运行。
+ * 定义由系统提示词、模型渠道、工具白名单、编排模式、预算、默认繁忙策略与无进展阈值组成。
+ * 内核按内容算出配置快照哈希，运行受理时钉住这个哈希，之后配置怎么改都不影响进行中的运行。
  *
  * @param key          智能体键，在内核里唯一
  * @param systemPrompt 系统提示词
@@ -19,11 +19,15 @@ import java.util.Set;
  * @param mode         编排模式
  * @param budget       预算
  * @param defaultBusyPolicy 会话忙时默认的繁忙策略
+ * @param noProgressTurns 连续多少个没有新工具结果的回合判为无进展，至少一回合
  * @author liushuo
  * @date 2026/12/05
  */
 public record AgentDefinition(String key, String systemPrompt, String modelChannel, Set<String> tools,
-        OrchestrationMode mode, Budget budget, BusyPolicy defaultBusyPolicy) {
+        OrchestrationMode mode, Budget budget, BusyPolicy defaultBusyPolicy, int noProgressTurns) {
+
+    /** 没有指定无进展阈值时使用的回合数。 */
+    public static final int DEFAULT_NO_PROGRESS_TURNS = 3;
 
     /** 智能体键缺失或为空白时报告的原因。 */
     private static final String KEY_REQUIRED = "智能体键不能为空白";
@@ -57,11 +61,14 @@ public record AgentDefinition(String key, String systemPrompt, String modelChann
         if (tools.stream().anyMatch(String::isBlank)) {
             throw new IllegalArgumentException(TOOL_BLANK);
         }
+        if (noProgressTurns < 1) {
+            throw new IllegalArgumentException("无进展阈值至少是一回合，实际是 " + noProgressTurns);
+        }
         tools = Set.copyOf(tools);
     }
 
     /**
-     * 不指定默认繁忙策略的定义，默认是跟进。
+     * 不指定默认繁忙策略与无进展阈值的定义，默认是跟进与三回合。
      *
      * @param key          智能体键
      * @param systemPrompt 系统提示词
@@ -72,7 +79,24 @@ public record AgentDefinition(String key, String systemPrompt, String modelChann
      */
     public AgentDefinition(String key, String systemPrompt, String modelChannel, Set<String> tools,
             OrchestrationMode mode, Budget budget) {
-        this(key, systemPrompt, modelChannel, tools, mode, budget, BusyPolicy.FOLLOW_UP);
+        this(key, systemPrompt, modelChannel, tools, mode, budget, BusyPolicy.FOLLOW_UP,
+                DEFAULT_NO_PROGRESS_TURNS);
+    }
+
+    /**
+     * 不指定无进展阈值的定义，默认是三回合。
+     *
+     * @param key          智能体键
+     * @param systemPrompt 系统提示词
+     * @param modelChannel 模型渠道的键
+     * @param tools        工具白名单
+     * @param mode         编排模式
+     * @param budget       预算
+     * @param defaultBusyPolicy 会话忙时默认的繁忙策略
+     */
+    public AgentDefinition(String key, String systemPrompt, String modelChannel, Set<String> tools,
+            OrchestrationMode mode, Budget budget, BusyPolicy defaultBusyPolicy) {
+        this(key, systemPrompt, modelChannel, tools, mode, budget, defaultBusyPolicy, DEFAULT_NO_PROGRESS_TURNS);
     }
 
     /**
@@ -109,6 +133,9 @@ public record AgentDefinition(String key, String systemPrompt, String modelChann
 
         /** 默认繁忙策略，不指定就是跟进。 */
         private BusyPolicy defaultBusyPolicy = BusyPolicy.FOLLOW_UP;
+
+        /** 无进展阈值，不指定就是三回合。 */
+        private int noProgressTurns = DEFAULT_NO_PROGRESS_TURNS;
 
         /**
          * 由智能体定义创建构建器。
@@ -194,12 +221,24 @@ public record AgentDefinition(String key, String systemPrompt, String modelChann
         }
 
         /**
+         * 指定连续多少个没有新工具结果的回合判为无进展，不指定就是三回合。
+         *
+         * @param value 回合数，至少一
+         * @return 自身，便于链式调用
+         */
+        public Builder noProgressTurns(int value) {
+            this.noProgressTurns = value;
+            return this;
+        }
+
+        /**
          * 构建定义。智能体键、模型渠道与预算必须给出。
          *
          * @return 智能体定义
          */
         public AgentDefinition build() {
-            return new AgentDefinition(key, systemPrompt, modelChannel, tools, mode, budget, defaultBusyPolicy);
+            return new AgentDefinition(key, systemPrompt, modelChannel, tools, mode, budget, defaultBusyPolicy,
+                    noProgressTurns);
         }
     }
 }

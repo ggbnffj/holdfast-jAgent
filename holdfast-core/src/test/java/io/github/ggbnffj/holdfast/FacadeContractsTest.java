@@ -123,6 +123,10 @@ class FacadeContractsTest {
         assertThat(definition.mode()).isEqualTo(OrchestrationMode.REACT);
         assertThat(definition.systemPrompt()).isEmpty();
         assertThat(definition.tools()).isEmpty();
+        assertThat(definition.defaultBusyPolicy()).isEqualTo(BusyPolicy.FOLLOW_UP);
+        assertThat(definition.noProgressTurns()).isEqualTo(AgentDefinition.DEFAULT_NO_PROGRESS_TURNS);
+        assertThatThrownBy(() -> AgentDefinition.builder().key(KEY).modelChannel(CHANNEL).budget(budget())
+                .noProgressTurns(0).build()).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

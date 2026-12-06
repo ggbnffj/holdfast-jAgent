@@ -77,4 +77,29 @@ final class LoggingRunTelemetry implements RunTelemetry {
         LOGGER.warn("run.cancel.tool-left-behind runId={} callId={} elapsedMillis={}", runId.value(), callId,
                 elapsedMillis);
     }
+
+    /**
+     * 预算耗尽。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     * @param gate  预算闸
+     * @param used  已使用量
+     * @param limit 上限
+     */
+    @Override
+    public void budgetExhausted(RunId runId, BudgetGate gate, long used, long limit) {
+        LOGGER.warn("run.budget.exhausted runId={} gate={} used={} limit={}", runId.value(), gate.code(), used, limit);
+    }
+
+    /**
+     * 无进展。接口说明见运行遥测。
+     *
+     * @param runId        运行标识
+     * @param idleTurns    连续空闲回合数
+     * @param repeatedCall 是否重复调用
+     */
+    @Override
+    public void noProgress(RunId runId, int idleTurns, boolean repeatedCall) {
+        LOGGER.warn("run.no-progress runId={} idleTurns={} repeatedCall={}", runId.value(), idleTurns, repeatedCall);
+    }
 }

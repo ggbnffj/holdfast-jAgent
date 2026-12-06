@@ -218,6 +218,7 @@ final class RunAttempt {
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()));
         AgentDefinition definition = kernel.definition(queued.configHash());
+        RunBudget budget = RunBudget.restore(queued, definition, state.entries());
 
         List<ExecutionStore.Write> opening = new ArrayList<>(OPENING_CAPACITY);
         if (!state.sessionCreated()) {
@@ -243,9 +244,6 @@ final class RunAttempt {
                 settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
                 return;
             }
-            if (consumeInbox(state, holder, turnNo) == InboxResult.LOST) {
-                return;
-            }
             ProgressPersistence progress = new ProgressPersistence(kernel.progressPersistInterval(),
                     ProgressPersistence.progressOnly(holder), kernel.clock()::nanoTime);
             RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation);
@@ -268,7 +266,7 @@ final class RunAttempt {
                 return;
             }
             if (replied.toolCalls().isEmpty()) {
-                if (reply(run, state, holder, turnNo, replied, rejectedWrite)) {
+                if (reply(run, state, holder, turnNo, replied, rejectedWrite, budget)) {
                     turnNo++;
                     continue;
                 }
@@ -285,6 +283,27 @@ final class RunAttempt {
                 return;
             }
             rejectedWrite = round.rejectedWrite();
+            boolean repeatedCall = budget.recordToolTurn(toolTurn.calls(), round.anySucceeded());
+            if (cancelled()) {
+                settleCancelled(run, state, holder, OUTSIDE_TURNS, List.of(), 0, null, 0L);
+                return;
+            }
+            if (consumeInbox(state, holder, turnNo + 1) == InboxResult.LOST) {
+                return;
+            }
+            // 排队的跟进由释放执行权后的接力与巡检推进；压缩是 ticket 14 的空位；持有者校验由每次提交完成。
+            if (budget.noProgress(repeatedCall)) {
+                kernel.telemetry().noProgress(runId, budget.idleTurns(), repeatedCall);
+                settle(run, state, holder, FinishCause.NO_PROGRESS, lastAssistantText);
+                return;
+            }
+            RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(),
+                    kernel.clock().now());
+            if (breach != null) {
+                reportBudget(breach);
+                settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, lastAssistantText);
+                return;
+            }
             turnNo++;
         }
     }
@@ -305,7 +324,8 @@ final class RunAttempt {
      * 然后继续下一回合；没有插话才收尾。
      *
      * 如果上一个工具回合里有写调用被确认策略拒绝，说明这次运行是被拒绝终止的，
-     * 结束原因记 REJECTED；否则按目标完成收尾。
+     * 结束原因记 REJECTED；否则按目标完成收尾。回合结束时先看预算：任一闸超出就以预算耗尽收尾，
+     * 有插话还要看是否还剩得下下一回合。
      *
      * @param run           运行中的运行
      * @param state         会话状态
@@ -313,10 +333,11 @@ final class RunAttempt {
      * @param turnNo        这个回合的序号
      * @param replied       这个回合的回复
      * @param rejectedWrite 上一个工具回合是否有写调用被拒绝
-     * @return 收件箱里有插话、已经写完并需要继续下一回合时为 true；已经收尾时为 false
+     * @param budget        这次运行的预算记账
+     * @return 收件箱里有插话、预算允许并需要继续下一回合时为 true；已经收尾时为 false
      */
     private boolean reply(Run run, SessionState state, Holder holder, int turnNo, TurnResult.Replied replied,
-            boolean rejectedWrite) {
+            boolean rejectedWrite, RunBudget budget) {
         Run counted = run.recordTurn(replied.usage());
         Entry assistant = state.propose(runId, turnNo,
                 new EntryPayload.AssistantMessage(replied.text(), replied.usage(), replied.finishReason()));
@@ -340,7 +361,21 @@ final class RunAttempt {
         state.confirm();
         lastAssistantText = replied.text();
         signals.publish(new AgentEvent.MessageCompleted(sessionId, assistant.seq(), runId, replied.text()));
+        RunBudget.Breach overrun = budget.overrun(counted.record().turnCount(), counted.record().usage(),
+                kernel.clock().now());
+        if (overrun != null) {
+            reportBudget(overrun);
+            settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, replied.text());
+            return false;
+        }
         if (!inputs.isEmpty()) {
+            RunBudget.Breach gate = budget.gate(counted.record().turnCount(), counted.record().usage(),
+                    kernel.clock().now());
+            if (gate != null) {
+                reportBudget(gate);
+                settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, replied.text());
+                return false;
+            }
             return true;
         }
         settle(counted, state, holder,
@@ -409,11 +444,12 @@ final class RunAttempt {
     private ToolRound callTools(ToolTurn toolTurn, AgentDefinition definition, Holder holder, SessionState state,
             int turnNo, boolean truncated) {
         boolean rejectedWrite = false;
+        boolean succeeded = false;
         List<Entry> calls = toolTurn.calls();
         for (int index = 0; index < calls.size(); index++) {
             if (cancelled()) {
                 settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
-                return new ToolRound(false, rejectedWrite);
+                return new ToolRound(false, rejectedWrite, succeeded);
             }
             Entry callEntry = calls.get(index);
             EntryPayload.ToolCallRequest call = (EntryPayload.ToolCallRequest) callEntry.payload();
@@ -424,7 +460,7 @@ final class RunAttempt {
                     definition.tools(), truncated);
             if (cancelled()) {
                 settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
-                return new ToolRound(false, rejectedWrite);
+                return new ToolRound(false, rejectedWrite, succeeded);
             }
             ToolInvocation invocation;
             long durationMillis = 0L;
@@ -435,18 +471,18 @@ final class RunAttempt {
                 if (plan.requiresPermit() && !holder.commit(List.of(
                         new ExecutionStore.PermitToolLedger(context.idempotencyKey())))) {
                     lost();
-                    return new ToolRound(false, rejectedWrite);
+                    return new ToolRound(false, rejectedWrite, succeeded);
                 }
                 if (cancelled()) {
                     settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, null, 0L);
-                    return new ToolRound(false, rejectedWrite);
+                    return new ToolRound(false, rejectedWrite, succeeded);
                 }
                 long started = kernel.clock().nanoTime();
                 ToolExecution execution = kernel.tools().execute(plan, cancellation);
                 durationMillis = elapsedMillis(started);
                 if (execution.cancelled()) {
                     settleCancelled(toolTurn.run(), state, holder, turnNo, calls, index, execution, durationMillis);
-                    return new ToolRound(false, rejectedWrite);
+                    return new ToolRound(false, rejectedWrite, succeeded);
                 }
                 invocation = execution.invocation();
             }
@@ -456,13 +492,14 @@ final class RunAttempt {
                     new ExecutionStore.FinishToolLedger(context.idempotencyKey(), durationMillis));
             if (!holder.commit(writes)) {
                 lost();
-                return new ToolRound(false, rejectedWrite);
+                return new ToolRound(false, rejectedWrite, succeeded);
             }
             state.confirm();
+            succeeded = succeeded || invocation.status() == ToolStatus.SUCCEEDED;
             signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId, call.callId(),
                     call.toolName(), invocation.status()));
         }
-        return new ToolRound(true, rejectedWrite);
+        return new ToolRound(true, rejectedWrite, succeeded);
     }
 
     /**
@@ -651,6 +688,15 @@ final class RunAttempt {
     }
 
     /**
+     * 上报预算耗尽：标明是哪一道闸、已经用了多少、上限是多少。
+     *
+     * @param breach 预算判断结果
+     */
+    private void reportBudget(RunBudget.Breach breach) {
+        kernel.telemetry().budgetExhausted(runId, breach.gate(), breach.used(), breach.limit());
+    }
+
+    /**
      * 收尾：进入收尾中，再按结束原因进入终态，同一次提交里让出执行权。
      *
      * @param run     运行中的运行
@@ -752,14 +798,15 @@ final class RunAttempt {
     }
 
     /**
-     * 一个工具回合的执行情况：是否全部写完、是否有写调用被确认策略拒绝。
+     * 一个工具回合的执行情况：是否全部写完、是否有写调用被确认策略拒绝、是否有工具成功返回。
      *
      * @param completed     全部结果写完时为 true
      * @param rejectedWrite 有写调用因需要确认被拒绝
+     * @param anySucceeded  至少有一个工具成功返回
      * @author liushuo
      * @date 2026/12/06
      */
-    private record ToolRound(boolean completed, boolean rejectedWrite) {
+    private record ToolRound(boolean completed, boolean rejectedWrite, boolean anySucceeded) {
     }
 
     /**

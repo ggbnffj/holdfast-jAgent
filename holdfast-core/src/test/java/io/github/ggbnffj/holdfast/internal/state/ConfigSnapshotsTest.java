@@ -70,6 +70,7 @@ class ConfigSnapshotsTest {
                 .isNotEqualTo(ConfigSnapshots.hash(definition().tools(TOOL_SEARCH).build()));
         assertThat(ConfigSnapshots.hash(definition().budget(new Budget(OTHER_MAX_TURNS, MAX_TOOL_CALLS, MAX_TOKENS,
                 WALL_CLOCK)).build())).isNotEqualTo(baseline);
+        assertThat(ConfigSnapshots.hash(definition().noProgressTurns(2).build())).isNotEqualTo(baseline);
     }
 
     @Test

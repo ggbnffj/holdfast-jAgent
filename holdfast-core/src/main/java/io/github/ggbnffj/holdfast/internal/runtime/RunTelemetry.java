@@ -57,4 +57,25 @@ public interface RunTelemetry {
      */
     default void toolLeftBehind(RunId runId, String callId, long elapsedMillis) {
     }
+
+    /**
+     * 预算耗尽：标明是哪一道闸、已经用了多少、上限是多少。默认什么也不做。
+     *
+     * @param runId 运行标识
+     * @param gate  触发结束的预算闸
+     * @param used  已经使用的数量
+     * @param limit 上限
+     */
+    default void budgetExhausted(RunId runId, BudgetGate gate, long used, long limit) {
+    }
+
+    /**
+     * 无进展：连续多个回合没有新的工具结果，或重复发起了名称与参数都相同的工具调用。默认什么也不做。
+     *
+     * @param runId           运行标识
+     * @param idleTurns       连续没有新工具结果的回合数
+     * @param repeatedCall    是否因为重复调用命中
+     */
+    default void noProgress(RunId runId, int idleTurns, boolean repeatedCall) {
+    }
 }

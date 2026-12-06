@@ -81,6 +81,7 @@ public abstract class AbstractToolLoopContract {
     private static final String QUESTION = "查一下";
     private static final String ANSWER = "最终回答";
     private static final String ARGUMENTS = "{\"text\":\"你好\"}";
+    private static final String SECOND_ARGUMENTS = "{\"text\":\"再见\"}";
     private static final Usage FIRST_USAGE = new Usage(5, 2);
     private static final Usage SECOND_USAGE = new Usage(7, 3);
     private static final Duration WALL_CLOCK = Duration.ofMinutes(5);
@@ -458,7 +459,7 @@ public abstract class AbstractToolLoopContract {
     @Test
     void shouldRunAnotherTurnAfterToolResults() {
         model.willCallTools(List.of(call("c1", "echo", ARGUMENTS)), FIRST_USAGE);
-        model.willCallTools(List.of(call("c2", "echo", ARGUMENTS)), FIRST_USAGE);
+        model.willCallTools(List.of(call("c2", "echo", SECOND_ARGUMENTS)), FIRST_USAGE);
         model.willReply(ANSWER, SECOND_USAGE);
         AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
         RunHandle handle = session.send(Message.of(QUESTION));
@@ -473,20 +474,20 @@ public abstract class AbstractToolLoopContract {
                 TOOL_CALL, TOOL_RESULT, MESSAGE_ASSISTANT, TOOL_CALL, TOOL_RESULT, MESSAGE_ASSISTANT, RUN_FINISHED);
         assertThat(entries.get(4).payload()).isEqualTo(new EntryPayload.ToolCallRequest("c1", "echo", ARGUMENTS,
                 RiskLevel.READ_ONLY));
-        assertThat(entries.get(7).payload()).isEqualTo(new EntryPayload.ToolCallRequest("c2", "echo", ARGUMENTS,
+        assertThat(entries.get(7).payload()).isEqualTo(new EntryPayload.ToolCallRequest("c2", "echo", SECOND_ARGUMENTS,
                 RiskLevel.READ_ONLY));
         assertThat(entries.get(5).payload()).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.SUCCEEDED,
                 "echo:你好", false));
         assertThat(entries.get(8).payload()).isEqualTo(new EntryPayload.ToolResult("c2", ToolStatus.SUCCEEDED,
-                "echo:你好", false));
+                "echo:再见", false));
         assertThat(fakeTools.calls()).isEqualTo(2);
         assertThat(model.requests()).hasSize(3);
         assertThat(model.requests().get(2).messages()).containsExactly(
                 ModelMessage.user(ModelInputAssembler.withUserSource(QUESTION)),
                 ModelMessage.assistant("", List.of(call("c1", "echo", ARGUMENTS))),
                 ModelMessage.toolResult("c1", ModelInputAssembler.withToolSource("echo", "c1", "echo:你好")),
-                ModelMessage.assistant("", List.of(call("c2", "echo", ARGUMENTS))),
-                ModelMessage.toolResult("c2", ModelInputAssembler.withToolSource("echo", "c2", "echo:你好")));
+                ModelMessage.assistant("", List.of(call("c2", "echo", SECOND_ARGUMENTS))),
+                ModelMessage.toolResult("c2", ModelInputAssembler.withToolSource("echo", "c2", "echo:再见")));
         assertThat(recording.commits()).hasSize(7);
     }
 
