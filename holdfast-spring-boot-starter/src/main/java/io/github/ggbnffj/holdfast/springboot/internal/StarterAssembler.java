@@ -168,9 +168,10 @@ public final class StarterAssembler {
                 .restartLimit(integer(properties.recovery().restartLimit(), DEFAULT_RESTART_LIMIT))
                 .toolTimeout(duration(properties.tools().timeout(), DEFAULT_TOOL_TIMEOUT))
                 .toolResultMaxBytes(integer(properties.tools().resultMaxBytes(), DEFAULT_TOOL_RESULT_MAX_BYTES))
-                .modelFirstTokenTimeout(duration(properties.model().firstToken(), DEFAULT_FIRST_TOKEN_TIMEOUT))
-                .modelIdleTimeout(duration(properties.model().idle(), DEFAULT_IDLE_TIMEOUT))
-                .modelTotalTimeout(duration(properties.model().total(), DEFAULT_TOTAL_TIMEOUT));
+                .modelFirstTokenTimeout(duration(properties.model().firstTokenTimeout(),
+                        DEFAULT_FIRST_TOKEN_TIMEOUT))
+                .modelIdleTimeout(duration(properties.model().idleTimeout(), DEFAULT_IDLE_TIMEOUT))
+                .modelTotalTimeout(duration(properties.model().totalTimeout(), DEFAULT_TOTAL_TIMEOUT));
         if (admission != null) {
             builder.admissionPermissionPolicy(admission);
         }

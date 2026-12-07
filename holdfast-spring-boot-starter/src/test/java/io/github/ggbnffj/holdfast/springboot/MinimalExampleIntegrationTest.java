@@ -78,8 +78,8 @@ class MinimalExampleIntegrationTest {
                             "holdfast.agents.assistant.budget.max-tool-calls=4",
                             "holdfast.agents.assistant.budget.max-tokens=4000",
                             "holdfast.agents.assistant.budget.max-wall-clock=2m",
-                            "holdfast.jdbc.table-prefix=" + TABLE_PREFIX,
-                            "holdfast.jdbc.auto-upgrade=true",
+                            "holdfast.tables-prefix=" + TABLE_PREFIX,
+                            "holdfast.store.auto-upgrade=true",
                             "holdfast.progress.persist-interval=0")
                     .run(context -> {
                         assertThat(context).hasNotFailed();

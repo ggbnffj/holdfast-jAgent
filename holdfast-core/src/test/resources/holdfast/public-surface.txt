@@ -88,9 +88,10 @@ property holdfast.model.first-token-timeout
 property holdfast.model.idle-timeout
 property holdfast.model.total-timeout
 
-# JDBC 执行存储：表前缀默认 agent；自动升级默认关闭。
-property holdfast.jdbc.table-prefix
-property holdfast.jdbc.auto-upgrade
+# 执行存储：表前缀默认 agent；连接池默认 32；自动升级默认关闭。
+property holdfast.tables-prefix
+property holdfast.store.connection-pool-size
+property holdfast.store.auto-upgrade
 
 # 执行器配置：由 spring-boot-starter 绑定。线程模式默认 platform，虚拟线程需要 JDK 21 及以上；
 # 每实例并发运行上限默认 500。

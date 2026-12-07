@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.springboot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.zaxxer.hikari.HikariDataSource;
 import io.github.ggbnffj.holdfast.AdmissionPermissionPolicy;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.TelemetryEmitter;
@@ -23,9 +24,11 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.core.io.ResourceLoader;
 
 import javax.sql.DataSource;
@@ -46,16 +49,19 @@ import java.util.Objects;
  * @author liushuo
  * @date 2026/12/06
  */
-@AutoConfiguration
+@AutoConfiguration(after = DataSourceAutoConfiguration.class)
 @EnableConfigurationProperties(HoldfastProperties.class)
 public class HoldfastAutoConfiguration {
 
     /** 没有数据源时的说明。 */
     private static final String DATA_SOURCE_MISSING = "没有可用的执行存储：请引入 holdfast-store-jdbc 依赖，"
-            + "并配置 DataSource（如 spring.datasource.url）；或提供自己的 ExecutionStore Bean。";
+            + "并配置 spring.datasource.url；或提供自己的 DataSource / ExecutionStore Bean。";
 
     /** 遥测队列容量。 */
     private static final int TELEMETRY_QUEUE_CAPACITY = 4096;
+
+    /** 自建连接池的默认大小。 */
+    private static final int DEFAULT_POOL_SIZE = 32;
 
     /**
      * 默认的 Jackson JSON 端口；宿主提供 JsonCodec 时退让。
@@ -72,23 +78,50 @@ public class HoldfastAutoConfiguration {
     }
 
     /**
-     * JDBC 执行存储；宿主提供 ExecutionStore 或自己的 AgentClient 时退让。
+     * 没有宿主数据源时按 spring.datasource 配置自建连接池；宿主提供 DataSource、ExecutionStore 或 AgentClient 时退让。
      *
      * @param properties  配置
-     * @param codec       JSON 编解码端口
-     * @param dataSources 宿主的数据源
+     * @param environment 环境，用来读 spring.datasource 的连接参数
+     * @return 数据源
+     */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean({DataSource.class, ExecutionStore.class, AgentClient.class})
+    public DataSource holdfastDataSource(HoldfastProperties properties, Environment environment) {
+        String url = environment.getProperty("spring.datasource.url");
+        if (url == null || url.isBlank()) {
+            throw new IllegalStateException(DATA_SOURCE_MISSING);
+        }
+        Integer configured = properties.store().connectionPoolSize();
+        int poolSize = configured == null ? DEFAULT_POOL_SIZE : configured;
+        if (poolSize <= 0) {
+            throw new IllegalArgumentException("连接池大小必须是正数，实际是 " + poolSize);
+        }
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setJdbcUrl(url);
+        dataSource.setUsername(environment.getProperty("spring.datasource.username"));
+        dataSource.setPassword(environment.getProperty("spring.datasource.password"));
+        String driver = environment.getProperty("spring.datasource.driver-class-name");
+        if (driver != null && !driver.isBlank()) {
+            dataSource.setDriverClassName(driver);
+        }
+        dataSource.setMaximumPoolSize(poolSize);
+        return dataSource;
+    }
+
+    /**
+     * JDBC 执行存储；宿主提供 ExecutionStore 或自己的 AgentClient 时退让。
+     *
+     * @param properties 配置
+     * @param codec      JSON 编解码端口
+     * @param dataSource 数据源
      * @return 执行存储
      */
     @Bean
     @ConditionalOnMissingBean({ExecutionStore.class, AgentClient.class})
     public ExecutionStore holdfastExecutionStore(HoldfastProperties properties, JsonCodec codec,
-            ObjectProvider<DataSource> dataSources) {
-        DataSource dataSource = dataSources.getIfAvailable();
-        if (dataSource == null) {
-            throw new IllegalStateException(DATA_SOURCE_MISSING);
-        }
-        return AdapterFactory.jdbcStore(dataSource, codec, properties.jdbc().tablePrefix(),
-                properties.jdbc().autoUpgrade());
+            DataSource dataSource) {
+        return AdapterFactory.jdbcStore(dataSource, codec, properties.tablesPrefix(),
+                properties.store().autoUpgrade());
     }
 
     /**

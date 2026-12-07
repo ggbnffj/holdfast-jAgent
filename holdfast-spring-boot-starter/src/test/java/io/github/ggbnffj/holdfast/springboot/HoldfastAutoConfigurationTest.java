@@ -1,5 +1,6 @@
 package io.github.ggbnffj.holdfast.springboot;
 
+import io.github.ggbnffj.holdfast.AdmissionRejectedException;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
@@ -20,20 +21,26 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import javax.sql.DataSource;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 自动装配的边界契约：配置绑定、JSON 端口、自定义存储、缺存储拒绝启动与虚拟线程的 JDK 约束。
@@ -122,6 +129,107 @@ class HoldfastAutoConfigurationTest {
                 .withBean(SimpleMeterRegistry.class, SimpleMeterRegistry::new)
                 .run(context -> assertThat(context.getBean("holdfastMicrometerTelemetry"))
                         .isInstanceOf(MicrometerTelemetry.class));
+    }
+
+    @Test
+    void shouldBindEveryPhaseOneConfigKey() {
+        runner.withPropertyValues(modelAndAgent())
+                .withPropertyValues(
+                        "holdfast.executor.mode=platform",
+                        "holdfast.executor.max-concurrent-runs=7",
+                        "holdfast.session.queue-limit=3",
+                        "holdfast.session.when-busy=reject",
+                        "holdfast.lease.ttl=15s",
+                        "holdfast.lease.heartbeat=5s",
+                        "holdfast.recovery.enabled=false",
+                        "holdfast.recovery.scan-interval=2s",
+                        "holdfast.recovery.restart-limit=3",
+                        "holdfast.cancel.grace=2s",
+                        "holdfast.progress.persist-interval=500ms",
+                        "holdfast.model.first-token-timeout=10s",
+                        "holdfast.model.idle-timeout=20s",
+                        "holdfast.model.total-timeout=30s",
+                        "holdfast.tools.timeout=5s",
+                        "holdfast.tools.result-max-bytes=1024",
+                        "holdfast.store.connection-pool-size=9",
+                        "holdfast.store.auto-upgrade=true",
+                        "holdfast.events.poll-interval=2s",
+                        "holdfast.web.enabled=true",
+                        "holdfast.web.base-path=/custom",
+                        "holdfast.tables-prefix=custom_",
+                        "holdfast.telemetry.enabled=false",
+                        "holdfast.agents.assistant.when-busy=steer")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+                    assertThat(properties.executor().mode()).isEqualTo("platform");
+                    assertThat(properties.executor().maxConcurrentRuns()).isEqualTo(7);
+                    assertThat(properties.session().queueLimit()).isEqualTo(3);
+                    assertThat(properties.session().whenBusy()).isEqualTo("reject");
+                    assertThat(properties.lease().ttl()).isEqualTo(Duration.ofSeconds(15));
+                    assertThat(properties.lease().heartbeat()).isEqualTo(Duration.ofSeconds(5));
+                    assertThat(properties.recovery().enabled()).isFalse();
+                    assertThat(properties.recovery().scanInterval()).isEqualTo(Duration.ofSeconds(2));
+                    assertThat(properties.recovery().restartLimit()).isEqualTo(3);
+                    assertThat(properties.cancel().grace()).isEqualTo(Duration.ofSeconds(2));
+                    assertThat(properties.progress().persistInterval()).isEqualTo(Duration.ofMillis(500));
+                    assertThat(properties.model().firstTokenTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(properties.model().idleTimeout()).isEqualTo(Duration.ofSeconds(20));
+                    assertThat(properties.model().totalTimeout()).isEqualTo(Duration.ofSeconds(30));
+                    assertThat(properties.tools().timeout()).isEqualTo(Duration.ofSeconds(5));
+                    assertThat(properties.tools().resultMaxBytes()).isEqualTo(1024);
+                    assertThat(properties.store().connectionPoolSize()).isEqualTo(9);
+                    assertThat(properties.store().autoUpgrade()).isTrue();
+                    assertThat(properties.events().pollInterval()).isEqualTo(Duration.ofSeconds(2));
+                    assertThat(properties.web().enabled()).isTrue();
+                    assertThat(properties.web().basePath()).isEqualTo("/custom");
+                    assertThat(properties.tablesPrefix()).isEqualTo("custom_");
+                    assertThat(properties.telemetry().enabled()).isFalse();
+                    assertThat(properties.agents().get("assistant").whenBusy()).isEqualTo("steer");
+                });
+    }
+
+    @Test
+    void safeDefaultsShouldStayOff() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+            assertThat(properties.executor().mode()).isNull();
+            assertThat(properties.store().autoUpgrade()).isNull();
+            assertThat(properties.web().enabled()).isNull();
+        });
+    }
+
+    @Test
+    void shouldShutDownGracefullyWhenTheContextCloses() {
+        AtomicReference<AgentClient> reference = new AtomicReference<>();
+        runner.withPropertyValues(modelAndAgent())
+                .run(context -> reference.set(context.getBean(AgentClient.class)));
+
+        assertThatThrownBy(() -> reference.get().open(SessionSpec.of("assistant", "alice")))
+                .isInstanceOfSatisfying(AdmissionRejectedException.class, rejected -> assertThat(rejected.reason())
+                        .isEqualTo(AdmissionRejectedException.Reason.SHUTTING_DOWN));
+    }
+
+    @Test
+    void shouldBuildItsOwnPoolWhenTheHostHasNoDataSource() {
+        String mysql = System.getProperty("holdfast.test.mysql.url", "");
+        Assumptions.assumeTrue(!mysql.isBlank(), "未配置 holdfast.test.mysql.url，跳过数据库用例");
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
+                .withPropertyValues(modelAndAgent())
+                .withPropertyValues(
+                        "spring.datasource.url=" + mysql,
+                        "spring.datasource.username=root",
+                        "holdfast.store.connection-pool-size=3",
+                        "holdfast.tables-prefix=pool_test_",
+                        "holdfast.store.auto-upgrade=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    DataSource dataSource = context.getBean(DataSource.class);
+                    assertThat(dataSource).isInstanceOf(HikariDataSource.class);
+                    assertThat(((HikariDataSource) dataSource).getMaximumPoolSize()).isEqualTo(3);
+                    assertThat(context).hasSingleBean(ExecutionStore.class);
+                });
     }
 
     @Test
