@@ -156,6 +156,11 @@ class WebSseTest {
         assertThat(response.body()).contains("NOT_FOUND");
     }
 
+    /**
+     * 广播丢失：实时事件流为空，终态与条目只能靠轮询补发，连接仍能正常结束。
+     *
+     * @throws Exception 等待流结束时出错
+     */
     @Test
     void shouldPollUntilTheRunFinishes() throws Exception {
         run.set(runningRecord());
