@@ -219,7 +219,10 @@ class HoldfastAutoConfigurationTest {
                 .withPropertyValues(modelAndAgent())
                 .withPropertyValues(
                         "spring.datasource.url=" + mysql,
-                        "spring.datasource.username=root",
+                        "spring.datasource.username="
+                                + System.getProperty("holdfast.test.mysql.user", "root"),
+                        "spring.datasource.password="
+                                + System.getProperty("holdfast.test.mysql.password", ""),
                         "holdfast.store.connection-pool-size=3",
                         "holdfast.tables-prefix=pool_test_",
                         "holdfast.store.auto-upgrade=true")

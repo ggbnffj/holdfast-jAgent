@@ -1,6 +1,6 @@
 # 一期回归场景与测试映射
 
-> 对应设计 14.4 与 ticket 28。只在前面各票里还没有测试的场景才新增测试；其余场景在这里登记既有测试。
+> 对应设计 14.4、11.6 与 ticket 28、31。只在前面各票里还没有测试的场景才新增测试；其余场景在这里登记既有测试。
 > 故障注入全部发生在端口或测试替身层，不依赖混沌工具。
 
 ## 故障注入手段
@@ -15,6 +15,8 @@
 | `FakeTools` | `holdfast-core` 测试替身 | 注入迟到、不响应中断、慢返回与失败 |
 | 空实时事件流 | `WebSseTest` | 模拟广播丢失，只靠轮询兜底 |
 | 子进程夹具 | `KillProcessTakeoverTest` / `TakeoverChildMain` | 真实杀掉持有进程，验证租约过期后的接管；标记为 slow |
+
+带 slow 标签的用例默认不进常规套件；CI 的 Slow tests 任务用 `-Pslow` 单独运行它们。
 
 ## 场景对应
 
@@ -45,6 +47,17 @@
 | 输出截断且含工具调用 | `OpenAiCompatibleModelEndToEndTest#shouldNotExecuteTruncatedToolCalls` | 整批调用判失败，不执行残缺参数 |
 | 压缩触发 | `CompactionTest#shouldCompactBeforeTheNextRequestWhenTheEstimateExceedsTheWindow`、`CompactionPlanTest#shouldCutAtAMessageBoundaryAndKeepToolPairsWhole` | 摘要条目正确生成，工具配对不被拆开 |
 | 写工具未声明免确认 | `ToolCatalogTest#shouldRejectWriteToolsThatNeedApproval`、`ToolCatalogTest#shouldRequireAPermitForApprovalFreeWriteTools` | 派发时拒绝，原因回传模型 |
+
+## 部署约定
+
+设计 11.6 的入口侧网关约定，逐项落到测试或上线检查：
+
+| 约定 | 检查 | 说明 |
+| --- | --- | --- |
+| SSE 路由关闭代理缓冲 | `GatewaySseEndToEndTest#shouldStreamIncrementallyAndResumeThroughTheGateway` | 经真实 Spring Cloud Gateway，第一段文本在模型收尾之前到达，并透传 `X-Accel-Buffering: no` |
+| 空闲超时大于首字超时并留余量 | `GatewaySseEndToEndTest#shouldConfigureTheGatewayWithoutRetriesAndWithEnoughIdleRoom` | 断言网关的 response-timeout 大于模型首字超时加余量 |
+| 网关不对受理接口自动重试 | 同上，路由上没有 Retry 过滤器；端到端用例另以相同幂等键重复提交，返回同一运行 | 重试只由幂等键保护 |
+| 调用者身份透传 | `GatewaySseEndToEndTest#shouldStreamIncrementallyAndResumeThroughTheGateway` | 网关照原样透传 `X-Caller`，后端会话的 callerRef 等于请求头里的调用者 |
 
 ## 二期与三期
 

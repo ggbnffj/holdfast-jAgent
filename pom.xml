@@ -37,6 +37,14 @@
         <mysql-connector.version>9.1.0</mysql-connector.version>
         <postgresql.version>42.7.4</postgresql.version>
 
+        <!-- Spring 兼容矩阵的两个端点：默认取试行宿主 MUSE 所用的 3.2.5，CI 再覆盖到最新 3.x。 -->
+        <spring-boot.version>3.2.5</spring-boot.version>
+        <spring-cloud.version>2023.0.3</spring-cloud.version>
+
+        <!-- 慢测试默认不跑；-Pslow 只跑带 slow 标签的用例。 -->
+        <holdfast.test.groups></holdfast.test.groups>
+        <holdfast.test.excluded-groups>slow</holdfast.test.excluded-groups>
+
         <maven-clean-plugin.version>3.2.0</maven-clean-plugin.version>
         <maven-resources-plugin.version>3.3.1</maven-resources-plugin.version>
         <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
@@ -114,6 +122,9 @@
                     <configuration>
                         <!-- JDK 17 在中文 Windows 上默认编码不是 UTF-8，测试进程显式统一 -->
                         <argLine>-Dfile.encoding=UTF-8</argLine>
+                        <!-- 常规套件排除 slow 标签；-Pslow 反过来只跑 slow，杀进程等长测试单独在 CI 运行 -->
+                        <groups>${holdfast.test.groups}</groups>
+                        <excludedGroups>${holdfast.test.excluded-groups}</excludedGroups>
                     </configuration>
                 </plugin>
                 <plugin>
@@ -134,4 +145,15 @@
             </plugins>
         </pluginManagement>
     </build>
+
+    <profiles>
+        <!-- 慢测试套件：只跑带 slow 标签的用例，由 CI 的独立任务调用。 -->
+        <profile>
+            <id>slow</id>
+            <properties>
+                <holdfast.test.groups>slow</holdfast.test.groups>
+                <holdfast.test.excluded-groups></holdfast.test.excluded-groups>
+            </properties>
+        </profile>
+    </profiles>
 </project>

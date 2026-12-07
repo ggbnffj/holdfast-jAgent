@@ -15,6 +15,22 @@
     <name>holdfast-spring-boot-starter</name>
     <description>自动装配、配置属性绑定、工具 Bean 扫描、JSON 端口的 Jackson 适配与执行器装配</description>
 
+    <!--
+        Spring Boot 的版本统一由这个 BOM 提供，默认 3.2.5；CI 用 -Dspring-boot.version 覆盖到最新 3.x。
+        导入只影响本制品的构建与测试，不会随 holdfast-bom 导出给宿主。
+    -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>io.github.ggbnffj</groupId>
@@ -25,23 +41,19 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
-            <version>3.2.5</version>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.15.4</version>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.datatype</groupId>
             <artifactId>jackson-datatype-jsr310</artifactId>
-            <version>2.15.4</version>
         </dependency>
         <!-- 宿主没有数据源时按 spring.datasource 自建连接池 -->
         <dependency>
             <groupId>com.zaxxer</groupId>
             <artifactId>HikariCP</artifactId>
-            <version>5.0.1</version>
         </dependency>
 
         <!-- 以下全部是测试范围 -->
@@ -75,19 +87,16 @@
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
-            <version>1.12.5</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
-            <version>3.2.5</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-jdbc</artifactId>
-            <version>6.1.6</version>
             <scope>test</scope>
         </dependency>
         <dependency>

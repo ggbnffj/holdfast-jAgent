@@ -7,13 +7,52 @@ on:
 
 jobs:
   build:
-    name: JDK ${{ matrix.java }}
+    name: JDK ${{ matrix.java }} / ${{ matrix.executor }} / ${{ matrix.storage }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # 编译目标是 Java 17，但 JDK 17 与 21 都要能构建并通过测试
+        # 编译目标是 Java 17；虚拟线程只在 JDK 21 上受支持
         java: ['17', '21']
+        executor: [platform, virtual]
+        storage: [mysql, postgresql]
+        exclude:
+          - java: '17'
+            executor: virtual
+        include:
+          # MySQL 是承诺支持的存储；PostgreSQL 按实验性跑同一套契约测试
+          - storage: mysql
+            mysql_url: 'jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true'
+          - storage: postgresql
+            postgresql_url: 'jdbc:postgresql://127.0.0.1:5432/holdfast'
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: holdfast
+          MYSQL_USER: holdfast
+          MYSQL_PASSWORD: holdfast
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+      postgresql:
+        image: postgres:16
+        env:
+          POSTGRES_DB: holdfast
+          POSTGRES_USER: holdfast
+          POSTGRES_PASSWORD: holdfast
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U holdfast -d holdfast"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -25,15 +64,101 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: maven
 
-      # 各适配器的测试依赖内核的测试包，所以跑完整的生命周期，而不是只跑到 test
+      # 各适配器的测试依赖内核的测试包，所以跑完整的生命周期，而不是只跑到 test。
+      # 存储维度只给选中的数据库传地址，另一套数据库用例按未配置跳过。
       - name: Build and test
-        run: mvn -B verify
+        run: >-
+          mvn -B verify
+          -Dholdfast.test.executor-mode=${{ matrix.executor }}
+          "-Dholdfast.test.mysql.url=${{ matrix.mysql_url }}"
+          -Dholdfast.test.mysql.user=holdfast
+          -Dholdfast.test.mysql.password=holdfast
+          "-Dholdfast.test.postgresql.url=${{ matrix.postgresql_url }}"
+          -Dholdfast.test.postgresql.user=holdfast
+          -Dholdfast.test.postgresql.password=holdfast
 
       # 基准测试自身的断言就是门禁；这里把结果随构建归档，作为每个版本的可复现证据
       - name: Archive benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results-jdk-${{ matrix.java }}
+          name: benchmark-results-jdk-${{ matrix.java }}-${{ matrix.executor }}-${{ matrix.storage }}
           path: holdfast-core/target/benchmark-*.json
           if-no-files-found: warn
+
+  slow-tests:
+    name: Slow tests
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: holdfast
+          MYSQL_USER: holdfast
+          MYSQL_PASSWORD: holdfast
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # 杀进程接管等长测试默认不跑；这里只跑带 slow 标签的用例
+      - name: Run slow tests
+        run: >-
+          mvn -B verify -Pslow
+          "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true"
+          -Dholdfast.test.mysql.user=holdfast
+          -Dholdfast.test.mysql.password=holdfast
+
+  latest-spring-boot:
+    name: Latest Spring Boot 3.x
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: holdfast
+          MYSQL_USER: holdfast
+          MYSQL_PASSWORD: holdfast
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # 兼容矩阵的另一端：最低版本是试行宿主 MUSE 所用的 3.2.5（POM 默认值），这里是当前最新的 3.x。
+      # Spring Boot 4 不在承诺范围内，故意不放进矩阵。
+      - name: Build and test on the latest 3.x
+        run: >-
+          mvn -B verify
+          -Dspring-boot.version=3.5.16
+          -Dspring-cloud.version=2025.0.3
+          "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true"
+          -Dholdfast.test.mysql.user=holdfast
+          -Dholdfast.test.mysql.password=holdfast

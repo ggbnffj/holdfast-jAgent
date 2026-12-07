@@ -55,6 +55,7 @@ class MinimalExampleIntegrationTest {
     private static final String MYSQL_URL = System.getProperty("holdfast.test.mysql.url", "");
     private static final String TABLE_PREFIX = "starter_test";
     private static final String DONE = "data: [DONE]\n\n";
+    private static final String EXECUTOR_MODE = System.getProperty("holdfast.test.executor-mode", "platform");
 
     @Test
     void shouldRunTheDesignMinimalExample() throws Exception {
@@ -78,6 +79,7 @@ class MinimalExampleIntegrationTest {
                             "holdfast.agents.assistant.budget.max-tool-calls=4",
                             "holdfast.agents.assistant.budget.max-tokens=4000",
                             "holdfast.agents.assistant.budget.max-wall-clock=2m",
+                            "holdfast.executor.mode=" + EXECUTOR_MODE,
                             "holdfast.tables-prefix=" + TABLE_PREFIX,
                             "holdfast.store.auto-upgrade=true",
                             "holdfast.progress.persist-interval=0")
