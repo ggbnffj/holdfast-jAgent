@@ -1,0 +1,217 @@
+# holdfast 接入说明
+
+> 与设计第 3 章一致，随 holdfast 源码与制品提供，版本跟随 `holdfast-bom`。
+> 公开面以 `holdfast-core` 测试资源里的 `holdfast/public-surface.txt` 为准；清单之外的类一律是内部实现。
+
+## 1. 三步接入
+
+### 1.1 引入依赖
+
+宿主先导入 `holdfast-bom`，再只引需要的制品；版本由 bom 统一管理，不需要逐个写版本号。
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-bom</artifactId>
+            <version>0.1.0-SNAPSHOT</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+
+<dependencies>
+    <dependency>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast-spring-boot-starter</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast-store-jdbc</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast-model-openai</artifactId>
+    </dependency>
+</dependencies>
+```
+
+需要内置 REST/SSE 端点时再加 `holdfast-web`，需要 Micrometer 指标时再加 `holdfast-metrics`。宿主自己的数据源通过 `spring.datasource` 或一个 `DataSource` Bean 提供；没有数据源时内核拒绝启动并提示该引哪个适配器。
+
+### 1.2 写配置
+
+至少配一个模型渠道和一个智能体。模型渠道说明协议、地址、密钥与模型名；智能体说明提示词、使用的模型、工具白名单、编排与预算。
+
+```yaml
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/app?useSSL=false
+    username: app
+    password: ${DB_PASSWORD}
+
+holdfast:
+  tables-prefix: app
+  store:
+    auto-upgrade: true
+  web:
+    enabled: true
+    base-path: /agent
+  models:
+    default:
+      provider: openai-compatible
+      base-url: https://api.example.com/v1
+      api-key: ${MODEL_API_KEY}
+      model: example-model
+      context-window: 16000
+  agents:
+    assistant:
+      system-prompt: 你是业务助理。
+      model: default
+      mode: react
+      tools: searchDocs
+      budget:
+        max-turns: 8
+        max-tool-calls: 20
+        max-tokens: 40000
+        max-wall-clock: 5m
+```
+
+一期可配的键全部登记在公开面清单里，`HoldfastConfigKeysTest` 会检查绑定与设计第 17 章一致。密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供，不要写进仓库。
+
+### 1.3 声明工具并注入门面
+
+在业务方法上加 `@AgentTool`，它就成为模型可调用的工具；参数用 `@ToolParam` 描述。只读工具默认可重放、免确认；写工具默认需要人工确认，一期没有确认机制，需要显式声明免确认才会执行。
+
+```java
+@Component
+public class DocTools {
+
+    private final DocRepository docs;
+
+    public DocTools(DocRepository docs) {
+        this.docs = docs;
+    }
+
+    @AgentTool(name = "searchDocs", description = "按关键词检索文档")
+    public List<Doc> searchDocs(@ToolParam("关键词") String keyword) {
+        return docs.search(keyword);
+    }
+}
+```
+
+注入 `AgentClient` 之后，打开会话、发送消息就拿到运行句柄：
+
+```java
+AgentSession session = client.open(SessionSpec.of("assistant", callerRef));
+RunHandle handle = session.send(Message.of("帮我查一下退款规则"));
+handle.events().subscribe(event -> { /* 转发到自己的推送通道 */ });
+RunOutcome outcome = handle.outcome().toCompletableFuture().join();
+```
+
+没有会话的同步能力或批处理可以用一次性运行：
+
+```java
+RunHandle handle = client.start(RunSpec.builder()
+        .agent("assistant")
+        .caller(callerRef)
+        .input("总结这份文档")
+        .build());
+```
+
+`send` 立即返回，不等待执行权；用户输入在运行获得执行权之后才落成条目，客户端要自己回显刚发出的消息。`cancel(reason)` 发起协作取消；`outcome()` 在运行进入终态时完成。
+
+## 2. 可选能力
+
+### 2.1 内置端点
+
+默认关闭；`holdfast.web.enabled=true` 后按 `holdfast.web.base-path`（默认 `/agent`）注册：
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/agent/sessions` |
+| GET | `/agent/sessions/{id}` |
+| GET | `/agent/sessions/{id}/entries` |
+| POST | `/agent/sessions/{id}/messages` |
+| POST | `/agent/runs` |
+| GET | `/agent/runs/{runId}` |
+| POST | `/agent/runs/{runId}/cancel` |
+| GET | `/agent/runs/{runId}/events` |
+
+调用者身份由 `CallerResolver` 扩展点解析。默认取 Servlet 请求主体；宿主有 Sa-Token 等登录态时实现自己的解析器，内核只拿调用者字符串，不感知令牌。
+
+### 2.2 网关前置
+
+内核的 SSE 端点常处在反向代理之后。部署时遵守设计 11.6：
+
+- SSE 路由关闭代理缓冲；内核返回 `X-Accel-Buffering: no`，真实 Spring Cloud Gateway 的原样透传由 ticket 31 的端到端测试守住。
+- 网关的空闲/响应超时大于内核的模型首字、空闲与总超时，并留余量。
+- 网关不对受理接口做自动重试；重试只由幂等键保护。
+- 网关按 `StripPrefix=1` 剥离一级路径，后端的基础路径保持稳定。
+- 调用者身份在网关校验后透传，内核的 `CallerResolver` 再从请求读取。
+
+MUSE 技术栈的样板宿主见 `samples/muse-host`，接入阻力见同目录的 `接入记录.md`。
+
+## 3. 公开面
+
+- 清单：`holdfast-core` 测试资源 `holdfast/public-surface.txt`，分公开类型、配置属性、REST 路径与条目类型四类。
+- 守卫：各制品的 `PublicSurfaceTest` 扫描编译产物，公开包里出现未登记类型即失败；清单里的类型没有源文件也失败。`PublicSurfaceAlignmentTest` 对照门面、扩展点、配置项、路径与一期条目类型。
+- 公开面之外的类全部在 `internal` 包；0.x 不承诺兼容，1.0 起语义化版本。
+
+## 4. 三条出口标准的复跑步骤
+
+以下命令在仓库根目录执行。Windows PowerShell 用反引号续行；Bash 把 URL 参数换成单引号即可。MySQL 地址、账号与密码按自己的环境替换。
+
+### 4.1 杀掉持有实例后的接管，且不可重放的写不重复执行
+
+两个内核实例共享同一个 MySQL 执行存储；子进程持有运行后被真实杀掉，另一个实例在租约过期后接管。测试同时断言不可重放的写调用不会被重新执行。
+
+```powershell
+mvn -B -pl holdfast-store-jdbc -am verify -Pslow -Dtest=KillProcessTakeoverTest -Dsurefire.failIfNoSpecifiedTests=false `
+  "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true" `
+  -Dholdfast.test.mysql.user=holdfast -Dholdfast.test.mysql.password=holdfast
+```
+
+预期：`KillProcessTakeoverTest` 两个用例通过——`shouldTakeOverAfterTheHoldersProcessIsKilled` 与
+`shouldNotReplayAnUnreplayableWriteWhenTheHolderIsKilled`。该用例带 `slow` 标签，默认套件不跑，所以用 `-Pslow` 并指定类名。
+
+### 4.2 取消后立即重问，两次运行的条目不交错
+
+```powershell
+mvn -B -pl holdfast-core test -Dtest=AdmissionTest#shouldNotInterleaveWhenANewMessageIsSentRightAfterCancel
+```
+
+预期：1 个用例通过。它在工具执行中取消第一次运行并立刻发第二条消息，断言第二次运行排队到第一次收尾之后，
+两次运行的条目序列各自连续、互不穿插。
+
+### 4.3 单实例 500 个并发运行
+
+```powershell
+mvn -B -pl holdfast-core test -Dtest=CapacityBenchmarkTest
+```
+
+预期：1 个用例通过，并写出 `holdfast-core/target/benchmark-capacity.json`，其中
+`"maxConcurrentRuns":500`、吞吐不低于 10 次/秒、p95 排队时延不超过 30 秒。基准只拦数量级退化。
+
+## 5. 试行宿主 MUSE 样板
+
+样板使用 Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid、MyBatis-Plus、Sa-Token 与 Spring Cloud Gateway，
+验证外部配置、表前缀、受理提交时机、调用者解析与经网关的流式输出。它不在七个发布制品内，经本地仓库依赖内核：
+
+```powershell
+mvn -B -DskipTests install
+mvn -B -f samples/muse-host/pom.xml verify `
+  "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true" `
+  -Dholdfast.test.mysql.user=holdfast -Dholdfast.test.mysql.password=holdfast
+```
+
+本地需要 Nacos 2.5.3（默认 `127.0.0.1:8848`）；测试会先发布配置再启动宿主，结束时删除配置。
+预期：5 个集成用例通过。
+
+## 6. 兼容矩阵
+
+- JDK 17 与 21；虚拟线程模式只在 21 上可用，且必须显式开启。
+- Spring Boot 3.2.5 到当前最新 3.x；Spring Boot 4 不在承诺范围内。
+- MySQL 8 为承诺存储，PostgreSQL 按实验性跑同一套契约测试。
+- 内置端点只做 Servlet 栈；网关按独立服务部署。
