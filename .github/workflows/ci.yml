@@ -162,3 +162,54 @@ jobs:
           "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true"
           -Dholdfast.test.mysql.user=holdfast
           -Dholdfast.test.mysql.password=holdfast
+
+  # MUSE 技术栈的试行样板：普通 Maven 工程，从本地仓库依赖内核，不在七个发布制品之内。
+  muse-sample:
+    name: MUSE pilot sample host
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: holdfast
+          MYSQL_USER: holdfast
+          MYSQL_PASSWORD: holdfast
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+      nacos:
+        image: nacos/nacos-server:v2.5.3
+        env:
+          MODE: standalone
+          NACOS_AUTH_ENABLE: 'false'
+        ports:
+          - 8848:8848
+          - 9848:9848
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # 样板经本地仓库依赖内核，先把七个制品安装到本地仓库；样例本身不发布。
+      - name: Install kernel artifacts to the local repository
+        run: mvn -B -DskipTests install
+
+      - name: Build and run the pilot sample host
+        run: >-
+          mvn -B -f samples/muse-host/pom.xml verify
+          "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:3306/holdfast?useSSL=false&allowPublicKeyRetrieval=true"
+          -Dholdfast.test.mysql.user=holdfast
+          -Dholdfast.test.mysql.password=holdfast
+          -Dmuse.nacos.server-addr=127.0.0.1:8848
+

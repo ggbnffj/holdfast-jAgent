@@ -1,0 +1,18 @@
+server:
+  port: 0
+
+# 这里只放启动所需的地址与测试接缝；holdfast、数据源、Sa-Token 等配置全部来自 Nacos。
+spring:
+  application:
+    name: muse-host
+  config:
+    import: nacos:muse-host-dev.yaml?group=MUSE_SAMPLE&refreshEnabled=false
+  cloud:
+    nacos:
+      config:
+        server-addr: ${MUSE_NACOS_ADDR:127.0.0.1:8848}
+  # 测试类路径上另有 Spring Cloud Gateway；宿主是 Servlet 应用，关掉网关的自动装配
+  autoconfigure:
+    exclude:
+      - org.springframework.cloud.gateway.config.GatewayClassPathWarningAutoConfiguration
+      - org.springframework.cloud.gateway.config.GatewayAutoConfiguration
