@@ -46,6 +46,7 @@ public final class CommitRecordingStore implements ExecutionStore {
     private final AtomicInteger entriesReads = new AtomicInteger();
     private final Map<SessionId, HolderToken> holders = new HashMap<>();
     private final List<String> holderViolations = new CopyOnWriteArrayList<>();
+    private final List<Long> commitDurationsNanos = new CopyOnWriteArrayList<>();
 
     /**
      * 包住一个执行存储。
@@ -85,8 +86,10 @@ public final class CommitRecordingStore implements ExecutionStore {
      */
     @Override
     public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
+        long started = System.nanoTime();
         boolean committed = delegate.commit(sessionId, runId, token, lease, writes);
         if (committed) {
+            commitDurationsNanos.add(System.nanoTime() - started);
             synchronized (holders) {
                 HolderToken current = holders.get(sessionId);
                 if (current == null || !current.equals(token)) {
@@ -134,6 +137,15 @@ public final class CommitRecordingStore implements ExecutionStore {
      */
     public List<String> holderViolations() {
         return List.copyOf(holderViolations);
+    }
+
+    /**
+     * 成功提交的耗时，按提交顺序，单位纳秒。
+     *
+     * @return 每次成功提交的耗时
+     */
+    public List<Long> commitDurationsNanos() {
+        return List.copyOf(commitDurationsNanos);
     }
 
     /**
