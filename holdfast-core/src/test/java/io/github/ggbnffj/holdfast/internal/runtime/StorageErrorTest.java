@@ -14,13 +14,18 @@ import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.EntryType;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.StorageException;
+import io.github.ggbnffj.holdfast.port.ToolCall;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.testing.FakeTools;
+import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -201,6 +206,33 @@ class StorageErrorTest {
         }
     }
 
+    @Test
+    void shouldPairAnOpenToolCallWhenAStorageCommitFails() throws Exception {
+        ScriptedFakeModel model = new ScriptedFakeModel()
+                .willCallTools(List.of(new ToolCall("c1", "echo", "{\"text\":\"你好\"}")), new Usage(1, 1))
+                .willReply(ANSWER, new Usage(1, 1));
+        store.failCommits(3, 1, FaultyExecutionStore.CommitFault.BEFORE);
+        Kernel kernel = toolKernel(model);
+        try {
+            AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+            RunHandle handle = session.send(Message.of(QUESTION));
+
+            RunOutcome outcome = handle.outcome().toCompletableFuture().get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
+            assertThat(outcome.cause()).isEqualTo(FinishCause.STORAGE_FAILED);
+            List<Entry> entries = store.entries(session.sessionId(), 0L);
+            assertThat(entries).extracting(Entry::type).containsExactly(SESSION_CREATED, RUN_STARTED, MESSAGE_USER,
+                    MESSAGE_ASSISTANT, EntryType.TOOL_CALL, EntryType.TOOL_RESULT, RUN_FINISHED);
+            EntryPayload.ToolResult result = (EntryPayload.ToolResult) entries.get(5).payload();
+            assertThat(result.callId()).isEqualTo("c1");
+            assertThat(result.status()).isEqualTo(ToolStatus.FAILED);
+            assertThat(store.activeRun(session.sessionId())).isEmpty();
+        } finally {
+            kernel.shutdown();
+        }
+    }
+
     private void awaitStatus(RunId runId, RunStatus expected) throws InterruptedException {
         long deadline = System.nanoTime() + WAIT.toNanos();
         while (System.nanoTime() < deadline && store.run(runId).orElseThrow().status() != expected) {
@@ -218,6 +250,28 @@ class StorageErrorTest {
                 .leaseRenewInterval(Duration.ZERO)
                 .model(CHANNEL, port)
                 .agent(definition)
+                .build();
+    }
+
+    private Kernel toolKernel(ModelPort port) {
+        AgentDefinition toolDefinition = AgentDefinition.builder()
+                .key(AGENT_KEY)
+                .systemPrompt("你是助理。")
+                .modelChannel(CHANNEL)
+                .tools("echo")
+                .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
+                .build();
+        return Kernel.builder()
+                .executionStore(store)
+                .clock(clock)
+                .scanInterval(Duration.ZERO)
+                .leaseTtl(LEASE)
+                .leaseRenewInterval(Duration.ZERO)
+                .progressPersistInterval(Duration.ZERO)
+                .jsonCodec(new SimpleJsonCodec())
+                .tools(new FakeTools())
+                .model(CHANNEL, port)
+                .agent(toolDefinition)
                 .build();
     }
 

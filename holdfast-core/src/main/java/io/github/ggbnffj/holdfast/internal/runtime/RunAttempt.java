@@ -49,6 +49,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -131,6 +132,9 @@ final class RunAttempt {
 
     /** 命中存储错误时记录的说明。 */
     private static final String STORAGE_FAILED_LOG = "命中存储错误，运行立即停手；收尾失败时留给接管路径：{}";
+
+    /** 存储失败时补写工具结果的说明。 */
+    private static final String STORAGE_TOOL_RESULT = "存储错误，工具结果未知";
 
     /** 模型调用失败时记录的说明。 */
     private static final String MODEL_FAILED = "模型调用失败，运行以调用失败结束";
@@ -293,6 +297,28 @@ final class RunAttempt {
     }
 
     /**
+     * 从条目里找出当前运行还没有配对结果的工具调用。
+     *
+     * @param entries 会话条目
+     * @return 调用标识到工具调用的映射，按出现顺序
+     */
+    private Map<String, EntryPayload.ToolCallRequest> openToolCalls(List<Entry> entries) {
+        Map<String, EntryPayload.ToolCallRequest> open = new LinkedHashMap<>();
+        for (Entry entry : entries) {
+            if (!entry.runId().equals(runId)) {
+                continue;
+            }
+            if (entry.payload() instanceof EntryPayload.ToolCallRequest call) {
+                open.put(call.callId(), call);
+            }
+            if (entry.payload() instanceof EntryPayload.ToolResult result) {
+                open.remove(result.callId());
+            }
+        }
+        return open;
+    }
+
+    /**
      * 存储错误：立即停手。运行中尽量写一条存储失败的终态并释放执行权；恢复中或收尾中不改状态，留给租约
      * 过期后的接管路径处理；若失败的提交其实已经落成终态，按已经落库的结果完成句柄，不再写一次。
      *
@@ -310,16 +336,35 @@ final class RunAttempt {
             if (current != null && current.status() == RunStatus.RUNNING) {
                 Run stopped = Run.restore(current).beginFinishing()
                         .settle(FinishCause.STORAGE_FAILED, kernel.clock().now());
-                SessionState state = SessionState.load(sessionId, kernel.store().entries(sessionId, FIRST_SEQ));
+                List<Entry> existing = kernel.store().entries(sessionId, FIRST_SEQ);
+                SessionState state = SessionState.load(sessionId, existing);
                 Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(), reason -> {
                 }, kernel.telemetry()::storeCommit);
+                Map<String, EntryPayload.ToolCallRequest> openCalls = openToolCalls(existing);
+                List<ExecutionStore.Write> writes = new ArrayList<>();
+                List<Entry> results = new ArrayList<>();
+                for (EntryPayload.ToolCallRequest call : openCalls.values()) {
+                    Entry result = state.propose(runId, OUTSIDE_TURNS, new EntryPayload.ToolResult(call.callId(),
+                            ToolStatus.FAILED, STORAGE_TOOL_RESULT, false));
+                    results.add(result);
+                    writes.add(new ExecutionStore.AppendEntry(result));
+                }
                 Entry entry = state.propose(runId, OUTSIDE_TURNS,
                         new EntryPayload.RunFinished(RunStatus.FAILED, FinishCause.STORAGE_FAILED,
                                 stopped.record().usage()));
-                if (holder.commit(List.of(new ExecutionStore.AppendEntry(entry),
-                        new ExecutionStore.UpdateRun(stopped.record()), new ExecutionStore.UpdateProgress(""),
-                        new ExecutionStore.ReleaseExecutionRight()))) {
+                writes.add(new ExecutionStore.AppendEntry(entry));
+                writes.add(new ExecutionStore.UpdateRun(stopped.record()));
+                writes.add(new ExecutionStore.UpdateProgress(""));
+                writes.add(new ExecutionStore.ReleaseExecutionRight());
+                if (holder.commit(writes)) {
                     state.confirm();
+                    for (Entry result : results) {
+                        EntryPayload.ToolResult payload = (EntryPayload.ToolResult) result.payload();
+                        EntryPayload.ToolCallRequest call = openCalls.get(payload.callId());
+                        signals.publish(new AgentEvent.ToolCompleted(sessionId, result.seq(), runId,
+                                payload.callId(), call.toolName(), ToolStatus.FAILED));
+                        kernel.telemetry().toolCall(runId, call.toolName(), ToolStatus.FAILED, 0L);
+                    }
                     kernel.telemetry().runFinishing(runId);
                     kernel.telemetry().runFinished(runId, RunStatus.FAILED, FinishCause.STORAGE_FAILED,
                             stopped.record().usage(), elapsedMillis(attemptStartedNanos));

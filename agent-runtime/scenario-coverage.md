@@ -31,7 +31,7 @@
 | 接管时模型请求进行中 | `TakeoverTest#shouldResumeAnInterruptedModelRequestFromEntriesOnly` | 半截回答写成中止条目，退避后重发 |
 | 反复崩溃的运行 | `LedgerRecoveryTest#shouldStopARunThatReachesTheDefaultRestartLimit` | 达到打断上限后以重试超限结束并上报 |
 | 优雅停机 | `GracefulShutdownTest#shouldWriteTheRunBackToQueuedAndReleaseTheRightOnShutdown`、`GracefulShutdownTest#shouldHandOverTheRequeuedRunToAnotherInstanceWithinOneSecond` | 写回排队，不计打断，别的实例接手 |
-| 提交途中断连 | `StorageErrorTest#shouldFinishWithStorageFailedWhenACommitFailsAfterItLanded`、`StorageErrorTest#shouldNotWriteTheAnswerWhenTheCommitDidNotLand` | 结果未知时不得继续写 |
+| 提交途中断连 | `StorageErrorTest#shouldFinishWithStorageFailedWhenACommitFailsAfterItLanded`、`StorageErrorTest#shouldNotWriteTheAnswerWhenTheCommitDidNotLand`、`StorageErrorTest#shouldPairAnOpenToolCallWhenAStorageCommitFails` | 结果未知时不得继续写；存储失败收尾要给已落库的工具调用补配对结果 |
 | 数据库短暂不可用 | `JdbcTransientErrorTest#shouldRetryConnectionAcquisitionAndSucceed`、`JdbcTransientErrorTest#shouldServeOtherOperationsAfterThePoolRecovers`、`StorageErrorTest#shouldRecoverThroughTakeoverAfterTheStorageComesBack` | 适配器有限重试吸收；超过上限后运行停手，恢复后由另一实例接管 |
 | 连接池耗尽 | `JdbcTransientErrorTest#shouldGiveUpAfterBoundedRetriesWhenThePoolStaysExhausted` | 按背压有限重试，不误判为非瞬时错误 |
 | 重复受理 | `AdmissionTest#shouldReturnTheSameRunForARepeatedKeyAndContent`、`AdmissionTest#shouldRejectTheSameKeyWithDifferentContent` | 相同幂等键返回同一运行，内容不同报冲突 |

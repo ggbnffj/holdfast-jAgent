@@ -17,7 +17,9 @@ import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +44,8 @@ public final class CommitRecordingStore implements ExecutionStore {
     private final List<List<Write>> progressOnly = new CopyOnWriteArrayList<>();
     private final CountDownLatch progressWritten = new CountDownLatch(1);
     private final AtomicInteger entriesReads = new AtomicInteger();
+    private final Map<SessionId, HolderToken> holders = new HashMap<>();
+    private final List<String> holderViolations = new CopyOnWriteArrayList<>();
 
     /**
      * 包住一个执行存储。
@@ -83,6 +87,16 @@ public final class CommitRecordingStore implements ExecutionStore {
     public boolean commit(SessionId sessionId, RunId runId, HolderToken token, Duration lease, List<Write> writes) {
         boolean committed = delegate.commit(sessionId, runId, token, lease, writes);
         if (committed) {
+            synchronized (holders) {
+                HolderToken current = holders.get(sessionId);
+                if (current == null || !current.equals(token)) {
+                    holderViolations.add("会话 " + sessionId.value() + " 的提交令牌是 " + token.value()
+                            + "，当前持有者是 " + (current == null ? "无" : current.value()));
+                }
+                if (writes.stream().anyMatch(write -> write instanceof ReleaseExecutionRight)) {
+                    holders.remove(sessionId);
+                }
+            }
             List<Write> copy = List.copyOf(writes);
             commits.add(copy);
             if (!copy.isEmpty() && copy.stream().allMatch(write -> write instanceof UpdateProgress)) {
@@ -91,6 +105,35 @@ public final class CommitRecordingStore implements ExecutionStore {
             }
         }
         return committed;
+    }
+
+    /**
+     * 记下一次成功获取执行权。
+     *
+     * @param sessionId 会话标识
+     * @param runId     运行标识
+     * @param token     持有者令牌
+     * @param lease     租约时长
+     * @return 获取结果
+     */
+    @Override
+    public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+        boolean acquired = delegate.acquire(sessionId, runId, token, lease);
+        if (acquired) {
+            synchronized (holders) {
+                holders.put(sessionId, token);
+            }
+        }
+        return acquired;
+    }
+
+    /**
+     * 成功提交里出现的持有者令牌与当前获取的令牌不一致的记录。
+     *
+     * @return 违规描述
+     */
+    public List<String> holderViolations() {
+        return List.copyOf(holderViolations);
     }
 
     /**
@@ -188,14 +231,6 @@ public final class CommitRecordingStore implements ExecutionStore {
     @Override
     public List<RunInputRecord> unconsumedRunInputs(RunId runId) {
         return delegate.unconsumedRunInputs(runId);
-    }
-
-    /**
-     * 原样转给被包装的存储。接口说明见执行存储端口。
-     */
-    @Override
-    public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
-        return delegate.acquire(sessionId, runId, token, lease);
     }
 
     /**
