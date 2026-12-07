@@ -1,7 +1,7 @@
 # 一期回归场景与测试映射
 
 > 对应设计 14.4、11.6 与 ticket 28、31。只在前面各票里还没有测试的场景才新增测试；其余场景在这里登记既有测试。
-> 故障注入全部发生在端口或测试替身层，不依赖混沌工具。
+> 故障注入全部发生在端口或测试替身层，不依赖混沌工具。十条不变量与错误影响范围三条规则的映射见 `invariant-coverage.md`。
 
 ## 故障注入手段
 
@@ -46,6 +46,7 @@
 | 上下文超长 | `CompactionTest#shouldCompactAndRetryOnceWhenTheModelReportsContextOverflow`、`CompactionTest#shouldFailWithoutASecondRetryWhenTheCompactedRequestStillOverflows` | 溢出档压缩后只重试一次 |
 | 输出截断且含工具调用 | `OpenAiCompatibleModelEndToEndTest#shouldNotExecuteTruncatedToolCalls` | 整批调用判失败，不执行残缺参数 |
 | 压缩触发 | `CompactionTest#shouldCompactBeforeTheNextRequestWhenTheEstimateExceedsTheWindow`、`CompactionPlanTest#shouldCutAtAMessageBoundaryAndKeepToolPairsWhole` | 摘要条目正确生成，工具配对不被拆开 |
+| 流式输出经反向代理 | `GatewaySseEndToEndTest#shouldStreamIncrementallyAndResumeThroughTheGateway` | 经真实 Spring Cloud Gateway，SSE 不被缓冲、逐段到达，断线可续传 |
 | 写工具未声明免确认 | `ToolCatalogTest#shouldRejectWriteToolsThatNeedApproval`、`ToolCatalogTest#shouldRequireAPermitForApprovalFreeWriteTools` | 派发时拒绝，原因回传模型 |
 
 ## 部署约定
