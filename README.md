@@ -41,8 +41,10 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - **可恢复**：条目只追加，执行权随执行存储过闸，租约过期后自动接管；被打断次数有上限，不可重放的写调用不重复执行。
 - **可取消**：协作取消在安全点停止派发与输出，在途工具有宽限时间，迟到的结果丢弃；取消后立即重问不会与旧运行交错。
 - **有治理**：轮次、工具次数、token 与墙钟预算；无进展判定；阻塞与溢出两档压缩；工具风险分级、台账先行与放行；
-  受理幂等与四种繁忙策略；渠道并发上限、限流等待、端点切换与熔断。
-- **可观测**：运行事件流与 SSE；遥测只记元数据；Micrometer 指标；断线续传。
+  受理幂等与四种繁忙策略；配额在受理写库前原子预占、写库后绑定 runId，失败即释放；渠道并发上限、限流等待、
+  端点切换与熔断。
+- **可观测**：运行事件流与 SSE；遥测只记元数据；Micrometer 指标；断线续传；回放报告与一键回放幂等键
+  由 `ReplayReportStore` 持久化，跨实例可读。
 - **可测试**：脚本化假模型、可编排假工具与虚拟时钟；端口契约在内存、MySQL 与 PostgreSQL 上跑同一套；
   故障注入、随机交错与真实网关端到端测试。
 - **写路径安全**：运行可进入 `WAITING`，写与敏感工具经人工确认后只执行一次；拒绝、超时、重复审批、取消与接管都不会重复副作用；
@@ -371,10 +373,10 @@ mvn -B -f samples/muse-host/pom.xml verify \
 | 二期回归 | 审批、回放、Chained/DAG、路由、技能、配额与 Redis 唤醒；回归慢套件 11 个用例 |
 | 基准 | 内核开销、500 并发容量、存储提交耗时；只拦数量级退化，结果归档为 JSON |
 
-当前最终验证：JDK 21 双库与 JDK 17 全量均 `BUILD SUCCESS`；core 670、store-jdbc 267、model-openai 47、
+当前最终验证：JDK 21 双库与 JDK 17 全量均 `BUILD SUCCESS`；core 683、store-jdbc 280、model-openai 47、
 metrics 6、starter 39、store-redis 10、web 70，全部 0 失败；core 慢测试 13、store-jdbc 接管慢测试 4；
-MUSE 样板 14 个用例。日志在 `.scratch/final-review-verify-jdk21.log`、`final-review-verify-jdk17.log`、
-`final-review-slow-jdk21.log`、`final-review-muse.log`。
+MUSE 样板 14 个用例。日志在 `.scratch/final-review2-verify-jdk21.log`、`final-review2-verify-jdk17.log`、
+`final-review2-slow-jdk21.log`、`final-review2-muse.log`。
 慢测试与二期回归套件用 `-Pslow` 单独运行。基准结果写入 `holdfast-core/target/benchmark-*.json`。
 
 ## 示例

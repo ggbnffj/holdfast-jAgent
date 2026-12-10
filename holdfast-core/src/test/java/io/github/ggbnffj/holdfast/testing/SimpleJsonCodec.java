@@ -13,8 +13,11 @@ import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
+import io.github.ggbnffj.holdfast.replay.ReplayReport;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -69,6 +72,9 @@ public final class SimpleJsonCodec implements JsonCodec {
         }
         if (value instanceof Usage usage) {
             return encodeUsage(usage);
+        }
+        if (value instanceof ReplayReport report) {
+            return encodeReplayReport(report);
         }
         return encodeValue(value);
     }
@@ -206,6 +212,8 @@ public final class SimpleJsonCodec implements JsonCodec {
             decoded = configSnapshot(object);
         } else if (type == Usage.class) {
             decoded = usage(object);
+        } else if (type == ReplayReport.class) {
+            decoded = replayReport(object);
         } else if (type == Map.class) {
             decoded = object;
         } else {
@@ -385,6 +393,71 @@ public final class SimpleJsonCodec implements JsonCodec {
     }
 
     /**
+     * 编码一份回放报告。
+     *
+     * @param report 回放报告
+     * @return JSON 文本
+     */
+    private static String encodeReplayReport(ReplayReport report) {
+        List<String> fields = new ArrayList<>(OBJECT_CAPACITY + 8);
+        fields.add(field("originalRunId", report.originalRunId().value()));
+        fields.add(optionalField("replayRunId",
+                report.replayRunId() == null ? null : report.replayRunId().value()));
+        fields.add(optionalField("replaySessionId",
+                report.replaySessionId() == null ? null : report.replaySessionId().value()));
+        fields.add(field("mode", report.mode().name()));
+        fields.add(field("status", report.status().name()));
+        fields.add(field("finishCause", report.finishCause().name()));
+        fields.add("\"usage\":" + encodeUsage(report.usage()));
+        fields.add("\"configHashMatched\":" + report.configHashMatched());
+        fields.add("\"skillHashMatched\":" + report.skillHashMatched());
+        fields.add("\"entriesMatch\":" + report.entriesMatch());
+        fields.add("\"entryDifferences\":" + encodeEntryDifferences(report.entryDifferences()));
+        fields.add("\"toolCalls\":" + encodeToolReplays(report.toolCalls()));
+        fields.add("\"elapsedMillis\":" + report.elapsedMillis());
+        fields.add(optionalField("failureReason", report.failureReason()));
+        return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码条目差异数组。
+     *
+     * @param differences 条目差异
+     * @return JSON 数组文本
+     */
+    private static String encodeEntryDifferences(List<ReplayReport.EntryDifference> differences) {
+        List<String> items = new ArrayList<>(differences.size());
+        for (ReplayReport.EntryDifference difference : differences) {
+            items.add("{\"index\":" + difference.index() + "," + field("recorded", difference.recorded()) + ","
+                    + field("replayed", difference.replayed()) + "}");
+        }
+        return "[" + String.join(",", items) + "]";
+    }
+
+    /**
+     * 编码工具调用对比数组。
+     *
+     * @param replays 工具调用对比
+     * @return JSON 数组文本
+     */
+    private static String encodeToolReplays(List<ReplayReport.ToolReplay> replays) {
+        List<String> items = new ArrayList<>(replays.size());
+        for (ReplayReport.ToolReplay replay : replays) {
+            List<String> fields = new ArrayList<>(OBJECT_CAPACITY);
+            fields.add(field("callId", replay.callId()));
+            fields.add(field("toolName", replay.toolName()));
+            fields.add(field("arguments", replay.arguments()));
+            fields.add(field("source", replay.source().name()));
+            fields.add(optionalField("recordedStatus",
+                    replay.recordedStatus() == null ? null : replay.recordedStatus().name()));
+            fields.add(field("replayedStatus", replay.replayedStatus().name()));
+            fields.add("\"paired\":" + replay.paired());
+            items.add("{" + String.join(",", fields) + "}");
+        }
+        return "[" + String.join(",", items) + "]";
+    }
+
+    /**
      * 一个可能为空的字段，值递归编码。
      *
      * @param name  字段名
@@ -536,6 +609,91 @@ public final class SimpleJsonCodec implements JsonCodec {
             return new Usage(number(nested, "inputTokens"), number(nested, "outputTokens"));
         }
         return new Usage(number(object, "inputTokens"), number(object, "outputTokens"));
+    }
+
+    /**
+     * 从一个对象里解析回放报告。
+     *
+     * @param object 对象
+     * @return 回放报告
+     */
+    private static ReplayReport replayReport(Map<String, Object> object) {
+        String replayRunId = optionalText(object, "replayRunId");
+        String replaySessionId = optionalText(object, "replaySessionId");
+        return new ReplayReport(new RunId(text(object, "originalRunId")),
+                replayRunId == null ? null : new RunId(replayRunId),
+                replaySessionId == null ? null : new SessionId(replaySessionId),
+                ReplayMode.valueOf(text(object, "mode")), RunStatus.valueOf(text(object, "status")),
+                FinishCause.valueOf(text(object, "finishCause")), usage(object), bool(object, "configHashMatched"),
+                bool(object, "skillHashMatched"), bool(object, "entriesMatch"),
+                entryDifferences(object.get("entryDifferences")), toolReplays(object.get("toolCalls")),
+                longNumber(object, "elapsedMillis"), optionalText(object, "failureReason"));
+    }
+
+    /**
+     * 解析条目差异数组。
+     *
+     * @param value 字段值
+     * @return 条目差异
+     */
+    private static List<ReplayReport.EntryDifference> entryDifferences(Object value) {
+        List<ReplayReport.EntryDifference> differences = new ArrayList<>();
+        for (Object element : listOf(value, "entryDifferences")) {
+            Map<String, Object> item = objectOf(element);
+            differences.add(new ReplayReport.EntryDifference(number(item, "index"), text(item, "recorded"),
+                    text(item, "replayed")));
+        }
+        return differences;
+    }
+
+    /**
+     * 解析工具调用对比数组。
+     *
+     * @param value 字段值
+     * @return 工具调用对比
+     */
+    private static List<ReplayReport.ToolReplay> toolReplays(Object value) {
+        List<ReplayReport.ToolReplay> replays = new ArrayList<>();
+        for (Object element : listOf(value, "toolCalls")) {
+            Map<String, Object> item = objectOf(element);
+            String recordedStatus = optionalText(item, "recordedStatus");
+            replays.add(new ReplayReport.ToolReplay(text(item, "callId"), text(item, "toolName"),
+                    text(item, "arguments"), ReplayReport.ToolResultSource.valueOf(text(item, "source")),
+                    recordedStatus == null ? null : ToolStatus.valueOf(recordedStatus),
+                    ToolStatus.valueOf(text(item, "replayedStatus")), bool(item, "paired")));
+        }
+        return replays;
+    }
+
+    /**
+     * 取数组字段，缺失或为 null 时为空列表。
+     *
+     * @param value 字段值
+     * @param key   字段名
+     * @return 数组元素
+     */
+    private static List<?> listOf(Object value, String key) {
+        if (value == null) {
+            return List.of();
+        }
+        if (value instanceof List<?> list) {
+            return list;
+        }
+        throw new IllegalArgumentException(INVALID + key + " 必须是数组");
+    }
+
+    /**
+     * 把解析结果里的对象字段转成字符串键的对象；解析器只产生字符串键。
+     *
+     * @param value 字段值
+     * @return 对象
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> objectOf(Object value) {
+        if (value instanceof Map<?, ?>) {
+            return (Map<String, Object>) value;
+        }
+        throw new IllegalArgumentException(INVALID + "数组元素必须是对象");
     }
 
     /**

@@ -373,8 +373,13 @@ _Avoid_: 重跑、重试
 
 **回放报告（ReplayReport）**:
 一次回放的对照结果：条目序列差异、结束原因、用量、工具调用对比与配置/技能哈希。
-回放使用打了标记的临时会话，永不改动原会话。
+回放使用打了标记的临时会话，永不改动原会话；报告由 `ReplayReportStore` 保存，跨实例可按回放运行标识或幂等键读取。
 _Avoid_: 日志、结果页
+
+**回放报告存储（ReplayReportStore）**:
+按回放运行标识与一键回放幂等键保存 `ReplayReport` 的端口；JDBC 适配写入专用表，跨实例可读。
+同一幂等键只有一个赢家；预检失败没有回放运行标识，不持久化。
+_Avoid_: 单实例缓存、训练样本库
 
 **任务回放（TaskReplay）**:
 任务级回放的结果：回放后的 `TaskView` 与 `ReplayReport`。
@@ -500,7 +505,7 @@ DAG 规则节点引用的宿主命名纯函数输入；内核不做表达式 DSL
 _Avoid_: 表达式、脚本、代码节点
 
 **配额（QuotaPolicy / QuotaStore）**:
-按 `scopeRef`/调用者与周期限制运行次数、token 与并发；受理写库后、调度前原子预占，运行结束结算，存储故障默认 fail-closed。
+按 `scopeRef`/调用者与周期限制运行次数、token 与并发；受理写库前用临时凭据原子预占，写库后绑定到 runId，运行结束结算，存储故障默认 fail-closed。
 _Avoid_: 计费、账单
 
 **事件广播（EventBroadcast）**:

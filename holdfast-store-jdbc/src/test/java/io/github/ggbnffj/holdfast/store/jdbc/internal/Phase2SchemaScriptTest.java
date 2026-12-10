@@ -40,6 +40,9 @@ class Phase2SchemaScriptTest {
     /** 配额预占与遥测 sink 升级脚本文件名。 */
     private static final String QUOTA_LEASE_SCRIPT = "V8__quota_lease_and_telemetry.sql";
 
+    /** 回放报告升级脚本文件名。 */
+    private static final String REPLAY_REPORT_SCRIPT = "V9__replay_report.sql";
+
     /** 两个方言的脚本目录。 */
     private static final String[] DIALECTS = {"mysql", "postgresql"};
 
@@ -110,6 +113,20 @@ class Phase2SchemaScriptTest {
             assertThat(content).as(dialect + " 脚本缺少遥测表").contains("_telemetry")
                     .contains("trace_id").contains("attempt_no");
             assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version");
+        }
+    }
+
+    @Test
+    void shouldCoverTheReplayReportTableInBothDialects() {
+        for (String dialect : DIALECTS) {
+            String content = read(dialect, REPLAY_REPORT_SCRIPT);
+            assertThat(content).as(dialect + " 脚本缺少回放报告表").contains("_replay_report")
+                    .contains("replay_run_id").contains("original_run_id").contains("idempotency_key")
+                    .contains("report_json").contains("created_at");
+            assertThat(content).as(dialect + " 脚本缺少长文本列")
+                    .contains("mysql".equals(dialect) ? "LONGTEXT" : "TEXT");
+            assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
+                    .contains("VALUES (9");
         }
     }
 

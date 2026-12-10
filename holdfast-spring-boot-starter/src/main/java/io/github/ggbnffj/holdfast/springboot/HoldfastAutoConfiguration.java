@@ -25,6 +25,7 @@ import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.TraceContextSource;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
 import io.github.ggbnffj.holdfast.routing.ConfigVersion;
 import io.github.ggbnffj.holdfast.routing.RequestRouter;
 import io.github.ggbnffj.holdfast.springboot.internal.AdapterFactory;
@@ -275,6 +276,8 @@ public class HoldfastAutoConfiguration {
      * @param blobStores     宿主的大对象存储
      * @param broadcasts     宿主的跨实例事件广播
      * @param traces         宿主的追踪上下文来源
+     * @param replayReports  宿主的回放报告存储
+     * @param dataSources    数据源，用来按需创建 JDBC 回放报告存储
      * @return 内核
      */
     @Bean(destroyMethod = "shutdown")
@@ -287,7 +290,8 @@ public class HoldfastAutoConfiguration {
             ObjectProvider<TelemetryDispatcher> telemetries, ConfigurableListableBeanFactory beanFactory,
             ResourceLoader resourceLoader, ObjectProvider<QuotaStore> quotaStores,
             ObjectProvider<BlobStore> blobStores, ObjectProvider<EventBroadcast> broadcasts,
-            ObjectProvider<TraceContextSource> traces) {
+            ObjectProvider<TraceContextSource> traces, ObjectProvider<ReplayReportStore> replayReports,
+            ObjectProvider<DataSource> dataSources) {
         Objects.requireNonNull(properties, "配置不能为空");
         List<Object> tools = ToolScanner.scan(beanFactory);
         TelemetryDispatcher dispatcher = telemetries.getIfAvailable();
@@ -298,11 +302,33 @@ public class HoldfastAutoConfiguration {
         QuotaStore quota = properties.quota().enabled() != null && properties.quota().enabled()
                 ? quotaStores.getIfAvailable() : null;
         StarterAssembler.Extras extras = new StarterAssembler.Extras(traces.getIfAvailable(),
-                blob, blobThresholdBytes(properties), quota, broadcasts.getIfAvailable());
+                blob, blobThresholdBytes(properties), quota, broadcasts.getIfAvailable(),
+                replayReportStore(properties, codec, replayReports, dataSources));
         return StarterAssembler.assemble(properties, store, codec, tools, resourceLoader,
                 admissions.getIfAvailable(), toolPolicies.getIfAvailable(), prices.getIfAvailable(), telemetry,
                 emitter, approvals.getIfAvailable(), notifiers.getIfAvailable(), routers.getIfAvailable(),
                 versions.orderedStream().toList(), extras);
+    }
+
+    /**
+     * 回放报告存储：宿主提供 Bean 时直接用；否则在有数据源且 JDBC 适配器存在时自动创建；
+     * 没有数据源或适配器时为空，退回单实例内存行为。
+     *
+     * @param properties   配置
+     * @param codec        JSON 编解码端口
+     * @param replayReports 宿主提供的回放报告存储
+     * @param dataSources  数据源
+     * @return 回放报告存储，不可用时为空
+     */
+    private static ReplayReportStore replayReportStore(HoldfastProperties properties, JsonCodec codec,
+            ObjectProvider<ReplayReportStore> replayReports, ObjectProvider<DataSource> dataSources) {
+        ReplayReportStore provided = replayReports.getIfAvailable();
+        if (provided != null) {
+            return provided;
+        }
+        DataSource dataSource = dataSources.getIfAvailable();
+        return dataSource == null ? null
+                : AdapterFactory.jdbcReplayReportStore(dataSource, properties.tablesPrefix(), codec);
     }
 
     /**

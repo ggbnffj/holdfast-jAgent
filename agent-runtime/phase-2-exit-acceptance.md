@@ -69,14 +69,14 @@ mvn verify "-Dholdfast.test.mysql.url=jdbc:mysql://127.0.0.1:33306/holdfast?useS
 
 本轮最终结果（2026-12-10 重跑）：
 
-- JDK 21（MySQL 9.1 + PostgreSQL 16.9）：`BUILD SUCCESS`，core 670（跳过 2）、store-jdbc 267（0 skipped）、
+- JDK 21（MySQL 9.1 + PostgreSQL 16.9）：`BUILD SUCCESS`，core 683（跳过 2）、store-jdbc 280（0 skipped）、
   model-openai 47、metrics 6、starter 39、store-redis 10、web 70，全部 0 失败。
-- JDK 17（MySQL）：`BUILD SUCCESS`，core 670（跳过 3）、store-jdbc 267（121 skipped，PostgreSQL 未配置；
+- JDK 17（MySQL）：`BUILD SUCCESS`，core 683（跳过 3）、store-jdbc 280（125 skipped，PostgreSQL 未配置；
   PostgreSQL 契约已在 JDK 21 上跑通）、model-openai 47、metrics 6、starter 39、store-redis 10、web 70，
   全部 0 失败。
 - 跳过的都是跨 JDK 条件用例：JDK 21 跳过“在 17 上拒绝虚拟线程模式”，JDK 17 跳过“在 21 上启用虚拟线程”。
   同一行为在对应 JDK 上由另一条用例覆盖，不是未验证的缺口。
-- 证据日志：`.scratch/final-review-verify-jdk21.log`、`.scratch/final-review-verify-jdk17.log`。
+- 证据日志：`.scratch/final-review2-verify-jdk21.log`、`.scratch/final-review2-verify-jdk17.log`。
 
 ### 2.2 慢测试 / 回归套件
 
@@ -104,29 +104,32 @@ mvn -B -f samples/muse-host/pom.xml test `
 
 ## 3. 二期公开面与配置增量
 
-- 公开类型：Task 门面、审批/回放/候选对比、RoutedRunSpec、routing 包、skill 包、DagPredicateInput、
-  QuotaPolicy/QuotaStore、BlobStore、EventBroadcast、TraceContext/TraceContextSource、TelemetrySink。
+- 公开类型：Task 门面、审批/回放/候选对比、`ReplayReportStore`、RoutedRunSpec、routing 包、skill 包、
+  DagPredicateInput、QuotaPolicy/QuotaStore、BlobStore、EventBroadcast、TraceContext/TraceContextSource、TelemetrySink。
 - 条目：`approval.*`、`reconciliation.decided`、`stage.*`、`node.*`、`skill.*`、`route.decided`。
 - 配置：approval、replay、dag、tools.parallel-read-only-limit、quota、redis、tracing、sink、blob、skills。
 - 清单以 `holdfast-core/src/test/resources/holdfast/public-surface.txt` 为准，对照测试覆盖配置键、端点、条目与公开类。
-- 本轮新增公开面都在已登记类型内，按类型粒度登记，无需新增条目：`AgentDefinition.parallelism`、
-  `ConfigSnapshot` 的 `parallelism`/`chainedPlan`/`dagPlan` 组件、`ExecutionStore.discardQueued` 默认方法；
-  `holdfast.dag.parallelism` 已在清单中。
+- 本轮新增公开面：`ReplayReportStore` 已登记；`QuotaStore.bind` 是已登记类型的新方法；
+  `AgentDefinition.parallelism`、`ConfigSnapshot` 的 `parallelism`/`chainedPlan`/`dagPlan` 组件、
+  `ExecutionStore.discardQueued` 默认方法按类型粒度登记；`holdfast.dag.parallelism` 已在清单中。
 
 ## 4. 已知限制与 1.0 决策建议
 
 已补齐：配置快照已持久化 Chained/DAG 定义正文，跨实例接管测试通过；大对象默认上限已改为严格大于转存阈值；
 Redis 跨实例唤醒、降级与 SSE 唤醒测试，以及 TelemetrySink 的元数据与失败隔离测试均已补上。
 
-1. 配额预占发生在受理写库之后、调度之前；拒绝或调度失败时丢弃或取消刚写入的排队运行并释放预占，不是同一
-   数据库事务。1.0 前建议把配额检查并入 `admitRun` 的原子受理，两存储同一事务列为 1.0 建议。
-2. 一键回放的幂等键与报告缓存是单实例内存；跨实例允许重复创建回放运行。
+1. 配额预占已前移到受理写库之前：先用临时凭据原子预占运行次数、估算 token 与并发名额，写库成功后绑定到
+   runId；超限时不写任何运行行，重复受理、队列已满、幂等冲突、调度失败都释放预占。配额存储与执行存储仍是
+   两个库，先 reserve 后 admit 不在同一事务：进程在 reserve 与 bind 之间崩溃会留下短期租约，按配额保留期
+   清理，1.0 可接受。
+2. 报告与幂等键已外置到 `ReplayReportStore`；同一 key 并发跨实例仍可能各执行一次，`save` 按 key 返回赢家；
+   预检失败无回放运行标识，不持久化。
 3. 密钥池是 P2 骨架，默认未装配；多密钥故障切换不阻塞 M2 出口。
 4. Redis 只做 SSE 唤醒，指标仍是适配器计数器；不影响正确性。
 5. 候选配置对比只汇总已结束运行的事实，不自动发布；A/B 指标聚合留给实验平台。
 
 **建议**：M1 与 M2 的四条出口标准在本仓库以可重复测试通过，可以进入 1.0 候选；
-1.0 发布前处理第 1 项的受理事务边界，并把第 2–5 项写入发布说明。
+1.0 发布前复核第 1 项的跨库崩溃窗口与租约清理，并把第 2–5 项写入发布说明。
 
 ## 5. 明确不做（二期边界）
 

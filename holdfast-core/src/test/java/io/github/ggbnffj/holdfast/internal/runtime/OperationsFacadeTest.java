@@ -3,7 +3,10 @@ package io.github.ggbnffj.holdfast.internal.runtime;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
 import io.github.ggbnffj.holdfast.OperationsClient;
+import io.github.ggbnffj.holdfast.RunHandle;
+import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
+import io.github.ggbnffj.holdfast.internal.port.InMemoryReplayReportStore;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.port.ApprovalRecord;
@@ -14,6 +17,11 @@ import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
+import io.github.ggbnffj.holdfast.replay.ReplayReport;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
+import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,6 +29,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,11 +66,20 @@ class OperationsFacadeTest {
     /** 租约时长。 */
     private static final Duration LEASE = Duration.ofSeconds(30);
 
+    /** 用户输入。 */
+    private static final String QUESTION = "查一下订单";
+
+    /** 回答。 */
+    private static final String ANSWER = "订单正常";
+
     /** 虚拟时钟。 */
     private final VirtualClock clock = new VirtualClock();
 
     /** 内存执行存储。 */
     private final InMemoryExecutionStore store = new InMemoryExecutionStore(clock);
+
+    /** 测试里额外创建的内核，结束时一并停机。 */
+    private final List<Kernel> extraKernels = new ArrayList<>();
 
     /** 内核。 */
     private Kernel kernel;
@@ -88,6 +106,9 @@ class OperationsFacadeTest {
 
     @AfterEach
     void tearDown() {
+        for (Kernel extra : extraKernels) {
+            extra.shutdown();
+        }
         kernel.shutdown();
     }
 
@@ -122,6 +143,90 @@ class OperationsFacadeTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> facade.reconciliations(SCOPE, null, null, "not a cursor!", 10))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void shouldShareReplayReportsAndIdempotencyAcrossTwoFacades() {
+        ScriptedFakeModel model = new ScriptedFakeModel();
+        model.willReply(ANSWER, new Usage(3, 4));
+        InMemoryReplayReportStore reports = new InMemoryReplayReportStore();
+        Kernel first = newKernel(reports, model);
+        Kernel second = newKernel(reports, new ScriptedFakeModel());
+        OperationsFacade firstFacade = new OperationsFacade(first);
+        OperationsFacade secondFacade = new OperationsFacade(second);
+        RunRecord original = run(first);
+
+        ReplayReport report = firstFacade.replay(original.runId(), ReplayMode.FULL, SCOPE, "shared-key");
+        ReplayReport repeated = secondFacade.replay(original.runId(), ReplayMode.FULL, SCOPE, "shared-key");
+
+        assertThat(repeated.replayRunId()).isEqualTo(report.replayRunId());
+        assertThat(store.runsBySession(report.replaySessionId(), 10)).hasSize(1);
+        assertThat(secondFacade.replayReport(report.replayRunId())).isEqualTo(report);
+    }
+
+    @Test
+    void shouldKeepInMemoryIdempotencyWhenNoReportStoreIsConfigured() {
+        ScriptedFakeModel model = new ScriptedFakeModel();
+        model.willReply(ANSWER, new Usage(3, 4));
+        Kernel target = newKernel(null, model);
+        OperationsFacade operations = new OperationsFacade(target);
+        RunRecord original = run(target);
+
+        ReplayReport first = operations.replay(original.runId(), ReplayMode.FULL, SCOPE, "key-1");
+        ReplayReport second = operations.replay(original.runId(), ReplayMode.FULL, SCOPE, "key-1");
+
+        assertThat(second.replayRunId()).isEqualTo(first.replayRunId());
+        assertThat(store.runsBySession(first.replaySessionId(), 10)).hasSize(1);
+        assertThat(operations.replayReport(first.replayRunId())).isEqualTo(first);
+    }
+
+    /**
+     * 建一个与测试存储共享数据的内核；回放报告存储可以为空。
+     *
+     * @param reports 回放报告存储，可以为空
+     * @param model   模型替身
+     * @return 内核
+     */
+    private Kernel newKernel(ReplayReportStore reports, ScriptedFakeModel model) {
+        Kernel created = Kernel.builder()
+                .executionStore(store)
+                .clock(clock)
+                .executor(Runnable::run)
+                .scanInterval(Duration.ZERO)
+                .leaseRenewInterval(Duration.ZERO)
+                .jsonCodec(new SimpleJsonCodec())
+                .replayReportStore(reports)
+                .model(CHANNEL, model)
+                .agent(AgentDefinition.builder()
+                        .key(AGENT_KEY)
+                        .systemPrompt("你是助理。")
+                        .modelChannel(CHANNEL)
+                        .budget(new Budget(12, 40, 40000L, Duration.ofMinutes(5)))
+                        .build())
+                .build();
+        extraKernels.add(created);
+        return created;
+    }
+
+    /**
+     * 发起一次一次性运行并等它结束。
+     *
+     * @param target 使用的内核
+     * @return 运行记录
+     */
+    private RunRecord run(Kernel target) {
+        RunHandle handle = target.start(RunSpec.builder()
+                .agent(AGENT_KEY)
+                .caller(CALLER)
+                .input(QUESTION)
+                .scopeRef(SCOPE)
+                .build());
+        try {
+            handle.outcome().toCompletableFuture().get();
+        } catch (Exception exception) {
+            throw new IllegalStateException("等待运行结束失败", exception);
+        }
+        return target.run(handle.runId());
     }
 
     /**

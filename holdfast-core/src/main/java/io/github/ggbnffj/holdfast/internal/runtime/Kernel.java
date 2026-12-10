@@ -74,6 +74,7 @@ import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.StorageException;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -88,6 +89,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -417,6 +419,9 @@ public final class Kernel implements AgentClient {
     /** 跨实例唤醒广播，没有启用时为空。 */
     private final EventBroadcast eventBroadcast;
 
+    /** 回放报告存储，没有启用时为空；为空时报告只在本实例内存里有效。 */
+    private final ReplayReportStore replayReportStore;
+
     /** 追踪上下文来源。 */
     private final TraceContextSource traceSource;
 
@@ -558,6 +563,7 @@ public final class Kernel implements AgentClient {
      * @param quotaStore 配额存储，没有启用时为空
      * @param blobStore 大对象存储，没有启用时为空
      * @param eventBroadcast 跨实例唤醒广播，没有启用时为空
+     * @param replayReportStore 回放报告存储，没有启用时为空
      * @param traceSource 追踪上下文来源
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
@@ -572,7 +578,7 @@ public final class Kernel implements AgentClient {
             Map<String, Predicate<DagPredicateInput>> predicates, RequestRouter requestRouter,
             Map<String, ConfigVersion> configVersions, SkillCatalog skillCatalog, SkillPolicy skillPolicy,
             Map<String, String> skillHashes, QuotaPolicy quotaPolicy, QuotaStore quotaStore, BlobStore blobStore,
-            EventBroadcast eventBroadcast, TraceContextSource traceSource) {
+            EventBroadcast eventBroadcast, ReplayReportStore replayReportStore, TraceContextSource traceSource) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
@@ -617,6 +623,7 @@ public final class Kernel implements AgentClient {
         this.quotaStore = quotaStore;
         this.blobStore = blobStore;
         this.eventBroadcast = eventBroadcast;
+        this.replayReportStore = replayReportStore;
         this.traceSource = traceSource == null ? TraceContextSource.NONE : traceSource;
         this.skillHash = skillHashes.isEmpty() ? null : ConfigSnapshots.hashSkills(skillHashes).value();
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
@@ -847,8 +854,8 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 受理一次运行：校验调用者与权限，先按幂等键查重，再按繁忙策略与队列上限裁定，
-     * 建好信号，把一次运行尝试交给执行器。命中幂等键时直接返回已有的运行，不再调度；
+     * 受理一次运行：校验调用者与权限，先按幂等键查重，再按繁忙策略与队列上限裁定，随后在写库前预占配额，
+     * 建好信号，把一次运行尝试交给执行器。命中幂等键时直接返回已有的运行，不再调度；配额不足时不写任何运行行；
      * 排队的运行只留给接力与巡检推进。
      *
      * @param session   会话记录，智能体键与归属引用取自这里
@@ -926,21 +933,33 @@ public final class Kernel implements AgentClient {
                     SESSION_IDLE + session.sessionId().value());
         }
         ConfigSnapshotHash configHash = pinned == null ? hashes.get(definition.key()) : pinned;
+        Instant now = clock.now();
+        String reservationId = reserveQuotaBeforeAdmission(callerRef, scopeRef, now);
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
-                configHash, input, clock.now(), scopeRef);
-        AdmissionResult result = store.admitRun(session.sessionId(), draft, queueLimit);
+                configHash, input, now, scopeRef);
+        AdmissionResult result;
+        try {
+            result = store.admitRun(session.sessionId(), draft, queueLimit);
+        } catch (RuntimeException exception) {
+            releaseQuotaReservation(reservationId, callerRef, scopeRef, now);
+            throw exception;
+        }
         if (result.status() == AdmissionResult.Status.QUEUE_FULL) {
+            releaseQuotaReservation(reservationId, callerRef, scopeRef, now);
             throw new AdmissionRejectedException(AdmissionRejectedException.Reason.QUEUE_FULL,
                     QUEUE_FULL + queueLimit + "，会话 " + session.sessionId().value());
         }
         if (result.status() == AdmissionResult.Status.CONFLICT) {
+            releaseQuotaReservation(reservationId, callerRef, scopeRef, now);
             throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
                     ADMISSION_CONFLICT + "已对应运行 " + result.run().runId().value());
         }
         RunRecord record = result.run();
         boolean duplicate = result.status() == AdmissionResult.Status.EXISTING;
-        if (!duplicate) {
-            reserveQuota(record);
+        if (duplicate) {
+            releaseQuotaReservation(reservationId, callerRef, scopeRef, now);
+        } else {
+            bindQuotaReservation(reservationId, record);
         }
         RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
         if (route != null) {
@@ -1102,31 +1121,37 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 受理写库后、调度前原子预占配额。超限时丢弃或取消刚写入的排队运行并释放预占；存储故障按策略放行或拒绝。
+     * 受理写库前原子预占配额：先用临时凭据占住运行次数、估算 token 与并发名额，写库后再绑定到运行标识。
+     * 超限或存储不可用且不允许放行时直接拒绝，不写任何运行行；存储故障允许放行时退回无预占。
      *
-     * @param record 刚受理的运行记录
+     * @param callerRef 调用者标识
+     * @param scopeRef  作用域引用
+     * @param now       本次受理时刻，同时作为运行受理时间与周期折算依据
+     * @return 临时预占凭据，没有预占时为空
      * @throws AdmissionRejectedException 配额超限或存储不可用且不允许放行
      */
-    private void reserveQuota(RunRecord record) {
-        if (!quotaPolicy.enabled() || ReplayEngine.isReplayMarked(record.scopeRef())) {
-            return;
+    private String reserveQuotaBeforeAdmission(String callerRef, String scopeRef, Instant now) {
+        if (!quotaPolicy.enabled() || ReplayEngine.isReplayMarked(scopeRef)) {
+            return null;
         }
         if (quotaStore == null) {
-            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            return null;
         }
-        QuotaStore.Request request = new QuotaStore.Request(record.runId().value(), quotaKey(record),
-                record.callerRef(), quotaPolicy.periodStart(record.createdAt()), quotaPolicy.estimatedTokens(),
-                quotaPolicy.maxRuns(), quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency());
+        String reservationId = "quota-" + UUID.randomUUID();
+        QuotaStore.Request request = new QuotaStore.Request(reservationId, quotaKey(scopeRef, callerRef),
+                callerRef, quotaPolicy.periodStart(now), quotaPolicy.estimatedTokens(), quotaPolicy.maxRuns(),
+                quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency());
         QuotaStore.Decision decision;
         try {
             decision = quotaStore.reserve(request);
         } catch (RuntimeException exception) {
             if (quotaPolicy.failOpen()) {
                 LOGGER.warn(QUOTA_UNAVAILABLE + "，按放行继续：" + exception.getMessage());
-                return;
+                return null;
             }
-            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
-            return;
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            return null;
         }
         if (!decision.granted()) {
             AdmissionRejectedException.Reason reason = decision.rejection() == QuotaStore.Rejection.RATE_LIMITED
@@ -1134,8 +1159,62 @@ public final class Kernel implements AgentClient {
                     : AdmissionRejectedException.Reason.BUDGET_EXHAUSTED;
             String message = reason == AdmissionRejectedException.Reason.RATE_LIMITED
                     ? QUOTA_RATE_LIMITED : QUOTA_BUDGET_EXHAUSTED;
-            rejectQuota(record, reason, message);
+            rejectQuota(reason, message);
         }
+        return reservationId;
+    }
+
+    /**
+     * 把临时预占凭据绑定到刚写入的运行标识。绑定失败时先释放临时预占：失败放行只记日志继续，
+     * 失败关闭则丢弃刚写入的排队运行并拒绝受理。
+     *
+     * @param reservationId 临时预占凭据，没有预占时为空
+     * @param record        刚写入的运行记录
+     */
+    private void bindQuotaReservation(String reservationId, RunRecord record) {
+        if (reservationId == null || quotaStore == null) {
+            return;
+        }
+        try {
+            quotaStore.bind(reservationId, record.runId().value());
+        } catch (RuntimeException exception) {
+            releaseQuotaReservation(reservationId, record.callerRef(), record.scopeRef(), record.createdAt());
+            if (quotaPolicy.failOpen()) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续：" + exception.getMessage());
+                return;
+            }
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+        }
+    }
+
+    /**
+     * 按临时凭据释放一次预占，用于受理未成功或命中已有运行的场景。释放失败只记日志。
+     *
+     * @param reservationId 临时预占凭据，没有预占时为空
+     * @param callerRef     调用者标识
+     * @param scopeRef      作用域引用
+     * @param now           受理时刻
+     */
+    private void releaseQuotaReservation(String reservationId, String callerRef, String scopeRef, Instant now) {
+        if (reservationId == null || quotaStore == null) {
+            return;
+        }
+        try {
+            quotaStore.release(reservationId, quotaKey(scopeRef, callerRef), quotaPolicy.periodStart(now));
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "，释放预占失败：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 在还没有写入运行行时拒绝受理：只记遥测并抛出，不触碰任何运行事实。
+     *
+     * @param reason  拒绝原因
+     * @param message 说明
+     */
+    private void rejectQuota(AdmissionRejectedException.Reason reason, String message) {
+        telemetry.quotaRejected(reason.name());
+        throw new AdmissionRejectedException(reason, message);
     }
 
     /**
@@ -1188,7 +1267,7 @@ public final class Kernel implements AgentClient {
             return;
         }
         try {
-            quotaStore.release(record.runId().value(), quotaKey(record),
+            quotaStore.release(record.runId().value(), quotaKey(record.scopeRef(), record.callerRef()),
                     quotaPolicy.periodStart(record.createdAt()));
         } catch (RuntimeException exception) {
             LOGGER.warn(QUOTA_SETTLE_FAILED + "，释放预占失败：" + exception.getMessage());
@@ -1215,8 +1294,8 @@ public final class Kernel implements AgentClient {
         }
         long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
         try {
-            quotaStore.settle(runId.value(), quotaKey(record), quotaPolicy.periodStart(record.createdAt()),
-                    actualTokens);
+            quotaStore.settle(runId.value(), quotaKey(record.scopeRef(), record.callerRef()),
+                    quotaPolicy.periodStart(record.createdAt()), actualTokens);
         } catch (RuntimeException exception) {
             LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getMessage());
         }
@@ -1225,12 +1304,12 @@ public final class Kernel implements AgentClient {
     /**
      * 配额键：优先使用宿主传入的作用域引用，没有时退回调用者标识。
      *
-     * @param record 运行记录
+     * @param scopeRef  作用域引用
+     * @param callerRef 调用者标识
      * @return 配额键
      */
-    private static String quotaKey(RunRecord record) {
-        String scope = record.scopeRef();
-        return scope == null || scope.isBlank() ? record.callerRef() : scope;
+    private static String quotaKey(String scopeRef, String callerRef) {
+        return scopeRef == null || scopeRef.isBlank() ? callerRef : scopeRef;
     }
 
     /**
@@ -2051,6 +2130,15 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 回放报告存储，没有启用时为空。
+     *
+     * @return 回放报告存储
+     */
+    ReplayReportStore replayReportStore() {
+        return replayReportStore;
+    }
+
+    /**
      * 审批等待的默认超时。
      *
      * @return 审批超时
@@ -2300,6 +2388,9 @@ public final class Kernel implements AgentClient {
 
         /** 回放材料保留期。 */
         private Duration replayRetention = ReplayRetention.DEFAULT_RETENTION;
+
+        /** 回放报告存储，默认没有；没有时报告只在本实例内存里有效。 */
+        private ReplayReportStore replayReportStore;
 
         /** 默认审批策略的超时收口方式。 */
         private ApprovalPolicy.TimeoutAction approvalTimeoutAction = ApprovalPolicy.TimeoutAction.REJECT_AND_CONTINUE;
@@ -2911,6 +3002,17 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定回放报告存储，不指定时报告只在本实例内存里有效。
+         *
+         * @param store 回放报告存储，可以为空
+         * @return 自身，便于链式调用
+         */
+        public Builder replayReportStore(ReplayReportStore store) {
+            this.replayReportStore = store;
+            return this;
+        }
+
+        /**
          * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
          *
          * @return 内核
@@ -2990,7 +3092,7 @@ public final class Kernel implements AgentClient {
                     approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(contextWindows),
                     Map.copyOf(agents), Map.copyOf(predicates), requestRouter, Map.copyOf(configVersions), scanned,
                     effectivePolicy, effectiveSkillHashes, quotaPolicy, quotaStore, blobStore, eventBroadcast,
-                    traceSource);
+                    replayReportStore, traceSource);
             kernel.validateOrchestrationDefinitions();
             return kernel;
         }

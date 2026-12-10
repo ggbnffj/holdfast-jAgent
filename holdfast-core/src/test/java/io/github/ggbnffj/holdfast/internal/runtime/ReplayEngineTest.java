@@ -620,6 +620,16 @@ class ReplayEngineTest {
         }
 
         /**
+         * 绑定预占，测试不记录。接口说明见配额存储。
+         *
+         * @param reservationId 临时预占凭据
+         * @param runId         运行标识
+         */
+        @Override
+        public void bind(String reservationId, String runId) {
+        }
+
+        /**
          * 记录一次结算。接口说明见配额存储。
          *
          * @param reservationId 预占凭据

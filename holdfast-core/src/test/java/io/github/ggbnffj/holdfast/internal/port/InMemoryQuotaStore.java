@@ -76,6 +76,35 @@ public final class InMemoryQuotaStore implements QuotaStore {
     }
 
     /**
+     * 把临时预占凭据重命名为运行标识。
+     *
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     */
+    @Override
+    public synchronized void bind(String reservationId, String runId) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        failIfNeeded();
+        if (reservationId.equals(runId)) {
+            return;
+        }
+        Reservation reservation = leases.get(reservationId);
+        if (reservation == null) {
+            if (leases.containsKey(runId)) {
+                return;
+            }
+            throw new StorageException("预占凭据不存在，无法绑定到运行：" + reservationId);
+        }
+        if (leases.containsKey(runId)) {
+            throw new StorageException("运行标识已被另一条预占占用，无法绑定：" + runId);
+        }
+        leases.remove(reservationId);
+        leases.put(runId, new Reservation(runId, reservation.scopeRef(), reservation.callerRef(),
+                reservation.periodStart(), reservation.reservedTokens()));
+    }
+
+    /**
      * 按预占凭据结算实际 token。
      *
      * @param reservationId 预占凭据

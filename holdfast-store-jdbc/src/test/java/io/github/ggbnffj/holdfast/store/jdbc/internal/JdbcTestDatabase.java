@@ -135,6 +135,7 @@ final class JdbcTestDatabase {
         execute("DELETE FROM " + prefix + "_quota_usage");
         execute("DELETE FROM " + prefix + "_quota_lease");
         execute("DELETE FROM " + prefix + "_telemetry");
+        execute("DELETE FROM " + prefix + "_replay_report");
         execute("DELETE FROM " + prefix + "_blob");
         execute("DELETE FROM " + prefix + "_session");
         execute("DELETE FROM " + prefix + "_config_version");
@@ -157,6 +158,7 @@ final class JdbcTestDatabase {
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_quota_usage");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_quota_lease");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_telemetry");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_replay_report");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_blob");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_entry");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_run");

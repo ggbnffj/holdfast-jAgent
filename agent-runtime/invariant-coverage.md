@@ -49,7 +49,7 @@
 | I15 | 已完成的 DAG 节点在接管、恢复与检查点续跑后不重复执行 | `DagOrchestrationTest#shouldTakeOverAndSkipCompletedNodes`、`DagOrchestrationTest#shouldRecoverAModeratelyLongDagBySkippingCompletedNodes`、`DagOrchestrationTest#shouldRebuildTheCheckpointFromNodeEntries` | 节点进度以条目为事实源，检查点只是游标；恢复只续跑未完成节点 |
 | I16 | 回放不执行写工具，写副作用次数不变 | `ReplayEngineTest#shouldReplayARecordedWriteWithoutExecutingIt`、`ReplayEngineTest#shouldBlockWriteToolsInReadOnlyLiveReplay` | 全量回放使用录制结果；只读实跑阻断写工具，外部副作用保持零新增 |
 | I17 | 并行只读工具的结果按 sourceIndex 配对，取消与超时不影响其余调用 | `ParallelReadOnlyToolsTest#shouldRunReadOnlyToolsInParallelAndAssembleResultsBySourceOrder`、`ParallelReadOnlyToolsTest#shouldFailOnlyTheTimedOutCallAndAssembleTheRestBySourceIndex` | 完成顺序与结果顺序解耦，按原始调用下标配对；单个失败或超时只影响该调用 |
-| I18 | 配额存储不可用时 fail-closed；拒绝或调度失败时丢弃运行并释放预占 | `QuotaAdmissionTest#shouldFailClosedWhenQuotaStoreIsUnavailable`、`QuotaAdmissionTest#shouldReleaseQuotaAndDiscardTheRunWhenSchedulingFails`、`QuotaAdmissionTest#shouldNotLeaveASchedulableRunWhenDiscardFails` | 预占在受理写库后、调度前进行；失败路径不留下可被巡检调度的孤儿运行 |
+| I18 | 配额存储不可用时 fail-closed；配额超限时不写任何运行行，调度失败释放预占 | `QuotaAdmissionTest#shouldFailClosedWhenQuotaStoreIsUnavailable`、`QuotaAdmissionTest#shouldReleaseQuotaAndDiscardTheRunWhenSchedulingFails`、`QuotaAdmissionTest#shouldNotWriteAnyRunWhenQuotaIsExceeded`、`QuotaAdmissionTest#shouldReserveQuotaBeforeWritingTheRun` | 预占在受理写库前进行，写库后把临时凭据绑定到运行标识；失败路径不留下可被巡检调度的孤儿运行 |
 | I19 | Redis 只做跨实例唤醒，不影响正确性；发布失败与重复信号可降级 | `RedisEventBroadcastTest#shouldPublishOnlyTheSessionIdAndSequence`、`RedisEventBroadcastTest#shouldWakeAnotherInstanceAcrossTheSharedHub`、`RedisEventBroadcastTest#shouldCountDegradationWhenPublishingFails` | 广播只带会话标识与顺序号，数据库仍是唯一事实源；跨实例唤醒、重复/乱序与发布失败都不改变条目事实 |
 
 ## 14.4 回归场景

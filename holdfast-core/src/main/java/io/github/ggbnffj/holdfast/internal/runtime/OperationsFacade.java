@@ -24,6 +24,7 @@ import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.replay.CandidateComparison;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -103,10 +105,13 @@ public final class OperationsFacade implements OperationsClient {
     /** 时钟。 */
     private final Clock clock;
 
+    /** 回放报告存储，没有启用时为空，报告退回本实例内存。 */
+    private final ReplayReportStore replayReportStore;
+
     /** 按回放运行标识索引的报告，供下载；只在本实例内有效。 */
     private final Map<String, ReplayReport> replayReports = new ConcurrentHashMap<>();
 
-    /** 一键回放的可选幂等键到首次报告的映射；只在本实例内有效。 */
+    /** 一键回放的可选幂等键到首次报告的映射；没有外置存储时作为兼容回退。 */
     private final Map<String, ReplayReport> replayIdempotency = new ConcurrentHashMap<>();
 
     /**
@@ -121,6 +126,7 @@ public final class OperationsFacade implements OperationsClient {
         this.approvals = kernel.approvals();
         this.reconciliations = kernel.reconciliations();
         this.clock = kernel.clock();
+        this.replayReportStore = kernel.replayReportStore();
     }
 
     /**
@@ -242,7 +248,18 @@ public final class OperationsFacade implements OperationsClient {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return executeReplay(runId, mode);
         }
-        String key = runId.value() + '\u0000' + idempotencyKey;
+        String key = idempotencyKeyOf(runId, idempotencyKey);
+        if (replayReportStore != null) {
+            Optional<ReplayReport> existing = replayReportStore.findByIdempotencyKey(key);
+            if (existing.isPresent()) {
+                return remember(existing.get());
+            }
+            ReplayReport report = executeReplay(runId, mode);
+            if (report.replayRunId() == null) {
+                return report;
+            }
+            return remember(replayReportStore.save(report, key));
+        }
         synchronized (replayIdempotency) {
             ReplayReport existing = replayIdempotency.get(key);
             if (existing != null) {
@@ -255,15 +272,24 @@ public final class OperationsFacade implements OperationsClient {
     }
 
     /**
-     * 按回放运行标识取报告。接口说明见管理类操作门面。
+     * 按回放运行标识取报告。先查外置存储，再查本实例缓存，查到后写回缓存。
+     *
+     * @param replayRunId 回放运行标识
+     * @return 回放报告
+     * @throws NoSuchElementException 报告不存在或已过期
      */
     @Override
     public ReplayReport replayReport(RunId replayRunId) {
         Objects.requireNonNull(replayRunId, "回放运行标识不能为空");
-        ReplayReport report = replayReports.get(replayRunId.value());
+        ReplayReport report = replayReportStore == null ? null
+                : replayReportStore.findByReplayRunId(replayRunId).orElse(null);
+        if (report == null) {
+            report = replayReports.get(replayRunId.value());
+        }
         if (report == null) {
             throw new NoSuchElementException(REPORT_ABSENT + replayRunId.value());
         }
+        replayReports.put(replayRunId.value(), report);
         return report;
     }
 
@@ -298,12 +324,36 @@ public final class OperationsFacade implements OperationsClient {
      * @return 回放报告
      */
     private ReplayReport executeReplay(RunId runId, ReplayMode mode) {
-        ReplayReport report = kernel.replay(runId, mode);
+        return remember(kernel.replay(runId, mode));
+    }
+
+    /**
+     * 把报告写进本实例缓存，按回放运行标识与原运行标识都能取到；没有回放运行标识的报告不缓存。
+     *
+     * @param report 回放报告
+     * @return 原样的报告
+     */
+    private ReplayReport remember(ReplayReport report) {
         if (report.replayRunId() != null) {
             replayReports.put(report.replayRunId().value(), report);
-            replayReports.put(runId.value(), report);
+            replayReports.put(report.originalRunId().value(), report);
         }
         return report;
+    }
+
+    /**
+     * 一键回放的存储键：长度前缀加运行标识，再加幂等键。
+     *
+     * 用长度前缀而不是控制字符，既保证不同运行与键不会拼出同一个字符串，
+     * 又让键可以安全写进 MySQL 与 PostgreSQL 的文本列。
+     *
+     * @param runId          原运行标识
+     * @param idempotencyKey 宿主提供的幂等键
+     * @return 存储键
+     */
+    private static String idempotencyKeyOf(RunId runId, String idempotencyKey) {
+        String value = runId.value();
+        return value.length() + ":" + value + ":" + idempotencyKey;
     }
 
     /**

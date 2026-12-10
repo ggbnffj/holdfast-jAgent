@@ -23,6 +23,7 @@ import io.github.ggbnffj.holdfast.port.ModelPriceTable;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.TraceContextSource;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
 import io.github.ggbnffj.holdfast.routing.ConfigVersion;
 import io.github.ggbnffj.holdfast.routing.RequestRouter;
 import io.github.ggbnffj.holdfast.skill.SkillPolicy;
@@ -365,6 +366,9 @@ public final class StarterAssembler {
         }
         if (effective.eventBroadcast() != null) {
             builder.eventBroadcast(effective.eventBroadcast());
+        }
+        if (effective.replayReportStore() != null) {
+            builder.replayReportStore(effective.replayReportStore());
         }
         for (Map.Entry<String, HoldfastProperties.ModelProperties> entry : properties.models().entrySet()) {
             ModelPort port = AdapterFactory.openAiModel(entry.getKey(), entry.getValue(), codec, cancelGrace,
@@ -736,16 +740,31 @@ public final class StarterAssembler {
     }
 
     /**
-     * 二期扩展点：追踪来源、大对象存储、配额存储与事件广播。任意一项可以为空。
+     * 二期扩展点：追踪来源、大对象存储、配额存储、事件广播与回放报告存储。任意一项可以为空。
      *
      * @param traceSource        追踪上下文来源
      * @param blobStore          大对象存储
      * @param blobThresholdBytes 大对象转存阈值
      * @param quotaStore         配额存储
      * @param eventBroadcast     跨实例唤醒广播
+     * @param replayReportStore  回放报告存储
      */
     public record Extras(TraceContextSource traceSource, BlobStore blobStore, int blobThresholdBytes,
-            QuotaStore quotaStore, EventBroadcast eventBroadcast) {
+            QuotaStore quotaStore, EventBroadcast eventBroadcast, ReplayReportStore replayReportStore) {
+
+        /**
+         * 没有回放报告存储的旧调用方式，其余扩展点照常传入。
+         *
+         * @param traceSource        追踪上下文来源
+         * @param blobStore          大对象存储
+         * @param blobThresholdBytes 大对象转存阈值
+         * @param quotaStore         配额存储
+         * @param eventBroadcast     跨实例唤醒广播
+         */
+        public Extras(TraceContextSource traceSource, BlobStore blobStore, int blobThresholdBytes,
+                QuotaStore quotaStore, EventBroadcast eventBroadcast) {
+            this(traceSource, blobStore, blobThresholdBytes, quotaStore, eventBroadcast, null);
+        }
 
         /**
          * 没有扩展点。
@@ -753,7 +772,7 @@ public final class StarterAssembler {
          * @return 空扩展点
          */
         public static Extras none() {
-            return new Extras(TraceContextSource.NONE, null, 0, null, null);
+            return new Extras(TraceContextSource.NONE, null, 0, null, null, null);
         }
     }
 }

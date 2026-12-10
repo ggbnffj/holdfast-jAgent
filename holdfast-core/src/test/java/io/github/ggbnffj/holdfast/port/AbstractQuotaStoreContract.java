@@ -12,6 +12,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 配额存储的契约测试：预占、结算、释放、三个维度与周期隔离。
@@ -99,6 +100,54 @@ public abstract class AbstractQuotaStoreContract {
 
         assertThat(rejected.granted()).isFalse();
         assertThat(rejected.rejection()).isEqualTo(QuotaStore.Rejection.RATE_LIMITED);
+    }
+
+    @Test
+    void shouldBindATemporaryReservationToARunIdBeforeSettle() {
+        QuotaStore store = store();
+        store.reserve(request("temp-1", 100L, 10, 1000L, 5));
+
+        store.bind("temp-1", "run-1");
+        store.settle("run-1", SCOPE, PERIOD, 30L);
+
+        QuotaUsage usage = store.usage(SCOPE, PERIOD).orElseThrow();
+        assertThat(usage.runs()).isEqualTo(1);
+        assertThat(usage.tokens()).isEqualTo(30L);
+    }
+
+    @Test
+    void shouldBindATemporaryReservationToARunIdBeforeRelease() {
+        QuotaStore store = store();
+        store.reserve(request("temp-2", 100L, 10, 1000L, 5));
+
+        store.bind("temp-2", "run-2");
+        store.release("run-2", SCOPE, PERIOD);
+
+        QuotaUsage usage = store.usage(SCOPE, PERIOD).orElseThrow();
+        assertThat(usage.runs()).isZero();
+        assertThat(usage.tokens()).isZero();
+    }
+
+    @Test
+    void shouldTreatRepeatedBindToTheSameRunAsIdempotent() {
+        QuotaStore store = store();
+        store.reserve(request("temp-3", 100L, 10, 1000L, 5));
+
+        store.bind("temp-3", "run-3");
+        store.bind("temp-3", "run-3");
+
+        QuotaUsage bound = store.usage(SCOPE, PERIOD).orElseThrow();
+        assertThat(bound.runs()).isEqualTo(1);
+        assertThat(bound.tokens()).isEqualTo(100L);
+        store.release("run-3", SCOPE, PERIOD);
+        assertThat(store.usage(SCOPE, PERIOD).orElseThrow().runs()).isZero();
+    }
+
+    @Test
+    void shouldRejectBindWhenNeitherTheTemporaryNorTheRunReservationExists() {
+        QuotaStore store = store();
+
+        assertThatThrownBy(() -> store.bind("missing", "run-x")).isInstanceOf(StorageException.class);
     }
 
     @Test

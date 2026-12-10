@@ -8,8 +8,9 @@ import java.util.Optional;
  * 配额存储端口：按作用域与周期原子预占、结算与释放。
  *
  * 职责说明：
- * 受理写库后、调度前用一次原子操作检查并预占一次运行与估算 token；运行结束时按实际用量结算并释放并发名额。
- * 预占、结算与释放都以运行标识作为唯一凭据，重复结算幂等。周期由策略折算后传入，内核不解释周期语义。
+ * 受理写库前用一次原子操作检查并预占一次运行与估算 token，写库后把临时凭据绑定到运行标识；运行结束时按实际用量
+ * 结算并释放并发名额。预占、结算与释放都以凭据作为唯一标识，重复结算幂等。周期由策略折算后传入，
+ * 内核不解释周期语义。
  *
  * 约束说明：
  * 适配器必须在存储内完成检查与更新，不能先查后写。无法完成读写时抛出 StorageException，由受理方按
@@ -29,9 +30,21 @@ public interface QuotaStore {
     Decision reserve(Request request);
 
     /**
+     * 把一次临时预占凭据原子重命名为运行标识。绑定之后用运行标识结算或释放，临时凭据不再有效。
+     *
+     * 语义说明：
+     * 旧凭据存在时把它改名为运行标识；旧凭据不存在但运行标识已经存在时视为已经绑定，重复绑定到同一个运行是幂等的；
+     * 两者都不存在或运行标识已被另一条预占占用时抛出 StorageException。
+     *
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     */
+    void bind(String reservationId, String runId);
+
+    /**
      * 按运行结算实际 token 并释放并发名额。预占记录不存在时不做任何事，返回当前用量。
      *
-     * @param reservationId 预占凭据，通常是运行标识
+     * @param reservationId 预占凭据，受理前是临时凭据，绑定之后是运行标识
      * @param scopeRef      作用域引用
      * @param periodStart   周期起点
      * @param actualTokens  实际消耗的 token 数
@@ -68,7 +81,7 @@ public interface QuotaStore {
     /**
      * 一次预占请求。
      *
-     * @param reservationId 预占凭据，通常是运行标识
+     * @param reservationId 预占凭据，受理前是临时凭据，绑定之后是运行标识
      * @param scopeRef      作用域引用
      * @param callerRef     调用者标识
      * @param periodStart   周期起点

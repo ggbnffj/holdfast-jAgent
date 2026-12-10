@@ -14,9 +14,11 @@ import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.StorageException;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
@@ -24,13 +26,14 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 配额在主接缝上的契约：受理写库后、调度前预占，运行结束结算，超限原因、故障姿态与回放不占。
+ * 配额在主接缝上的契约：受理写库前预占并绑定到运行，运行结束结算，超限原因、故障姿态与回放不占。
  *
  * 测试接缝说明：
  * 从门面驱动一次运行，使用虚拟时钟、手动执行器、脚本化假模型和内存配额存储，不用 sleep。
@@ -100,6 +103,18 @@ class QuotaAdmissionTest {
      * @return 内核
      */
     private Kernel kernel(QuotaPolicy policy, Executor runExecutor) {
+        return kernel(policy, runExecutor, quota);
+    }
+
+    /**
+     * 构造一个启用配额的内核，并指定配额存储，用来注入绑定失败的实现。
+     *
+     * @param policy      配额策略
+     * @param runExecutor 运行执行者
+     * @param quotaStore  配额存储
+     * @return 内核
+     */
+    private Kernel kernel(QuotaPolicy policy, Executor runExecutor, QuotaStore quotaStore) {
         AgentDefinition definition = AgentDefinition.builder()
                 .key(AGENT_KEY)
                 .systemPrompt("你是助理。")
@@ -113,7 +128,7 @@ class QuotaAdmissionTest {
                 .scanInterval(Duration.ZERO)
                 .model(CHANNEL, model)
                 .agent(definition)
-                .quota(policy, quota)
+                .quota(policy, quotaStore)
                 .build();
     }
 
@@ -234,6 +249,67 @@ class QuotaAdmissionTest {
     }
 
     @Test
+    void shouldAcceptTheRetryAfterTheLimitIsRaised() {
+        Kernel limited = kernel(new QuotaPolicy(true, Duration.ofDays(1), 1, 0L, 0, 0L,
+                QuotaPolicy.DEFAULT_RETENTION, false));
+        runOnce(limited, QUESTION);
+        AgentSession rejected = limited.open(SessionSpec.of(AGENT_KEY, CALLER));
+        assertThatThrownBy(() -> rejected.send(Message.of(QUESTION, "raise-1")))
+                .isInstanceOfSatisfying(AdmissionRejectedException.class, exception ->
+                        assertThat(exception.reason()).isEqualTo(
+                                AdmissionRejectedException.Reason.BUDGET_EXHAUSTED));
+        assertThat(store.findRun(IdempotencyKey.of(CALLER, "raise-1"))).isEmpty();
+
+        Kernel raised = kernel(new QuotaPolicy(true, Duration.ofDays(1), 5, 0L, 0, 0L,
+                QuotaPolicy.DEFAULT_RETENTION, false));
+        model.willReply(ANSWER, USAGE);
+        AgentSession session = raised.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION, "raise-1"));
+        executor.runAll();
+
+        assertThat(handle.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(store.findRun(IdempotencyKey.of(CALLER, "raise-1"))).isPresent();
+        assertThat(quota.usage(CALLER, PERIOD).orElseThrow().runs()).isEqualTo(2);
+    }
+
+    @Test
+    void shouldReserveQuotaBeforeWritingTheRun() {
+        String requestId = "early-1";
+        OrderRecordingQuotaStore recording = new OrderRecordingQuotaStore(quota, store,
+                IdempotencyKey.of(CALLER, requestId));
+        Kernel kernel = kernel(new QuotaPolicy(true, Duration.ofDays(1), 5, 1000L, 5, 100L,
+                QuotaPolicy.DEFAULT_RETENTION, false), executor, recording);
+        model.willReply(ANSWER, USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+        RunHandle handle = session.send(Message.of(QUESTION, requestId));
+        executor.runAll();
+        handle.outcome().toCompletableFuture().join();
+
+        assertThat(recording.reservedBeforeAdmission()).isTrue();
+        assertThat(recording.boundRunId()).isEqualTo(handle.runId().value());
+        assertThat(handle.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
+    }
+
+    @Test
+    void shouldReleaseTheTemporaryReservationAndDiscardTheRunWhenBindingFails() {
+        Kernel kernel = kernel(new QuotaPolicy(true, Duration.ofDays(1), 5, 1000L, 5, 100L,
+                QuotaPolicy.DEFAULT_RETENTION, false), executor, new BindFailingQuotaStore(quota));
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+
+        assertThatThrownBy(() -> session.send(Message.of(QUESTION, "bind-1")))
+                .isInstanceOfSatisfying(AdmissionRejectedException.class, exception ->
+                        assertThat(exception.reason()).isEqualTo(
+                                AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE));
+
+        assertThat(store.findRun(IdempotencyKey.of(CALLER, "bind-1"))).isEmpty();
+        assertThat(store.queuedRuns(10)).isEmpty();
+        assertThat(store.entries(session.sessionId(), 0L)).isEmpty();
+        QuotaUsage usage = quota.usage(CALLER, PERIOD).orElseThrow();
+        assertThat(usage.runs()).isZero();
+        assertThat(usage.tokens()).isZero();
+    }
+
+    @Test
     void shouldReleaseQuotaAndDiscardTheRunWhenSchedulingFails() {
         Executor failing = task -> {
             throw new IllegalStateException("调度器已停止");
@@ -253,7 +329,7 @@ class QuotaAdmissionTest {
     }
 
     @Test
-    void shouldNotLeaveASchedulableRunWhenDiscardFails() {
+    void shouldNotWriteAnyRunWhenQuotaIsExceeded() {
         Kernel kernel = kernel(new QuotaPolicy(true, Duration.ofDays(1), 1, 0L, 0, 0L,
                 QuotaPolicy.DEFAULT_RETENTION, false));
         runOnce(kernel, QUESTION);
@@ -266,7 +342,211 @@ class QuotaAdmissionTest {
                                 AdmissionRejectedException.Reason.BUDGET_EXHAUSTED));
 
         assertThat(store.queuedRuns(10)).isEmpty();
-        assertThat(store.findRun(IdempotencyKey.of(CALLER, "cancel-1")).orElseThrow().status())
-                .isEqualTo(RunStatus.CANCELLED);
+        assertThat(store.findRun(IdempotencyKey.of(CALLER, "cancel-1"))).isEmpty();
+        assertThat(store.entries(session.sessionId(), 0L)).isEmpty();
+    }
+
+    /**
+     * 记录调用顺序的配额存储：在预占时探针执行存储，用来证明预占早于受理写库。
+     */
+    private static final class OrderRecordingQuotaStore implements QuotaStore {
+
+        /** 被委托的配额存储。 */
+        private final QuotaStore delegate;
+
+        /** 执行存储，预占时用它探测运行是否已经写入。 */
+        private final InMemoryExecutionStore store;
+
+        /** 本次受理的幂等键。 */
+        private final IdempotencyKey key;
+
+        /** 预占时是否已经能看到运行行或排队条目。 */
+        private boolean sawRunAtReserve;
+
+        /** 被绑定到的运行标识。 */
+        private String boundRunId;
+
+        private OrderRecordingQuotaStore(QuotaStore delegate, InMemoryExecutionStore store, IdempotencyKey key) {
+            this.delegate = delegate;
+            this.store = store;
+            this.key = key;
+        }
+
+        /**
+         * 在预占前探测存储里是否已经有这次运行的痕迹，再委托预占。
+         *
+         * @param request 预占请求
+         * @return 被委托的结论
+         */
+        @Override
+        public Decision reserve(Request request) {
+            sawRunAtReserve = store.findRun(key).isPresent() || !store.queuedRuns(10).isEmpty();
+            return delegate.reserve(request);
+        }
+
+        /**
+         * 记录绑定的运行标识并委托。
+         *
+         * @param reservationId 临时预占凭据
+         * @param runId         运行标识
+         */
+        @Override
+        public void bind(String reservationId, String runId) {
+            boundRunId = runId;
+            delegate.bind(reservationId, runId);
+        }
+
+        /**
+         * 委托结算。接口说明见配额存储。
+         *
+         * @param reservationId 预占凭据
+         * @param scopeRef      作用域引用
+         * @param periodStart   周期起点
+         * @param actualTokens  实际 token 数
+         * @return 结算后的用量
+         */
+        @Override
+        public Optional<QuotaUsage> settle(String reservationId, String scopeRef, Instant periodStart,
+                long actualTokens) {
+            return delegate.settle(reservationId, scopeRef, periodStart, actualTokens);
+        }
+
+        /**
+         * 委托释放。接口说明见配额存储。
+         *
+         * @param reservationId 预占凭据
+         * @param scopeRef      作用域引用
+         * @param periodStart   周期起点
+         */
+        @Override
+        public void release(String reservationId, String scopeRef, Instant periodStart) {
+            delegate.release(reservationId, scopeRef, periodStart);
+        }
+
+        /**
+         * 委托读用量。接口说明见配额存储。
+         *
+         * @param scopeRef    作用域引用
+         * @param periodStart 周期起点
+         * @return 用量
+         */
+        @Override
+        public Optional<QuotaUsage> usage(String scopeRef, Instant periodStart) {
+            return delegate.usage(scopeRef, periodStart);
+        }
+
+        /**
+         * 委托清理。接口说明见配额存储。
+         *
+         * @param cutoff 截止时刻
+         * @return 删除行数
+         */
+        @Override
+        public int deleteUsageBefore(Instant cutoff) {
+            return delegate.deleteUsageBefore(cutoff);
+        }
+
+        /**
+         * 预占时是否已经能看到运行行或排队条目。
+         *
+         * @return 已经写入时为 true
+         */
+        private boolean reservedBeforeAdmission() {
+            return !sawRunAtReserve;
+        }
+
+        /**
+         * 被绑定到的运行标识。
+         *
+         * @return 运行标识
+         */
+        private String boundRunId() {
+            return boundRunId;
+        }
+    }
+
+    /**
+     * 绑定总是失败的配额存储，用来验证失败关闭时释放临时预占并丢弃刚写入的运行。
+     */
+    private static final class BindFailingQuotaStore implements QuotaStore {
+
+        /** 被委托的配额存储。 */
+        private final QuotaStore delegate;
+
+        private BindFailingQuotaStore(QuotaStore delegate) {
+            this.delegate = delegate;
+        }
+
+        /**
+         * 委托预占。接口说明见配额存储。
+         *
+         * @param request 预占请求
+         * @return 预占结论
+         */
+        @Override
+        public Decision reserve(Request request) {
+            return delegate.reserve(request);
+        }
+
+        /**
+         * 模拟绑定失败。
+         *
+         * @param reservationId 临时预占凭据
+         * @param runId         运行标识
+         */
+        @Override
+        public void bind(String reservationId, String runId) {
+            throw new StorageException("模拟的配额绑定故障");
+        }
+
+        /**
+         * 委托结算。接口说明见配额存储。
+         *
+         * @param reservationId 预占凭据
+         * @param scopeRef      作用域引用
+         * @param periodStart   周期起点
+         * @param actualTokens  实际 token 数
+         * @return 结算后的用量
+         */
+        @Override
+        public Optional<QuotaUsage> settle(String reservationId, String scopeRef, Instant periodStart,
+                long actualTokens) {
+            return delegate.settle(reservationId, scopeRef, periodStart, actualTokens);
+        }
+
+        /**
+         * 委托释放。接口说明见配额存储。
+         *
+         * @param reservationId 预占凭据
+         * @param scopeRef      作用域引用
+         * @param periodStart   周期起点
+         */
+        @Override
+        public void release(String reservationId, String scopeRef, Instant periodStart) {
+            delegate.release(reservationId, scopeRef, periodStart);
+        }
+
+        /**
+         * 委托读用量。接口说明见配额存储。
+         *
+         * @param scopeRef    作用域引用
+         * @param periodStart 周期起点
+         * @return 用量
+         */
+        @Override
+        public Optional<QuotaUsage> usage(String scopeRef, Instant periodStart) {
+            return delegate.usage(scopeRef, periodStart);
+        }
+
+        /**
+         * 委托清理。接口说明见配额存储。
+         *
+         * @param cutoff 截止时刻
+         * @return 删除行数
+         */
+        @Override
+        public int deleteUsageBefore(Instant cutoff) {
+            return delegate.deleteUsageBefore(cutoff);
+        }
     }
 }

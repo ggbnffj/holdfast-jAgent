@@ -12,6 +12,7 @@ import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.TraceContext;
 import io.github.ggbnffj.holdfast.port.TraceContextSource;
+import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
 import io.github.ggbnffj.holdfast.springboot.HoldfastProperties;
 import org.springframework.beans.BeansException;
 import org.springframework.context.ApplicationContext;
@@ -87,6 +88,10 @@ public final class AdapterFactory {
 
     /** JDBC 遥测 sink 类名。 */
     public static final String JDBC_TELEMETRY_SINK = "io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink";
+
+    /** JDBC 回放报告存储类名。 */
+    public static final String JDBC_REPLAY_REPORT_STORE =
+            "io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore";
 
     /** Redis 事件广播类名。 */
     public static final String REDIS_BROADCAST = "io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast";
@@ -328,6 +333,25 @@ public final class AdapterFactory {
                     .newInstance(dataSource, tablePrefix);
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException(QUOTA_STORE_MISSING, exception);
+        }
+    }
+
+    /**
+     * 创建 JDBC 回放报告存储；适配器不在类路径上时返回空，退回本实例内存。
+     *
+     * @param dataSource  数据源
+     * @param tablePrefix 表前缀
+     * @param codec       JSON 编解码端口
+     * @return 回放报告存储，没有适配器时为空
+     */
+    public static ReplayReportStore jdbcReplayReportStore(DataSource dataSource, String tablePrefix,
+            JsonCodec codec) {
+        try {
+            Class<?> type = Class.forName(JDBC_REPLAY_REPORT_STORE);
+            return (ReplayReportStore) type.getConstructor(DataSource.class, String.class, JsonCodec.class)
+                    .newInstance(dataSource, tablePrefix, codec);
+        } catch (ReflectiveOperationException exception) {
+            return null;
         }
     }
 

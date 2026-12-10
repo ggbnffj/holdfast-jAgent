@@ -56,10 +56,11 @@ class io.github.ggbnffj.holdfast.approval.ApprovalNotifier
 class io.github.ggbnffj.holdfast.approval.ApprovalPolicy
 class io.github.ggbnffj.holdfast.approval.ApprovalRequest
 
-# 回放公开包：回放模式、回放报告与候选配置对比。回放编排留在 internal/runtime。
+# 回放公开包：回放模式、回放报告、报告存储与候选配置对比。回放编排留在 internal/runtime。
 class io.github.ggbnffj.holdfast.replay.CandidateComparison
 class io.github.ggbnffj.holdfast.replay.ReplayMode
 class io.github.ggbnffj.holdfast.replay.ReplayReport
+class io.github.ggbnffj.holdfast.replay.ReplayReportStore
 
 # 请求策略公开包：场景信号、路由决策、配置版本与 A/B 分配。业务规则与自然语言意图分类留在宿主。
 class io.github.ggbnffj.holdfast.routing.ConfigVersion
@@ -199,6 +200,7 @@ class io.github.ggbnffj.holdfast.store.jdbc.JdbcStores
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink
 
 # Redis 事件广播适配：只广播会话标识与顺序号，数据库仍是唯一事实源。

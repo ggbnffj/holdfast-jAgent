@@ -161,6 +161,10 @@ RunHandle handle = client.start(RunSpec.builder()
 | POST | `/agent/runs/{runId}/replay` |
 | GET | `/agent/runs/{runId}/replay-report` |
 
+回放报告与一键回放的幂等键由 `ReplayReportStore` 保存。宿主提供 JDBC 数据源时 starter 自动装配
+`JdbcReplayReportStore`，报告与幂等键跨实例可读；没有该存储时退回单实例内存缓存。同一个幂等键
+只保留第一个报告，预检失败没有回放运行标识、不持久化。
+
 调用者身份由 `CallerResolver` 扩展点解析。默认取 Servlet 请求主体；宿主有 Sa-Token 等登录态时实现自己的解析器，内核只拿调用者字符串，不感知令牌。
 
 ### 2.2 网关前置

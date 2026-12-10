@@ -89,6 +89,49 @@ public final class JdbcQuotaStore implements QuotaStore {
     }
 
     /**
+     * 把临时预占凭据重命名为运行标识，在一个事务里完成。
+     *
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     * @throws StorageException 凭据不存在、运行标识已被占用或数据库读写失败
+     */
+    @Override
+    public void bind(String reservationId, String runId) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        if (reservationId.equals(runId)) {
+            return;
+        }
+        boolean duplicate = false;
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                int updated = renameLease(connection, reservationId, runId);
+                if (updated == 0 && !leaseExists(connection, runId)) {
+                    connection.rollback();
+                    throw new StorageException("预占凭据不存在，无法绑定到运行：" + reservationId);
+                }
+                connection.commit();
+                return;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        } catch (StorageException exception) {
+            throw exception;
+        } catch (SQLException exception) {
+            if (!duplicateKey(exception)) {
+                throw new StorageException("绑定配额预占失败", exception);
+            }
+            duplicate = true;
+        }
+        if (duplicate && leaseExists(runId)) {
+            return;
+        }
+        throw new StorageException("绑定配额预占失败：运行标识已被占用：" + runId);
+    }
+
+    /**
      * 按运行结算实际 token 并释放并发名额。
      *
      * @param reservationId 预占凭据
@@ -365,6 +408,57 @@ public final class JdbcQuotaStore implements QuotaStore {
             statement.setLong(5, request.estimatedTokens());
             statement.setObject(6, LocalDateTime.now());
             statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 把一条预占凭据改名为运行标识。
+     *
+     * @param connection    连接
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     * @return 受影响行数
+     * @throws SQLException 更新失败或运行标识已存在
+     */
+    private int renameLease(Connection connection, String reservationId, String runId) throws SQLException {
+        String sql = "UPDATE " + leaseTable + " SET reservation_id = ? WHERE reservation_id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, runId);
+            statement.setString(2, reservationId);
+            return statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 判断一条预占凭据是否存在。
+     *
+     * @param connection    连接
+     * @param reservationId 预占凭据
+     * @return 存在时为 true
+     * @throws SQLException 读取失败
+     */
+    private boolean leaseExists(Connection connection, String reservationId) throws SQLException {
+        String sql = "SELECT 1 FROM " + leaseTable + " WHERE reservation_id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, reservationId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    /**
+     * 用独立连接判断一条预占凭据是否存在。
+     *
+     * @param reservationId 预占凭据
+     * @return 存在时为 true
+     * @throws StorageException 数据库读写失败
+     */
+    private boolean leaseExists(String reservationId) {
+        try (Connection connection = dataSource.getConnection()) {
+            return leaseExists(connection, reservationId);
+        } catch (SQLException exception) {
+            throw new StorageException("读取配额预占失败", exception);
         }
     }
 
