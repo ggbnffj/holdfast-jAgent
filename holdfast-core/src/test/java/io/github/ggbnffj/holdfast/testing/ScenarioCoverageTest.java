@@ -9,11 +9,12 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 一期回归场景映射的完整性测试：设计 14.4 属于一期的每个场景都必须出现在映射文档里。
+ * 回归场景映射的完整性测试：一期 25 个场景、二期审批与对账、二期回归套件都必须出现在映射文档里。
  *
  * 测试接缝说明：
  * 直接读仓库里的 agent-runtime/scenario-coverage.md，不启动内核。Maven 在模块目录下运行，
@@ -59,11 +60,39 @@ class ScenarioCoverageTest {
             "流式输出经反向代理",
             "写工具未声明免确认");
 
+    /** 二期审批与对账必须登记的故障与竞态场景。 */
+    private static final List<String> PHASE_TWO = List.of(
+            "审批等待中杀持有者",
+            "审批决策与放行之间崩溃",
+            "审批决策写入断连",
+            "审批放行提交断连",
+            "重复批准与并发批准",
+            "批准后取消与取消后批准",
+            "审批超时与到期唤醒竞争",
+            "对账裁决与后继运行之间崩溃",
+            "对账成功、失败与重试",
+            "审批随机交错");
+
+    /** 二期回归套件必须登记的六类场景、DAG 分支失败与 MUSE 案例。 */
+    private static final List<String> PHASE_TWO_REGRESSION = List.of(
+            "二期回归：正常问答",
+            "二期回归：分支失败",
+            "二期回归：DAG 分支失败",
+            "二期回归：工具迟到",
+            "二期回归：取消后发起新请求",
+            "二期回归：执行权失效",
+            "二期回归：检查点恢复",
+            "二期回归：MUSE 脱敏案例");
+
+    /** 必须逐条登记的全部场景。 */
+    private static final List<String> SCENARIOS = Stream.concat(
+            Stream.concat(PHASE_ONE.stream(), PHASE_TWO.stream()), PHASE_TWO_REGRESSION.stream()).toList();
+
     @Test
     void shouldRegisterEveryPhaseOneScenario() throws IOException {
         String mapping = Files.readString(CoverageMapping.locate(MAPPING), StandardCharsets.UTF_8);
 
-        for (String scenario : PHASE_ONE) {
+        for (String scenario : SCENARIOS) {
             assertThat(mapping).as("场景缺少映射：" + scenario).contains("| " + scenario + " |");
         }
     }
@@ -74,7 +103,7 @@ class ScenarioCoverageTest {
         String mapping = Files.readString(mappingPath, StandardCharsets.UTF_8);
         Map<String, List<Path>> sources = CoverageMapping.testSources(mappingPath.getParent().getParent());
 
-        for (String scenario : PHASE_ONE) {
+        for (String scenario : SCENARIOS) {
             List<CoverageMapping.TestReference> references = CoverageMapping.references(
                     CoverageMapping.cell(mapping, scenario, TEST_COLUMN));
             assertThat(references).as("场景没有测试引用：" + scenario).isNotEmpty();
@@ -98,5 +127,17 @@ class ScenarioCoverageTest {
 
         assertThat(mapping).contains("FaultyExecutionStore", "FenceRejectingStore", "FaultyDataSource",
                 "VirtualClock", "KillProcessTakeoverTest", "WebSseTest");
+    }
+
+    @Test
+    void shouldWireTheRegressionSuiteIntoCi() throws IOException {
+        Path mapping = CoverageMapping.locate(MAPPING);
+        Path workflow = mapping.getParent().getParent().resolve(".github/workflows/ci.yml");
+        assertThat(Files.exists(workflow)).as("CI 工作流存在").isTrue();
+        String ci = Files.readString(workflow, StandardCharsets.UTF_8);
+
+        assertThat(ci).as("慢测试任务运行回归套件").contains("slow-tests", "-Pslow");
+        assertThat(ci).as("回归报告随慢测试归档").contains("Archive regression reports",
+                "holdfast-core/target/holdfast-regression");
     }
 }

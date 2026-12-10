@@ -13,10 +13,13 @@ import java.util.Objects;
  * @param callerRef 调用者标识
  * @param input     用户输入
  * @param requestId 请求标识，不带时为空
+ * @param scopeRef  宿主传入的租户或业务范围标识，不带时为空
+ * @param plan      请求级执行计划，不带时为空
  * @author liushuo
  * @date 2026/12/05
  */
-public record RunSpec(String agentKey, String callerRef, String input, String requestId) {
+public record RunSpec(String agentKey, String callerRef, String input, String requestId, String scopeRef,
+        PlanSpec plan) {
 
     /** 智能体键缺失或为空白时报告的原因。 */
     private static final String AGENT_REQUIRED = "智能体键不能为空白";
@@ -30,8 +33,14 @@ public record RunSpec(String agentKey, String callerRef, String input, String re
     /** 请求标识带了却是空白时报告的原因。 */
     private static final String REQUEST_BLANK = "请求标识不带时传空，带了不能是空白";
 
+    /** 范围标识带了却是空白时报告的原因。 */
+    private static final String SCOPE_BLANK = "范围标识不带时传空，带了不能是空白";
+
+    /** 请求级计划与编排模式不匹配时报告的原因。 */
+    private static final String PLAN_MODE_INVALID = "请求级执行计划不能是 ReAct 模式";
+
     /**
-     * 校验三个必填项存在且不为空白。
+     * 校验三个必填项存在且不为空白，并校验可选的范围标识与执行计划。
      */
     public RunSpec {
         Objects.requireNonNull(agentKey, AGENT_REQUIRED);
@@ -43,6 +52,24 @@ public record RunSpec(String agentKey, String callerRef, String input, String re
         if (requestId != null && requestId.isBlank()) {
             throw new IllegalArgumentException(REQUEST_BLANK);
         }
+        if (scopeRef != null && scopeRef.isBlank()) {
+            throw new IllegalArgumentException(SCOPE_BLANK);
+        }
+        if (plan != null && plan.mode() == OrchestrationMode.REACT) {
+            throw new IllegalArgumentException(PLAN_MODE_INVALID);
+        }
+    }
+
+    /**
+     * 不带范围标识与请求级执行计划的一次性运行请求。
+     *
+     * @param agentKey  智能体键
+     * @param callerRef 调用者标识
+     * @param input     用户输入
+     * @param requestId 请求标识，不带时为空
+     */
+    public RunSpec(String agentKey, String callerRef, String input, String requestId) {
+        this(agentKey, callerRef, input, requestId, null, null);
     }
 
     /**
@@ -61,6 +88,12 @@ public record RunSpec(String agentKey, String callerRef, String input, String re
 
         /** 请求标识，不指定就不参与受理幂等。 */
         private String requestId;
+
+        /** 范围标识，不指定就是空。 */
+        private String scopeRef;
+
+        /** 请求级执行计划，不指定就是空。 */
+        private PlanSpec plan;
 
         /**
          * 由一次性运行请求创建构建器。
@@ -113,12 +146,34 @@ public record RunSpec(String agentKey, String callerRef, String input, String re
         }
 
         /**
+         * 指定范围标识，会原样透传给内核。
+         *
+         * @param ref 范围标识
+         * @return 自身，便于链式调用
+         */
+        public Builder scopeRef(String ref) {
+            this.scopeRef = ref;
+            return this;
+        }
+
+        /**
+         * 指定请求级执行计划。
+         *
+         * @param value 执行计划规格
+         * @return 自身，便于链式调用
+         */
+        public Builder plan(PlanSpec value) {
+            this.plan = value;
+            return this;
+        }
+
+        /**
          * 构建请求，三个必填项缺一不可。
          *
          * @return 一次性运行请求
          */
         public RunSpec build() {
-            return new RunSpec(agentKey, callerRef, input, requestId);
+            return new RunSpec(agentKey, callerRef, input, requestId, scopeRef, plan);
         }
     }
 

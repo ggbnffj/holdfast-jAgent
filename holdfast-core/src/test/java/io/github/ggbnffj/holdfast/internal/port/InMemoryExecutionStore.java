@@ -1,6 +1,9 @@
 package io.github.ggbnffj.holdfast.internal.port;
 
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ApprovalRecord;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
+import io.github.ggbnffj.holdfast.port.BlobRecord;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
@@ -8,12 +11,19 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
+import io.github.ggbnffj.holdfast.port.QuotaUsage;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
+import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
+import io.github.ggbnffj.holdfast.port.RunAttemptRecord;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.RunWaitRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.SignalDelivery;
+import io.github.ggbnffj.holdfast.port.TaskRecord;
 import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
@@ -52,14 +62,20 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     private static final int ENTRY_CAPACITY = 16;
     private static final long FIRST_ID = 1L;
     private static final int NO_TURNS = 0;
+    private static final String SIGNALED_STATUS = "SIGNALED";
+    private static final String PENDING_STATUS = "PENDING";
+    private static final Comparator<ApprovalRecord> APPROVAL_ORDER = InMemoryExecutionStore::compareApprovals;
+    private static final Comparator<RunRecord> RUN_ORDER = InMemoryExecutionStore::compareRuns;
 
     private final Clock clock;
     private final Object lock = new Object();
     private final Map<ConfigSnapshotHash, ConfigSnapshot> configSnapshots = new ConcurrentHashMap<>(MAP_CAPACITY);
     private final AtomicInteger configSaves = new AtomicInteger();
+    private volatile boolean discardFails;
     private long nextSessionId = FIRST_ID;
     private long nextRunId = FIRST_ID;
     private long nextInputId = FIRST_ID;
+    private long nextTaskId = FIRST_ID;
     private State state = new State();
 
     /**
@@ -119,6 +135,16 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         private final Map<ToolIdempotencyKey, ToolLedgerRecord> toolCalls = new LinkedHashMap<>(MAP_CAPACITY);
         private final Map<RunId, Instant> cancelRequests = new HashMap<>(MAP_CAPACITY);
         private final Map<RunId, List<InputRow>> inputs = new HashMap<>(MAP_CAPACITY);
+        private final Map<String, TaskRecord> tasks = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<SessionId, String> tasksBySession = new HashMap<>(MAP_CAPACITY);
+        private final Map<RunId, WaitRow> waits = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<RunId, Map<String, SignalRow>> signals = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<ApprovalKey, ApprovalRecord> approvals = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<ReconciliationKey, ReconciliationRecord> reconciliations =
+                new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<AttemptKey, RunAttemptRecord> attempts = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<QuotaKey, QuotaUsage> quotas = new LinkedHashMap<>(MAP_CAPACITY);
+        private final Map<String, BlobRecord> blobs = new LinkedHashMap<>(MAP_CAPACITY);
 
         State copy() {
             State next = new State();
@@ -128,6 +154,17 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             next.idempotency.putAll(idempotency);
             next.toolCalls.putAll(toolCalls);
             next.cancelRequests.putAll(cancelRequests);
+            next.tasks.putAll(tasks);
+            next.tasksBySession.putAll(tasksBySession);
+            next.waits.putAll(waits);
+            for (Map.Entry<RunId, Map<String, SignalRow>> inbox : signals.entrySet()) {
+                next.signals.put(inbox.getKey(), new LinkedHashMap<>(inbox.getValue()));
+            }
+            next.approvals.putAll(approvals);
+            next.reconciliations.putAll(reconciliations);
+            next.attempts.putAll(attempts);
+            next.quotas.putAll(quotas);
+            next.blobs.putAll(blobs);
             for (Map.Entry<SessionId, List<Entry>> stream : entries.entrySet()) {
                 next.entries.put(stream.getKey(), new ArrayList<>(stream.getValue()));
             }
@@ -136,6 +173,170 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             return next;
         }
+    }
+
+    /**
+     * 等待行：等待记录加上唤醒时间。
+     *
+     * @param record 等待记录
+     * @param wakeAt 唤醒时间，等待关闭或没有截止时间时为空
+     */
+    private record WaitRow(RunWaitRecord record, Instant wakeAt) {
+    }
+
+    /**
+     * 信号收件箱里的一行：投递时间与消费时间。
+     *
+     * @param key         信号键
+     * @param deliveredAt 投递时间
+     * @param consumedAt  被等待消费的时间，还没消费时为 null
+     */
+    private record SignalRow(String key, Instant deliveredAt, Instant consumedAt) {
+    }
+
+    /**
+     * 审批的唯一键。
+     *
+     * @param runId  运行标识
+     * @param callId 调用标识
+     */
+    private record ApprovalKey(RunId runId, String callId) {
+    }
+
+    /**
+     * 按创建时间、运行标识与调用标识比较两条审批，与 JDBC 适配的排序一致。
+     *
+     * @param left  左侧审批
+     * @param right 右侧审批
+     * @return 比较结果
+     */
+    private static int compareApprovals(ApprovalRecord left, ApprovalRecord right) {
+        return compareApproval(left, right.createdAt(), right.runId(), right.callId());
+    }
+
+    /**
+     * 把一条审批与游标比较。
+     *
+     * @param approval  审批
+     * @param createdAt 游标创建时间
+     * @param runId     游标运行标识
+     * @param callId    游标调用标识
+     * @return 审批在游标之后为正，之前为负
+     */
+    private static int compareApproval(ApprovalRecord approval, Instant createdAt, RunId runId, String callId) {
+        int byTime = approval.createdAt().compareTo(createdAt);
+        if (byTime != 0) {
+            return byTime;
+        }
+        int byRun = compareRunId(approval.runId(), runId);
+        return byRun != 0 ? byRun : approval.callId().compareTo(callId);
+    }
+
+    /**
+     * 按受理时间与运行标识比较两条运行，与 JDBC 适配的排序一致。
+     *
+     * @param left  左侧运行
+     * @param right 右侧运行
+     * @return 比较结果
+     */
+    private static int compareRuns(RunRecord left, RunRecord right) {
+        return compareRun(left, right.createdAt(), right.runId());
+    }
+
+    /**
+     * 把一条运行与游标比较。
+     *
+     * @param run       运行
+     * @param createdAt 游标受理时间
+     * @param runId     游标运行标识
+     * @return 运行在游标之后为正，之前为负
+     */
+    private static int compareRun(RunRecord run, Instant createdAt, RunId runId) {
+        int byTime = run.createdAt().compareTo(createdAt);
+        return byTime != 0 ? byTime : compareRunId(run.runId(), runId);
+    }
+
+    /**
+     * 比较运行标识：都是数字时按数值比较，与数据库的自增标识一致；否则按文本比较。
+     *
+     * @param left  左侧标识
+     * @param right 右侧标识
+     * @return 比较结果
+     */
+    private static int compareRunId(RunId left, RunId right) {
+        Long leftId = numeric(left);
+        Long rightId = numeric(right);
+        if (leftId != null && rightId != null) {
+            return Long.compare(leftId, rightId);
+        }
+        return left.value().compareTo(right.value());
+    }
+
+    /**
+     * 把运行标识解析成数字，不是数字时为空。
+     *
+     * @param runId 运行标识
+     * @return 数字，解析不了时为空
+     */
+    private static Long numeric(RunId runId) {
+        try {
+            return Long.parseLong(runId.value());
+        } catch (NumberFormatException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * 校验审批游标的三部分要么都为空，要么都不为空。
+     *
+     * @param createdAt 游标创建时间
+     * @param runId     游标运行标识
+     * @param callId    游标调用标识
+     */
+    private static void requireCursorParts(Instant createdAt, RunId runId, String callId) {
+        int present = (createdAt == null ? 0 : 1) + (runId == null ? 0 : 1) + (callId == null ? 0 : 1);
+        if (present != 0 && present != 3) {
+            throw new IllegalArgumentException("审批游标必须同时带创建时间、运行标识与调用标识");
+        }
+    }
+
+    /**
+     * 校验对账游标的两部分要么都为空，要么都不为空。
+     *
+     * @param createdAt 游标受理时间
+     * @param runId     游标运行标识
+     */
+    private static void requireRunCursorParts(Instant createdAt, RunId runId) {
+        if ((createdAt == null) != (runId == null)) {
+            throw new IllegalArgumentException("对账游标必须同时带受理时间与运行标识");
+        }
+    }
+
+    /**
+     * 对账的唯一键。
+     *
+     * @param runId  原运行标识
+     * @param callId 调用标识
+     */
+    private record ReconciliationKey(RunId runId, String callId) {
+    }
+
+    /**
+     * 运行尝试的唯一键。
+     *
+     * @param runId     运行标识
+     * @param attemptNo 尝试序号
+     */
+    private record AttemptKey(RunId runId, int attemptNo) {
+    }
+
+    /**
+     * 配额用量的唯一键。
+     *
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     */
+    private record QuotaKey(String scopeRef, Instant periodStart) {
     }
 
     /**
@@ -195,7 +396,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
-                    draft.configHash(), draft.input(), null, NO_TURNS, NO_TURNS, Usage.NONE, draft.createdAt(), null);
+                    draft.configHash(), draft.input(), null, NO_TURNS, NO_TURNS, Usage.NONE, draft.createdAt(), null,
+                    draft.scopeRef(), draft.resumeFromRunId(), draft.resumeSeq());
             state.runs.put(runId, record);
             if (key != null) {
                 state.idempotency.put(key, runId);
@@ -495,6 +697,16 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                 updateProgress(next, sessionId, runId, update.text());
             } else if (write instanceof ConsumeRunInputs consume) {
                 consumeInputs(next, runId, consume);
+            } else if (write instanceof OpenRunWait open) {
+                openRunWait(next, runId, open.waitRecord());
+            } else if (write instanceof CloseRunWait close) {
+                closeRunWait(next, runId, close.status(), close.closedAt());
+            } else if (write instanceof AppendApproval append) {
+                appendApproval(next, runId, append.approval());
+            } else if (write instanceof DecideApproval decide) {
+                decideApproval(next, runId, decide);
+            } else if (write instanceof AppendRunAttempt append) {
+                appendRunAttempt(next, runId, append.attempt());
             }
         }
         return true;
@@ -573,6 +785,718 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         }
     }
 
+    private void openRunWait(State next, RunId runId, RunWaitRecord wait) {
+        if (!wait.runId().equals(runId)) {
+            throw new IllegalArgumentException("等待记录不属于本次提交的运行");
+        }
+        WaitRow existing = next.waits.get(runId);
+        if (existing != null && existing.record().closedAt() == null) {
+            throw new IllegalArgumentException("运行已经有未关闭的等待：" + runId);
+        }
+        Map<String, SignalRow> inbox = next.signals.computeIfAbsent(runId,
+                ignored -> new LinkedHashMap<>(MAP_CAPACITY));
+        Instant earliest = null;
+        for (String key : wait.signalKeys()) {
+            SignalRow signal = inbox.get(key);
+            if (signal != null && signal.consumedAt() == null) {
+                inbox.put(key, new SignalRow(key, signal.deliveredAt(), wait.createdAt()));
+                if (earliest == null || signal.deliveredAt().isBefore(earliest)) {
+                    earliest = signal.deliveredAt();
+                }
+            }
+        }
+        String status = earliest == null ? wait.status() : SIGNALED_STATUS;
+        Instant wakeAt = earliest == null ? wait.deadline() : earlier(wait.deadline(), earliest);
+        RunWaitRecord stored = new RunWaitRecord(wait.runId(), wait.signalKeys(), wait.deadline(),
+                wait.checkpoint(), wait.reason(), status, wait.createdAt(), null);
+        next.waits.put(runId, new WaitRow(stored, wakeAt));
+    }
+
+    private void closeRunWait(State next, RunId runId, String status, Instant closedAt) {
+        WaitRow current = next.waits.get(runId);
+        if (current == null) {
+            throw new IllegalArgumentException("运行没有等待记录：" + runId);
+        }
+        consumePendingSignals(next, runId, closedAt);
+        if (current.record().closedAt() != null) {
+            return;
+        }
+        RunWaitRecord record = current.record();
+        RunWaitRecord closed = new RunWaitRecord(record.runId(), record.signalKeys(), record.deadline(),
+                record.checkpoint(), record.reason(), status, record.createdAt(), closedAt);
+        next.waits.put(runId, new WaitRow(closed, null));
+    }
+
+    /**
+     * 把还没消费的提前信号标记为已消费，避免它们唤醒下一次等待。
+     *
+     * @param next  提交的副本
+     * @param runId 运行标识
+     * @param at    消费时间
+     */
+    private static void consumePendingSignals(State next, RunId runId, Instant at) {
+        Map<String, SignalRow> inbox = next.signals.get(runId);
+        if (inbox == null) {
+            return;
+        }
+        for (Map.Entry<String, SignalRow> entry : inbox.entrySet()) {
+            SignalRow row = entry.getValue();
+            if (row.consumedAt() == null) {
+                entry.setValue(new SignalRow(row.key(), row.deliveredAt(), at));
+            }
+        }
+    }
+
+    /**
+     * 取两个时间里较早的一个，其中一个为空时取另一个。
+     *
+     * @param first  第一个时间，可空
+     * @param second 第二个时间，可空
+     * @return 较早的时间，两个都为空时为空
+     */
+    private static Instant earlier(Instant first, Instant second) {
+        if (first == null) {
+            return second;
+        }
+        if (second == null) {
+            return first;
+        }
+        return first.isBefore(second) ? first : second;
+    }
+
+    private void appendApproval(State next, RunId runId, ApprovalRecord approval) {
+        if (!approval.runId().equals(runId)) {
+            throw new IllegalArgumentException("审批记录不属于本次提交的运行");
+        }
+        ApprovalKey key = new ApprovalKey(runId, approval.callId());
+        if (next.approvals.putIfAbsent(key, approval) != null) {
+            throw new IllegalArgumentException("审批已经存在：" + approval.callId());
+        }
+    }
+
+    private void decideApproval(State next, RunId runId, DecideApproval decide) {
+        ApprovalKey key = new ApprovalKey(runId, decide.callId());
+        ApprovalRecord current = next.approvals.get(key);
+        if (current == null) {
+            throw new IllegalArgumentException("审批记录不存在：" + decide.callId());
+        }
+        if (!PENDING_STATUS.equals(current.status())) {
+            throw new IllegalArgumentException("审批已经决定：" + decide.callId());
+        }
+        ApprovalRecord decided = new ApprovalRecord(current.runId(), current.callId(), current.toolName(),
+                current.parameters(), current.suggestion(), current.riskLevel(), decide.status(), decide.approverRef(),
+                decide.decidedAt(), decide.reason(), current.deadline(), current.scopeRef(), current.createdAt());
+        next.approvals.put(key, decided);
+    }
+
+    private void appendRunAttempt(State next, RunId runId, RunAttemptRecord attempt) {
+        if (!attempt.runId().equals(runId)) {
+            throw new IllegalArgumentException("尝试记录不属于本次提交的运行");
+        }
+        AttemptKey key = new AttemptKey(runId, attempt.attemptNo());
+        if (next.attempts.putIfAbsent(key, attempt) != null) {
+            throw new IllegalArgumentException("尝试序号已经存在：" + attempt.attemptNo());
+        }
+    }
+
+    /**
+     * 创建一个任务并绑定会话。接口说明见执行存储端口。
+     */
+    @Override
+    public TaskRecord createTask(SessionId sessionId, String agentKey, String callerRef, String scopeRef,
+            String goal, String acceptance, Instant createdAt) {
+        Objects.requireNonNull(sessionId, "会话标识不能为空");
+        synchronized (lock) {
+            if (!state.sessions.containsKey(sessionId)) {
+                throw new IllegalArgumentException("会话不存在：" + sessionId);
+            }
+            if (state.tasksBySession.containsKey(sessionId)) {
+                throw new IllegalArgumentException("会话已经绑定任务：" + sessionId);
+            }
+            String taskId = Long.toString(nextTaskId++);
+            TaskRecord record = new TaskRecord(taskId, sessionId, agentKey, callerRef, scopeRef, goal, acceptance,
+                    createdAt, null);
+            state.tasks.put(taskId, record);
+            state.tasksBySession.put(sessionId, taskId);
+            return record;
+        }
+    }
+
+    /**
+     * 按标识读任务。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<TaskRecord> task(String taskId) {
+        synchronized (lock) {
+            return Optional.ofNullable(state.tasks.get(taskId));
+        }
+    }
+
+    /**
+     * 按会话读任务。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<TaskRecord> taskBySession(SessionId sessionId) {
+        synchronized (lock) {
+            String taskId = state.tasksBySession.get(sessionId);
+            return taskId == null ? Optional.empty() : Optional.ofNullable(state.tasks.get(taskId));
+        }
+    }
+
+    /**
+     * 按作用域列出任务。接口说明见执行存储端口。
+     */
+    @Override
+    public List<TaskRecord> tasks(String scopeRef, int limit) {
+        if (scopeRef == null || scopeRef.isBlank()) {
+            throw new IllegalArgumentException("任务查询必须带作用域引用");
+        }
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<TaskRecord> matched = new ArrayList<>();
+            for (TaskRecord task : state.tasks.values()) {
+                if (scopeRef.equals(task.scopeRef())) {
+                    matched.add(task);
+                }
+            }
+            matched.sort(Comparator.comparing(TaskRecord::createdAt).thenComparing(TaskRecord::taskId));
+            return matched.size() <= limit ? List.copyOf(matched) : List.copyOf(matched.subList(0, limit));
+        }
+    }
+
+    /**
+     * 关闭任务。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean closeTask(String taskId, Instant closedAt) {
+        Objects.requireNonNull(closedAt, "关闭时间不能为空");
+        synchronized (lock) {
+            TaskRecord current = state.tasks.get(taskId);
+            if (current == null || current.closedAt() != null) {
+                return false;
+            }
+            TaskRecord closed = new TaskRecord(current.taskId(), current.sessionId(), current.agentKey(),
+                    current.callerRef(), current.scopeRef(), current.goal(), current.acceptance(),
+                    current.createdAt(), closedAt);
+            state.tasks.put(taskId, closed);
+            return true;
+        }
+    }
+
+    /**
+     * 按运行读等待记录。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunWaitRecord> runWait(RunId runId) {
+        synchronized (lock) {
+            WaitRow row = state.waits.get(runId);
+            return row == null ? Optional.empty() : Optional.of(row.record());
+        }
+    }
+
+    /**
+     * 取已经到期的等待记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunWaitRecord> dueRunWaits(Instant now, int limit) {
+        Objects.requireNonNull(now, "当前时间不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<WaitRow> due = new ArrayList<>();
+            for (WaitRow row : state.waits.values()) {
+                boolean reached = row.record().closedAt() == null && row.wakeAt() != null
+                        && !row.wakeAt().isAfter(now);
+                if (reached) {
+                    due.add(row);
+                }
+            }
+            due.sort(Comparator.comparing(row -> row.record().deadline(),
+                    Comparator.nullsLast(Comparator.naturalOrder())));
+            List<RunWaitRecord> records = new ArrayList<>(Math.min(due.size(), limit));
+            for (WaitRow row : due) {
+                if (records.size() >= limit) {
+                    break;
+                }
+                records.add(row.record());
+            }
+            return records;
+        }
+    }
+
+    /**
+     * 投递一个信号。接口说明见执行存储端口。
+     */
+    @Override
+    public SignalDelivery deliverSignal(RunId runId, String signalKey, Instant at) {
+        Objects.requireNonNull(signalKey, "信号键不能为空");
+        Objects.requireNonNull(at, "投递时间不能为空");
+        if (signalKey.isBlank()) {
+            throw new IllegalArgumentException("信号键不能为空白");
+        }
+        synchronized (lock) {
+            RunRecord run = state.runs.get(runId);
+            if (run == null) {
+                return SignalDelivery.NOT_FOUND;
+            }
+            WaitRow row = state.waits.get(runId);
+            Map<String, SignalRow> inbox = state.signals.get(runId);
+            if (row == null) {
+                if (run.status().terminal()) {
+                    return SignalDelivery.CLOSED;
+                }
+                return storeEarlySignal(runId, signalKey, at);
+            }
+            RunWaitRecord record = row.record();
+            if (record.closedAt() != null) {
+                return SignalDelivery.CLOSED;
+            }
+            if (inbox != null && inbox.containsKey(signalKey)) {
+                return SignalDelivery.DUPLICATE;
+            }
+            if (!record.signalKeys().contains(signalKey)) {
+                return SignalDelivery.INVALID;
+            }
+            if (SIGNALED_STATUS.equals(record.status())) {
+                return SignalDelivery.DUPLICATE;
+            }
+            state.signals.computeIfAbsent(runId, ignored -> new LinkedHashMap<>(MAP_CAPACITY))
+                    .put(signalKey, new SignalRow(signalKey, at, at));
+            RunWaitRecord signaled = new RunWaitRecord(record.runId(), record.signalKeys(), record.deadline(),
+                    record.checkpoint(), record.reason(), SIGNALED_STATUS, record.createdAt(), null);
+            state.waits.put(runId, new WaitRow(signaled, earlier(row.wakeAt(), at)));
+            return SignalDelivery.DELIVERED;
+        }
+    }
+
+    /**
+     * 保存一个提前到达的信号；同一个键已经存在时报告重复。
+     *
+     * @param runId     运行标识
+     * @param signalKey 信号键
+     * @param at        投递时间
+     * @return 投递结论
+     */
+    private SignalDelivery storeEarlySignal(RunId runId, String signalKey, Instant at) {
+        Map<String, SignalRow> inbox = state.signals.computeIfAbsent(runId,
+                ignored -> new LinkedHashMap<>(MAP_CAPACITY));
+        if (inbox.containsKey(signalKey)) {
+            return SignalDelivery.DUPLICATE;
+        }
+        inbox.put(signalKey, new SignalRow(signalKey, at, null));
+        return SignalDelivery.DELIVERED;
+    }
+
+    /**
+     * 关闭等待。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean closeRunWait(RunId runId, String status, Instant closedAt) {
+        Objects.requireNonNull(status, "等待状态不能为空");
+        Objects.requireNonNull(closedAt, "关闭时间不能为空");
+        synchronized (lock) {
+            WaitRow row = state.waits.get(runId);
+            if (row == null || row.record().closedAt() != null) {
+                return false;
+            }
+            State next = state.copy();
+            closeRunWait(next, runId, status, closedAt);
+            state = next;
+            return true;
+        }
+    }
+
+    /**
+     * 取消一个挂起中的运行。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean cancelWaiting(RunId runId, Instant finishedAt) {
+        Objects.requireNonNull(finishedAt, "结束时间不能为空");
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status() != RunStatus.WAITING
+                    || !state.cancelRequests.containsKey(runId)) {
+                return false;
+            }
+            SessionRow session = state.sessions.get(current.sessionId());
+            boolean held = session != null && runId.equals(session.activeRun())
+                    && session.leaseActiveAt(clock.now());
+            if (held) {
+                return false;
+            }
+            State next = state.copy();
+            RunRecord cancelled = new RunRecord(current.runId(), current.sessionId(), RunStatus.CANCELLED,
+                    current.callerRef(), current.requestId(), current.configHash(), current.input(),
+                    FinishCause.CANCELLED, current.turnCount(), current.interruptions(), current.usage(),
+                    current.createdAt(), finishedAt, current.scopeRef(), current.resumeFromRunId(),
+                    current.resumeSeq());
+            next.runs.put(runId, cancelled);
+            if (next.waits.get(runId) != null) {
+                closeRunWait(next, runId, "CANCELLED", finishedAt);
+            }
+            state = next;
+            return true;
+        }
+    }
+
+    /**
+     * 读一个运行的全部审批记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ApprovalRecord> approvals(RunId runId) {
+        synchronized (lock) {
+            return state.approvals.values().stream()
+                    .filter(approval -> approval.runId().equals(runId))
+                    .toList();
+        }
+    }
+
+    /**
+     * 按作用域列出待确认的审批。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ApprovalRecord> pendingApprovals(String scopeRef, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<ApprovalRecord> pending = new ArrayList<>();
+            for (ApprovalRecord approval : state.approvals.values()) {
+                if (PENDING_STATUS.equals(approval.status()) && scopeRef.equals(approval.scopeRef())) {
+                    pending.add(approval);
+                }
+            }
+            pending.sort(APPROVAL_ORDER);
+            return pending.size() <= limit ? pending : new ArrayList<>(pending.subList(0, limit));
+        }
+    }
+
+    /**
+     * 按作用域、状态与创建时间列出审批。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to,
+            int limit) {
+        return queryApprovals(scopeRef, status, from, to, null, null, null, limit);
+    }
+
+    /**
+     * 按作用域、状态与创建时间列出审批，并从游标之后继续。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to,
+            Instant afterCreatedAt, RunId afterRunId, String afterCallId, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        requireCursorParts(afterCreatedAt, afterRunId, afterCallId);
+        synchronized (lock) {
+            List<ApprovalRecord> matches = new ArrayList<>();
+            for (ApprovalRecord approval : state.approvals.values()) {
+                boolean sameScope = scopeRef.equals(approval.scopeRef());
+                boolean sameStatus = status == null || status.code().equals(approval.status());
+                boolean afterFrom = from == null || !approval.createdAt().isBefore(from);
+                boolean beforeTo = to == null || !approval.createdAt().isAfter(to);
+                boolean afterCursor = afterCreatedAt == null
+                        || compareApproval(approval, afterCreatedAt, afterRunId, afterCallId) > 0;
+                if (sameScope && sameStatus && afterFrom && beforeTo && afterCursor) {
+                    matches.add(approval);
+                }
+            }
+            matches.sort(APPROVAL_ORDER);
+            return matches.size() <= limit ? matches : new ArrayList<>(matches.subList(0, limit));
+        }
+    }
+
+    /**
+     * 记录一次审批决定，只更新审批行。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean recordApprovalDecision(RunId runId, String callId, ApprovalStatus status, String approverRef,
+            String reason, Instant decidedAt) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(callId, "调用标识不能为空");
+        Objects.requireNonNull(status, "审批状态不能为空");
+        Objects.requireNonNull(approverRef, "审批人标识不能为空");
+        Objects.requireNonNull(decidedAt, "决定时间不能为空");
+        if (!status.decided()) {
+            throw new IllegalArgumentException("决定后的审批状态不能是待确认");
+        }
+        synchronized (lock) {
+            ApprovalKey key = new ApprovalKey(runId, callId);
+            ApprovalRecord current = state.approvals.get(key);
+            if (current == null || !PENDING_STATUS.equals(current.status())) {
+                return false;
+            }
+            String decisionReason = reason == null ? "" : reason;
+            ApprovalRecord decided = new ApprovalRecord(current.runId(), current.callId(), current.toolName(),
+                    current.parameters(), current.suggestion(), current.riskLevel(), status.code(), approverRef,
+                    decidedAt, decisionReason, current.deadline(), current.scopeRef(), current.createdAt());
+            state.approvals.put(key, decided);
+            return true;
+        }
+    }
+
+    /**
+     * 按原运行取它的后继运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> successorOf(RunId runId) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        synchronized (lock) {
+            return state.runs.values().stream()
+                    .filter(run -> runId.equals(run.resumeFromRunId()))
+                    .findFirst();
+        }
+    }
+
+    /**
+     * 读一个原运行的全部对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ReconciliationRecord> reconciliations(RunId runId) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        synchronized (lock) {
+            return state.reconciliations.values().stream()
+                    .filter(record -> record.runId().equals(runId))
+                    .sorted(Comparator.comparing(ReconciliationRecord::decidedAt))
+                    .toList();
+        }
+    }
+
+    /**
+     * 按运行与调用读一条对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<ReconciliationRecord> reconciliation(RunId runId, String callId) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(callId, "调用标识不能为空");
+        synchronized (lock) {
+            return Optional.ofNullable(state.reconciliations.get(new ReconciliationKey(runId, callId)));
+        }
+    }
+
+    /**
+     * 按作用域与受理时间列出待对账运行。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, int limit) {
+        return pendingReconciliations(scopeRef, from, to, null, null, limit);
+    }
+
+    /**
+     * 按作用域与受理时间列出待对账运行，并从游标之后继续。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, Instant afterCreatedAt,
+            RunId afterRunId, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        requireRunCursorParts(afterCreatedAt, afterRunId);
+        synchronized (lock) {
+            List<RunRecord> pending = new ArrayList<>();
+            for (RunRecord run : state.runs.values()) {
+                boolean required = run.status() == RunStatus.FAILED
+                        && run.finishCause() == FinishCause.RECONCILIATION_REQUIRED;
+                boolean sameScope = scopeRef.equals(run.scopeRef());
+                boolean afterFrom = from == null || !run.createdAt().isBefore(from);
+                boolean beforeTo = to == null || !run.createdAt().isAfter(to);
+                boolean afterCursor = afterCreatedAt == null
+                        || compareRun(run, afterCreatedAt, afterRunId) > 0;
+                if (required && sameScope && afterFrom && beforeTo && afterCursor
+                        && reconciliationsOf(run.runId()).isEmpty()) {
+                    pending.add(run);
+                }
+            }
+            pending.sort(RUN_ORDER);
+            return pending.size() <= limit ? pending : new ArrayList<>(pending.subList(0, limit));
+        }
+    }
+
+    /**
+     * 按作用域、裁决与决定时间列出已裁决的对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ReconciliationRecord> queryReconciliations(String scopeRef, ReconciliationDecision decision,
+            Instant from, Instant to, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<ReconciliationRecord> matches = new ArrayList<>();
+            for (ReconciliationRecord record : state.reconciliations.values()) {
+                boolean sameScope = scopeRef.equals(record.scopeRef());
+                boolean sameDecision = decision == null || decision == record.decision();
+                boolean afterFrom = from == null || !record.decidedAt().isBefore(from);
+                boolean beforeTo = to == null || !record.decidedAt().isAfter(to);
+                if (sameScope && sameDecision && afterFrom && beforeTo) {
+                    matches.add(record);
+                }
+            }
+            matches.sort(Comparator.comparing(ReconciliationRecord::decidedAt));
+            return matches.size() <= limit ? matches : new ArrayList<>(matches.subList(0, limit));
+        }
+    }
+
+    /**
+     * 记录一次对账裁决。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean recordReconciliationDecision(ReconciliationRecord record) {
+        Objects.requireNonNull(record, "对账记录不能为空");
+        synchronized (lock) {
+            ReconciliationKey key = new ReconciliationKey(record.runId(), record.callId());
+            if (state.reconciliations.containsKey(key)) {
+                return false;
+            }
+            state.reconciliations.put(key, record);
+            return true;
+        }
+    }
+
+    /**
+     * 一个原运行现有的对账记录，不要求调用方已经持锁。
+     *
+     * @param runId 原运行标识
+     * @return 对账记录，没有时为空列表
+     */
+    private List<ReconciliationRecord> reconciliationsOf(RunId runId) {
+        return state.reconciliations.values().stream()
+                .filter(record -> record.runId().equals(runId))
+                .toList();
+    }
+
+    /**
+     * 追加一条运行尝试记录。接口说明见执行存储端口。
+     */
+    @Override
+    public void appendRunAttempt(RunAttemptRecord attempt) {
+        Objects.requireNonNull(attempt, "运行尝试记录不能为空");
+        synchronized (lock) {
+            appendRunAttempt(state, attempt.runId(), attempt);
+        }
+    }
+
+    /**
+     * 读一个运行的全部模型尝试。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunAttemptRecord> runAttempts(RunId runId) {
+        synchronized (lock) {
+            return state.attempts.values().stream()
+                    .filter(attempt -> attempt.runId().equals(runId))
+                    .sorted(Comparator.comparingInt(RunAttemptRecord::attemptNo))
+                    .toList();
+        }
+    }
+
+    /**
+     * 删除开始时间早于截止时刻的尝试记录。接口说明见执行存储端口。
+     */
+    @Override
+    public int deleteRunAttemptsBefore(Instant cutoff, int limit) {
+        Objects.requireNonNull(cutoff, "截止时刻不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("单次清理上限必须是正数");
+        }
+        synchronized (lock) {
+            List<AttemptKey> expired = state.attempts.entrySet().stream()
+                    .filter(entry -> entry.getValue().startedAt().isBefore(cutoff))
+                    .map(Map.Entry::getKey)
+                    .limit(limit)
+                    .toList();
+            expired.forEach(state.attempts::remove);
+            return expired.size();
+        }
+    }
+
+    /**
+     * 读一个作用域在某个周期的配额用量。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<QuotaUsage> quotaUsage(String scopeRef, Instant periodStart) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        synchronized (lock) {
+            return Optional.ofNullable(state.quotas.get(new QuotaKey(scopeRef, periodStart)));
+        }
+    }
+
+    /**
+     * 原子累加配额用量。接口说明见执行存储端口。
+     */
+    @Override
+    public QuotaUsage addQuotaUsage(String scopeRef, String callerRef, Instant periodStart, int runs, long tokens,
+            Instant updatedAt) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(callerRef, "调用者标识不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        Objects.requireNonNull(updatedAt, "更新时间不能为空");
+        synchronized (lock) {
+            QuotaKey key = new QuotaKey(scopeRef, periodStart);
+            QuotaUsage current = state.quotas.get(key);
+            int usedRuns = current == null ? runs : current.runs() + runs;
+            long usedTokens = current == null ? tokens : current.tokens() + tokens;
+            QuotaUsage updated = new QuotaUsage(scopeRef, callerRef, periodStart, usedRuns, usedTokens, updatedAt);
+            state.quotas.put(key, updated);
+            return updated;
+        }
+    }
+
+    /**
+     * 保存一个大对象。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean saveBlob(BlobRecord blob) {
+        Objects.requireNonNull(blob, "大对象记录不能为空");
+        synchronized (lock) {
+            return state.blobs.putIfAbsent(blob.sha256(), blob) == null;
+        }
+    }
+
+    /**
+     * 按内容哈希读大对象。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<BlobRecord> blob(String sha256) {
+        synchronized (lock) {
+            return Optional.ofNullable(state.blobs.get(sha256));
+        }
+    }
+
+    /**
+     * 按内容哈希删除大对象。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean deleteBlob(String sha256) {
+        synchronized (lock) {
+            return state.blobs.remove(sha256) != null;
+        }
+    }
+
+    /**
+     * 读一个运行里属于某个编排节点或阶段的条目。接口说明见执行存储端口。
+     */
+    @Override
+    public List<Entry> entriesByNode(RunId runId, String nodeId) {
+        Objects.requireNonNull(nodeId, "节点标识不能为空");
+        synchronized (lock) {
+            return state.entries.values().stream()
+                    .flatMap(List::stream)
+                    .filter(entry -> entry.runId().equals(runId) && nodeId.equals(entry.nodeId()))
+                    .sorted(Comparator.comparingLong(Entry::seq))
+                    .toList();
+        }
+    }
+
     /**
      * 按标识读会话。接口说明见执行存储端口。
      */
@@ -591,6 +1515,28 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     public Optional<RunRecord> run(RunId runId) {
         synchronized (lock) {
             return Optional.ofNullable(state.runs.get(runId));
+        }
+    }
+
+    /**
+     * 按会话列出运行。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> runsBySession(SessionId sessionId, int limit) {
+        Objects.requireNonNull(sessionId, "会话标识不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<RunRecord> matched = new ArrayList<>();
+            for (RunRecord run : state.runs.values()) {
+                if (run.sessionId().equals(sessionId)) {
+                    matched.add(run);
+                }
+            }
+            matched.sort(Comparator.comparing(RunRecord::createdAt).reversed()
+                    .thenComparing(run -> run.runId().value(), Comparator.reverseOrder()));
+            return matched.size() <= limit ? List.copyOf(matched) : List.copyOf(matched.subList(0, limit));
         }
     }
 
@@ -661,9 +1607,47 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), RunStatus.CANCELLED,
                     current.callerRef(), current.requestId(), current.configHash(), current.input(),
                     FinishCause.CANCELLED, current.turnCount(), current.interruptions(), current.usage(),
-                    current.createdAt(), finishedAt));
+                    current.createdAt(), finishedAt, current.scopeRef()));
             return true;
         }
+    }
+
+    /**
+     * 丢弃一次刚受理、还没有条目也没有持有者的排队运行，并删除它的幂等映射。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean discardQueued(RunId runId) {
+        synchronized (lock) {
+            if (discardFails) {
+                return false;
+            }
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status() != RunStatus.QUEUED) {
+                return false;
+            }
+            SessionRow row = state.sessions.get(current.sessionId());
+            if (row != null && runId.equals(row.activeRun()) && row.leaseActiveAt(clock.now())) {
+                return false;
+            }
+            List<Entry> stream = state.entries.get(current.sessionId());
+            if (stream != null && stream.stream().anyMatch(entry -> entry.runId().equals(runId))) {
+                return false;
+            }
+            state.runs.remove(runId);
+            state.idempotency.entrySet().removeIf(entry -> entry.getValue().equals(runId));
+            state.progress.remove(runId);
+            state.cancelRequests.remove(runId);
+            return true;
+        }
+    }
+
+    /**
+     * 让后续的丢弃请求返回失败，用来验证受理方改用取消兜底。只用于测试。
+     *
+     * @param fail 为 true 时丢弃总是返回 false
+     */
+    public void failDiscard(boolean fail) {
+        this.discardFails = fail;
     }
 
     /**

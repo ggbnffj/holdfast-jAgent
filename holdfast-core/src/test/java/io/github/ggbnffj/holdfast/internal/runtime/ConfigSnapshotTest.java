@@ -78,6 +78,7 @@ class ConfigSnapshotTest {
         assertThat(snapshot.maxWallClock()).isEqualTo(WALL_CLOCK);
         assertThat(snapshot.defaultBusyPolicy()).isEqualTo("FOLLOW_UP");
         assertThat(snapshot.noProgressTurns()).isEqualTo(AgentDefinition.DEFAULT_NO_PROGRESS_TURNS);
+        assertThat(snapshot.parallelism()).isEqualTo(AgentDefinition.DEFAULT_PARALLELISM);
         assertThat(snapshot.toolSchemaHashes()).containsOnlyKeys("echo");
         for (ToolSpec spec : kernel.toolSpecs(definition)) {
             assertThat(snapshot.toolSchemaHashes().get(spec.name())).isEqualTo(sha256(spec.parametersJson()));

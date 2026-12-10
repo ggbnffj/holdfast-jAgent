@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
  * @author liushuo
  * @date 2026/12/05
  */
-final class BlockingModelCall {
+public final class BlockingModelCall {
 
     /** 模型调用的日志记录器，记录没有归到错误类别的异常。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(BlockingModelCall.class);
@@ -83,12 +83,13 @@ final class BlockingModelCall {
      * @return 回复，或带错误类别的失败
      * @throws IllegalStateException 等待期间线程被中断
      */
-    static TurnResult call(ModelPort model, ModelRequest request, ModelStreamObserver observer) {
+    public static TurnResult call(ModelPort model, ModelRequest request, ModelStreamObserver observer) {
+        long startNanos = observer.nanoTime();
         if (observer.cancelled()) {
-            return new TurnResult.Cancelled();
+            return report(observer, new TurnResult.Cancelled(), Usage.NONE, startNanos, 0L,
+                    ModelCallStatus.CANCELLED, null);
         }
         ModelCallLimits limits = observer.limits();
-        long startNanos = observer.nanoTime();
         long firstChunkNanos = 0L;
         long lastChunkNanos = startNanos;
         BlockingQueue<Object> signals = new LinkedBlockingQueue<>();

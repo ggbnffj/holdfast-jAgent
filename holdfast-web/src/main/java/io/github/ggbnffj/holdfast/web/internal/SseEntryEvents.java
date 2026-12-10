@@ -45,8 +45,8 @@ final class SseEntryEvents {
         if (payload instanceof EntryPayload.RunStarted) {
             return new AgentEvent.RunStarted(entry.sessionId(), entry.seq(), entry.runId());
         }
-        if (payload instanceof EntryPayload.RunResumed) {
-            return new AgentEvent.RunResuming(entry.sessionId(), entry.seq(), entry.runId());
+        if (payload instanceof EntryPayload.RunResumed resumed) {
+            return new AgentEvent.RunResuming(entry.sessionId(), entry.seq(), entry.runId(), resumed.cause());
         }
         if (payload instanceof EntryPayload.AssistantMessage message) {
             return new AgentEvent.MessageCompleted(entry.sessionId(), entry.seq(), entry.runId(), message.text());
@@ -59,6 +59,14 @@ final class SseEntryEvents {
             String toolName = toolNames.getOrDefault(result.callId(), "");
             return new AgentEvent.ToolCompleted(entry.sessionId(), entry.seq(), entry.runId(), result.callId(),
                     toolName, result.status());
+        }
+        if (payload instanceof EntryPayload.ApprovalRequested requested) {
+            return new AgentEvent.ApprovalRequested(entry.sessionId(), entry.seq(), entry.runId(),
+                    requested.callId(), requested.toolName(), requested.riskLevel(), requested.deadline());
+        }
+        if (payload instanceof EntryPayload.ApprovalDecided decided) {
+            return new AgentEvent.ApprovalDecided(entry.sessionId(), entry.seq(), entry.runId(), decided.callId(),
+                    decided.status(), decided.approverRef(), decided.reason(), decided.decidedAt());
         }
         if (payload instanceof EntryPayload.RunFinished finished) {
             return finished(entry, finished, assistantText);

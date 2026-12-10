@@ -1,17 +1,23 @@
 package io.github.ggbnffj.holdfast.testing;
 
+import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
+import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
+import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -84,6 +90,9 @@ public final class SimpleJsonCodec implements JsonCodec {
         if (value instanceof Boolean || value instanceof Number) {
             return String.valueOf(value);
         }
+        if (value instanceof Instant instant) {
+            return quote(instant.toString());
+        }
         if (value instanceof Map<?, ?> map) {
             List<String> fields = new ArrayList<>(map.size());
             for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -133,7 +142,9 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (type == EntryPayload.RunStarted.class) {
             decoded = new EntryPayload.RunStarted(new ConfigSnapshotHash(text(object, "configHash")));
         } else if (type == EntryPayload.RunResumed.class) {
-            decoded = new EntryPayload.RunResumed();
+            String cause = object.get("cause") instanceof String value ? value : "";
+            decoded = new EntryPayload.RunResumed(cause.isEmpty()
+                    ? ResumeCause.TAKEOVER : ResumeCause.valueOf(cause));
         } else if (type == EntryPayload.UserMessage.class) {
             decoded = new EntryPayload.UserMessage(text(object, "text"),
                     Boolean.TRUE.equals(object.get("interjection")));
@@ -143,9 +154,10 @@ public final class SimpleJsonCodec implements JsonCodec {
             decoded = new EntryPayload.ToolCallRequest(text(object, "callId"), text(object, "toolName"),
                     text(object, "arguments"), RiskLevel.valueOf(text(object, "riskLevel")));
         } else if (type == EntryPayload.ToolResult.class) {
+            int sourceIndex = object.containsKey("sourceIndex") ? number(object, "sourceIndex") : -1;
             decoded = new EntryPayload.ToolResult(text(object, "callId"),
                     ToolStatus.valueOf(text(object, "status")), text(object, "content"),
-                    bool(object, "truncated"));
+                    bool(object, "truncated"), sourceIndex);
         } else if (type == EntryPayload.RunFinished.class) {
             RunStatus status = RunStatus.valueOf(text(object, "status"));
             FinishCause cause = FinishCause.valueOf(text(object, "cause"));
@@ -153,6 +165,43 @@ public final class SimpleJsonCodec implements JsonCodec {
         } else if (type == EntryPayload.SummaryCompaction.class) {
             decoded = new EntryPayload.SummaryCompaction(text(object, "text"), number(object, "firstRetainedSeq"),
                     number(object, "sizeBefore"), usage(object));
+        } else if (type == EntryPayload.ApprovalRequested.class) {
+            decoded = new EntryPayload.ApprovalRequested(text(object, "callId"), text(object, "toolName"),
+                    text(object, "parameters"), RiskLevel.valueOf(text(object, "riskLevel")),
+                    optionalText(object, "suggestion"), optionalText(object, "scopeRef"),
+                    optionalInstant(object, "deadline"));
+        } else if (type == EntryPayload.ApprovalDecided.class) {
+            decoded = new EntryPayload.ApprovalDecided(text(object, "callId"),
+                    ApprovalStatus.valueOf(text(object, "status")), text(object, "approverRef"),
+                    optionalText(object, "reason"), optionalInstant(object, "decidedAt"));
+        } else if (type == EntryPayload.ReconciliationDecided.class) {
+            decoded = new EntryPayload.ReconciliationDecided(text(object, "callId"),
+                    ReconciliationDecision.valueOf(text(object, "decision")), text(object, "decidedBy"),
+                    optionalText(object, "reason"), optionalInstant(object, "decidedAt"),
+                    new RunId(text(object, "originalRunId")));
+        } else if (type == EntryPayload.StageStarted.class) {
+            decoded = new EntryPayload.StageStarted(text(object, "stage"), usageAt(object, "usageAtStart"),
+                    optionalInstant(object, "startedAt"));
+        } else if (type == EntryPayload.StageFinished.class) {
+            decoded = new EntryPayload.StageFinished(text(object, "stage"), text(object, "transition"),
+                    text(object, "reason"), usage(object), optionalInstant(object, "finishedAt"),
+                    optionalText(object, "nextStage"));
+        } else if (type == EntryPayload.NodeStarted.class) {
+            decoded = new EntryPayload.NodeStarted(text(object, "nodeId"),
+                    optionalStringMap(object.get("inputs")), optionalInstant(object, "startedAt"));
+        } else if (type == EntryPayload.NodeFinished.class) {
+            decoded = new EntryPayload.NodeFinished(text(object, "nodeId"),
+                    ToolStatus.valueOf(text(object, "status")), text(object, "outputKey"),
+                    text(object, "outputRef"), optionalText(object, "output"), usage(object),
+                    optionalText(object, "error"), optionalInstant(object, "finishedAt"));
+        } else if (type == EntryPayload.RouteDecided.class) {
+            decoded = new EntryPayload.RouteDecided(text(object, "agentKey"), optionalText(object, "configVersion"),
+                    optionalText(object, "variant"), optionalText(object, "reason"));
+        } else if (type == EntryPayload.SkillLoaded.class) {
+            decoded = new EntryPayload.SkillLoaded(text(object, "name"), text(object, "body"),
+                    text(object, "hash"));
+        } else if (type == EntryPayload.SkillUnloaded.class) {
+            decoded = new EntryPayload.SkillUnloaded(text(object, "name"), text(object, "reason"));
         } else if (type == ConfigSnapshot.class) {
             decoded = configSnapshot(object);
         } else if (type == Usage.class) {
@@ -177,8 +226,8 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add(field("agentKey", created.agentKey()));
         } else if (payload instanceof EntryPayload.RunStarted started) {
             fields.add(field("configHash", started.configHash().value()));
-        } else if (payload instanceof EntryPayload.RunResumed) {
-            return "{}";
+        } else if (payload instanceof EntryPayload.RunResumed resumed) {
+            fields.add(field("cause", resumed.cause().name()));
         } else if (payload instanceof EntryPayload.UserMessage message) {
             fields.add(field("text", message.text()));
             fields.add("\"interjection\":" + message.interjection());
@@ -196,6 +245,7 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add(field("status", result.status().name()));
             fields.add(field("content", result.content()));
             fields.add("\"truncated\":" + result.truncated());
+            fields.add("\"sourceIndex\":" + result.sourceIndex());
         } else if (payload instanceof EntryPayload.RunFinished finished) {
             fields.add(field("status", finished.status().name()));
             fields.add(field("cause", finished.cause().name()));
@@ -205,6 +255,63 @@ public final class SimpleJsonCodec implements JsonCodec {
             fields.add("\"firstRetainedSeq\":" + summary.firstRetainedSeq());
             fields.add("\"sizeBefore\":" + summary.sizeBefore());
             fields.add("\"usage\":" + encodeUsage(summary.usage()));
+        } else if (payload instanceof EntryPayload.ApprovalRequested requested) {
+            fields.add(field("callId", requested.callId()));
+            fields.add(field("toolName", requested.toolName()));
+            fields.add(field("parameters", requested.parameters()));
+            fields.add(field("riskLevel", requested.riskLevel().name()));
+            fields.add(optionalField("suggestion", requested.suggestion()));
+            fields.add(optionalField("scopeRef", requested.scopeRef()));
+            fields.add(optionalField("deadline", requested.deadline()));
+        } else if (payload instanceof EntryPayload.ApprovalDecided decided) {
+            fields.add(field("callId", decided.callId()));
+            fields.add(field("status", decided.status().name()));
+            fields.add(field("approverRef", decided.approverRef()));
+            fields.add(field("reason", decided.reason()));
+            fields.add(field("decidedAt", decided.decidedAt()));
+        } else if (payload instanceof EntryPayload.ReconciliationDecided decided) {
+            fields.add(field("callId", decided.callId()));
+            fields.add(field("decision", decided.decision().name()));
+            fields.add(field("decidedBy", decided.decidedBy()));
+            fields.add(field("reason", decided.reason()));
+            fields.add(field("decidedAt", decided.decidedAt()));
+            fields.add(field("originalRunId", decided.originalRunId().value()));
+        } else if (payload instanceof EntryPayload.StageStarted started) {
+            fields.add(field("stage", started.stage()));
+            fields.add("\"usageAtStart\":" + encodeUsage(started.usageAtStart()));
+            fields.add(field("startedAt", started.startedAt()));
+        } else if (payload instanceof EntryPayload.StageFinished finished) {
+            fields.add(field("stage", finished.stage()));
+            fields.add(field("transition", finished.transition()));
+            fields.add(field("reason", finished.reason()));
+            fields.add("\"usage\":" + encodeUsage(finished.usage()));
+            fields.add(field("finishedAt", finished.finishedAt()));
+            fields.add(optionalField("nextStage", finished.nextStage()));
+        } else if (payload instanceof EntryPayload.NodeStarted started) {
+            fields.add(field("nodeId", started.nodeId()));
+            fields.add("\"inputs\":" + encodeStringMap(started.inputs()));
+            fields.add(field("startedAt", started.startedAt()));
+        } else if (payload instanceof EntryPayload.NodeFinished finished) {
+            fields.add(field("nodeId", finished.nodeId()));
+            fields.add(field("status", finished.status().name()));
+            fields.add(field("outputKey", finished.outputKey()));
+            fields.add(field("outputRef", finished.outputRef()));
+            fields.add(field("output", finished.output()));
+            fields.add("\"usage\":" + encodeUsage(finished.usage()));
+            fields.add(field("error", finished.error()));
+            fields.add(field("finishedAt", finished.finishedAt()));
+        } else if (payload instanceof EntryPayload.RouteDecided route) {
+            fields.add(field("agentKey", route.agentKey()));
+            fields.add(optionalField("configVersion", route.configVersion()));
+            fields.add(optionalField("variant", route.variant()));
+            fields.add(field("reason", route.reason()));
+        } else if (payload instanceof EntryPayload.SkillLoaded skill) {
+            fields.add(field("name", skill.name()));
+            fields.add(field("body", skill.body()));
+            fields.add(field("hash", skill.hash()));
+        } else if (payload instanceof EntryPayload.SkillUnloaded dropped) {
+            fields.add(field("name", dropped.name()));
+            fields.add(field("reason", dropped.reason()));
         } else {
             throw new IllegalArgumentException(UNSUPPORTED + payload.getClass().getName());
         }
@@ -231,7 +338,11 @@ public final class SimpleJsonCodec implements JsonCodec {
         fields.add(field("maxWallClock", snapshot.maxWallClock().toString()));
         fields.add(field("defaultBusyPolicy", snapshot.defaultBusyPolicy()));
         fields.add("\"noProgressTurns\":" + snapshot.noProgressTurns());
+        fields.add("\"parallelism\":" + snapshot.parallelism());
         fields.add("\"toolSchemaHashes\":" + encodeStringMap(snapshot.toolSchemaHashes()));
+        fields.add("\"skillHashes\":" + encodeStringMap(snapshot.skillHashes()));
+        fields.add(field("chainedPlan", snapshot.chainedPlan()));
+        fields.add(field("dagPlan", snapshot.dagPlan()));
         return "{" + String.join(",", fields) + "}";
     }
 
@@ -271,6 +382,17 @@ public final class SimpleJsonCodec implements JsonCodec {
      */
     private static String encodeUsage(Usage usage) {
         return "{\"inputTokens\":" + usage.inputTokens() + ",\"outputTokens\":" + usage.outputTokens() + "}";
+    }
+
+    /**
+     * 一个可能为空的字段，值递归编码。
+     *
+     * @param name  字段名
+     * @param value 字段值，可以为空
+     * @return JSON 片段
+     */
+    private static String optionalField(String name, Object value) {
+        return quote(name) + ":" + encodeValue(value);
     }
 
     /**
@@ -349,6 +471,30 @@ public final class SimpleJsonCodec implements JsonCodec {
     }
 
     /**
+     * 从对象里取可能为空的字符串字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 字段值，缺失或为 null 时为空
+     */
+    private static String optionalText(Map<String, Object> object, String key) {
+        Object value = object.get(key);
+        return value instanceof String string ? string : null;
+    }
+
+    /**
+     * 从对象里取可能为空的时间字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 时间，缺失或为 null 时为空
+     */
+    private static Instant optionalInstant(Map<String, Object> object, String key) {
+        String text = optionalText(object, key);
+        return text == null ? null : Instant.parse(text);
+    }
+
+    /**
      * 从对象里取布尔字段。
      *
      * @param object 对象
@@ -361,6 +507,21 @@ public final class SimpleJsonCodec implements JsonCodec {
             return flag;
         }
         throw new IllegalArgumentException(INVALID + "缺少布尔字段 " + key);
+    }
+
+    /**
+     * 从对象里取指定名称的嵌套用量字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 用量
+     */
+    private static Usage usageAt(Map<String, Object> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Map<?, ?> nested) {
+            return new Usage(number(nested, "inputTokens"), number(nested, "outputTokens"));
+        }
+        throw new IllegalArgumentException(INVALID + "缺少对象字段 " + key);
     }
 
     /**
@@ -410,7 +571,44 @@ public final class SimpleJsonCodec implements JsonCodec {
                 text(object, "systemPrompt"), text(object, "modelChannel"), tools, text(object, "mode"),
                 number(object, "maxTurns"), number(object, "maxToolCalls"), longNumber(object, "maxTokens"),
                 Duration.parse(text(object, "maxWallClock")), text(object, "defaultBusyPolicy"),
-                number(object, "noProgressTurns"), hashes);
+                number(object, "noProgressTurns"), parallelism(object), hashes,
+                optionalStringMap(object.get("skillHashes")), optionalText(object, "chainedPlan"),
+                optionalText(object, "dagPlan"));
+    }
+
+    /**
+     * 从对象里取并行度；旧数据没有这个字段时按默认值处理。
+     *
+     * @param object 对象
+     * @return 并行度
+     */
+    private static int parallelism(Map<String, Object> object) {
+        return object.containsKey("parallelism")
+                ? number(object, "parallelism")
+                : AgentDefinition.DEFAULT_PARALLELISM;
+    }
+
+    /**
+     * 把可空的对象字段解析成字符串映射，缺失时为空映射。
+     *
+     * @param value 字段值
+     * @return 字符串映射
+     */
+    private static Map<String, String> optionalStringMap(Object value) {
+        if (value == null) {
+            return Map.of();
+        }
+        if (!(value instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(INVALID + "skillHashes 必须是对象");
+        }
+        Map<String, String> values = new LinkedHashMap<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (!(entry.getKey() instanceof String name) || !(entry.getValue() instanceof String hash)) {
+                throw new IllegalArgumentException(INVALID + "skillHashes 的键与值必须是字符串");
+            }
+            values.put(name, hash);
+        }
+        return values;
     }
 
     /**

@@ -1,0 +1,550 @@
+package io.github.ggbnffj.holdfast.store.jdbc;
+
+import io.github.ggbnffj.holdfast.port.QuotaStore;
+import io.github.ggbnffj.holdfast.port.QuotaUsage;
+import io.github.ggbnffj.holdfast.port.StorageException;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * 配额的 JDBC 适配器：以事务与行锁完成原子预占、结算与释放。
+ *
+ * 职责说明：
+ * 使用 agent_quota_usage 记录周期内的运行次数与 token，使用 agent_quota_lease 记录每次运行的预占凭据与并发占用。
+ * 预占时先锁定用量行，再统计未结算的凭据数，检查运行次数、token 与并发上限，通过后写入凭据并累加计数。
+ * 结算与释放按凭据删除，因此重复调用幂等。数据库错误统一抛出 StorageException，由受理方按故障姿态处理。
+ *
+ * 约束说明：
+ * 表名由表前缀加固定后缀组成，前缀在构造时校验。所有写操作在同一个连接的事务里完成；并发插入用量行时
+ * 依靠唯一键冲突触发有限次重试，不做先查后写。
+ *
+ * @author liushuo
+ * @date 2026/12/09
+ */
+public final class JdbcQuotaStore implements QuotaStore {
+
+    /** 用量表后缀。 */
+    private static final String USAGE_SUFFIX = "_quota_usage";
+
+    /** 预占凭据表后缀。 */
+    private static final String LEASE_SUFFIX = "_quota_lease";
+
+    /** 并发插入冲突时的最大重试次数。 */
+    private static final int MAX_RETRIES = 3;
+
+    /** 默认表前缀。 */
+    private static final String DEFAULT_PREFIX = "agent";
+
+    /** 数据源。 */
+    private final DataSource dataSource;
+
+    /** 用量表名。 */
+    private final String usageTable;
+
+    /** 预占凭据表名。 */
+    private final String leaseTable;
+
+    /**
+     * 用数据源与表前缀构造。
+     *
+     * @param dataSource 数据源
+     * @param tablePrefix 表前缀，空白时取默认的 agent
+     */
+    public JdbcQuotaStore(DataSource dataSource, String tablePrefix) {
+        this.dataSource = Objects.requireNonNull(dataSource, "数据源不能为空");
+        String prefix = tablePrefix == null || tablePrefix.isBlank() ? DEFAULT_PREFIX : tablePrefix.strip();
+        this.usageTable = prefix + USAGE_SUFFIX;
+        this.leaseTable = prefix + LEASE_SUFFIX;
+    }
+
+    /**
+     * 检查并原子预占一次运行。
+     *
+     * @param request 预占请求
+     * @return 预占结论
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public Decision reserve(Request request) {
+        Objects.requireNonNull(request, "预占请求不能为空");
+        for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
+            try {
+                return reserveOnce(request);
+            } catch (SQLException exception) {
+                if (!duplicateKey(exception) || attempt == MAX_RETRIES - 1) {
+                    throw new StorageException("预占配额失败", exception);
+                }
+            }
+        }
+        throw new StorageException("预占配额失败：并发插入用量行重试超限");
+    }
+
+    /**
+     * 按运行结算实际 token 并释放并发名额。
+     *
+     * @param reservationId 预占凭据
+     * @param scopeRef      作用域引用
+     * @param periodStart   周期起点
+     * @param actualTokens  实际消耗的 token 数
+     * @return 结算后的用量，没有记录时为空
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public Optional<QuotaUsage> settle(String reservationId, String scopeRef, Instant periodStart,
+            long actualTokens) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        if (actualTokens < 0L) {
+            throw new IllegalArgumentException("实际 token 数不能为负数");
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Settled settled = consumeLease(connection, reservationId);
+                if (settled == null) {
+                    connection.commit();
+                    return usage(scopeRef, periodStart);
+                }
+                adjustUsage(connection, scopeRef, periodStart, 0, actualTokens - settled.reservedTokens());
+                connection.commit();
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+            return usage(scopeRef, periodStart);
+        } catch (SQLException exception) {
+            throw new StorageException("结算配额失败", exception);
+        }
+    }
+
+    /**
+     * 释放一次没有真正开始的预占。
+     *
+     * @param reservationId 预占凭据
+     * @param scopeRef      作用域引用
+     * @param periodStart   周期起点
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public void release(String reservationId, String scopeRef, Instant periodStart) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Settled settled = consumeLease(connection, reservationId);
+                if (settled != null) {
+                    adjustUsage(connection, scopeRef, periodStart, -1, -settled.reservedTokens());
+                }
+                connection.commit();
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("释放配额预占失败", exception);
+        }
+    }
+
+    /**
+     * 读一个作用域在某个周期的配额用量。
+     *
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @return 配额用量，没有记录时为空
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public Optional<QuotaUsage> usage(String scopeRef, Instant periodStart) {
+        String sql = "SELECT scope_ref, caller_ref, period_start, runs, tokens, updated_at FROM " + usageTable
+                + " WHERE scope_ref = ? AND period_start = ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setObject(2, local(periodStart));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(readUsage(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取配额用量失败", exception);
+        }
+    }
+
+    /**
+     * 删除旧配额数据，返回删除行数。
+     *
+     * @param cutoff 截止时刻
+     * @return 删除行数
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public int deleteUsageBefore(Instant cutoff) {
+        Objects.requireNonNull(cutoff, "截止时刻不能为空");
+        String leases = "DELETE FROM " + leaseTable + " WHERE created_at < ?";
+        String usages = "DELETE FROM " + usageTable + " WHERE updated_at < ?";
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            int deleted = 0;
+            try {
+                try (PreparedStatement statement = connection.prepareStatement(leases)) {
+                    statement.setObject(1, local(cutoff));
+                    deleted += statement.executeUpdate();
+                }
+                try (PreparedStatement statement = connection.prepareStatement(usages)) {
+                    statement.setObject(1, local(cutoff));
+                    deleted += statement.executeUpdate();
+                }
+                connection.commit();
+                return deleted;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("清理配额数据失败", exception);
+        }
+    }
+
+    /**
+     * 一次预占尝试，在独立事务里完成检查与写入。
+     *
+     * @param request 预占请求
+     * @return 预占结论
+     * @throws SQLException 数据库读写失败或用量行并发插入冲突
+     */
+    private Decision reserveOnce(Request request) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                ensureUsageRow(connection, request);
+                Counters counters = lockUsage(connection, request.scopeRef(), request.periodStart());
+                int active = activeLeases(connection, request.scopeRef(), request.periodStart());
+                Optional<Rejection> rejection = check(request, counters, active);
+                if (rejection.isPresent()) {
+                    QuotaUsage current = usageUncommitted(connection, request);
+                    connection.rollback();
+                    return Decision.rejected(rejection.get(), current);
+                }
+                insertLease(connection, request);
+                updateUsage(connection, request.scopeRef(), request.periodStart(), request.callerRef(), 1,
+                        request.estimatedTokens());
+                connection.commit();
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+            QuotaUsage current = usage(request.scopeRef(), request.periodStart())
+                    .orElseThrow(() -> new StorageException("预占之后读不到配额用量"));
+            Reservation reservation = new Reservation(request.reservationId(), request.scopeRef(),
+                    request.callerRef(), request.periodStart(), request.estimatedTokens());
+            return Decision.granted(reservation, current);
+        }
+    }
+
+    /**
+     * 保证用量行存在；不存在时插入一条零计数的记录。
+     *
+     * @param connection 连接
+     * @param request    预占请求
+     * @throws SQLException 插入失败或唯一键冲突
+     */
+    private void ensureUsageRow(Connection connection, Request request) throws SQLException {
+        String select = "SELECT 1 FROM " + usageTable + " WHERE scope_ref = ? AND period_start = ?";
+        try (PreparedStatement statement = connection.prepareStatement(select)) {
+            statement.setString(1, request.scopeRef());
+            statement.setObject(2, local(request.periodStart()));
+            try (ResultSet result = statement.executeQuery()) {
+                if (result.next()) {
+                    return;
+                }
+            }
+        }
+        String sql = "INSERT INTO " + usageTable
+                + " (scope_ref, caller_ref, period_start, runs, tokens, updated_at) VALUES (?, ?, ?, 0, 0, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, request.scopeRef());
+            statement.setString(2, request.callerRef());
+            statement.setObject(3, local(request.periodStart()));
+            statement.setObject(4, local(request.periodStart()));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 锁定并读取用量行。
+     *
+     * @param connection  连接
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @return 计数
+     * @throws SQLException 读取失败
+     */
+    private Counters lockUsage(Connection connection, String scopeRef, Instant periodStart) throws SQLException {
+        String sql = "SELECT runs, tokens FROM " + usageTable
+                + " WHERE scope_ref = ? AND period_start = ? FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setObject(2, local(periodStart));
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new StorageException("配额用量行在锁定之后仍然不存在");
+                }
+                return new Counters(result.getInt("runs"), result.getLong("tokens"));
+            }
+        }
+    }
+
+    /**
+     * 统计一个作用域在一个周期里未结算的凭据数，作为并发占用。
+     *
+     * @param connection  连接
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @return 未结算凭据数
+     * @throws SQLException 统计失败
+     */
+    private int activeLeases(Connection connection, String scopeRef, Instant periodStart) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM " + leaseTable + " WHERE scope_ref = ? AND period_start = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setObject(2, local(periodStart));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * 按请求检查三个维度，返回拒绝原因。
+     *
+     * @param request  预占请求
+     * @param counters 当前计数
+     * @param active   当前并发占用
+     * @return 拒绝原因，全部通过时为空
+     */
+    private static Optional<Rejection> check(Request request, Counters counters, int active) {
+        if (request.maxRuns() > 0 && counters.runs + 1 > request.maxRuns()) {
+            return Optional.of(Rejection.BUDGET_EXHAUSTED);
+        }
+        if (request.maxTokens() > 0 && counters.tokens + request.estimatedTokens() > request.maxTokens()) {
+            return Optional.of(Rejection.BUDGET_EXHAUSTED);
+        }
+        if (request.maxConcurrency() > 0 && active + 1 > request.maxConcurrency()) {
+            return Optional.of(Rejection.RATE_LIMITED);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 写入一条预占凭据。
+     *
+     * @param connection 连接
+     * @param request    预占请求
+     * @throws SQLException 写入失败
+     */
+    private void insertLease(Connection connection, Request request) throws SQLException {
+        String sql = "INSERT INTO " + leaseTable
+                + " (reservation_id, scope_ref, caller_ref, period_start, reserved_tokens, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, request.reservationId());
+            statement.setString(2, request.scopeRef());
+            statement.setString(3, request.callerRef());
+            statement.setObject(4, local(request.periodStart()));
+            statement.setLong(5, request.estimatedTokens());
+            statement.setObject(6, LocalDateTime.now());
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 删除一条凭据并读出它的预占 token。
+     *
+     * @param connection    连接
+     * @param reservationId 预占凭据
+     * @return 已经删除的凭据，原本不存在时为空
+     * @throws SQLException 读写失败
+     */
+    private Settled consumeLease(Connection connection, String reservationId) throws SQLException {
+        String select = "SELECT scope_ref, period_start, reserved_tokens FROM " + leaseTable
+                + " WHERE reservation_id = ? FOR UPDATE";
+        String delete = "DELETE FROM " + leaseTable + " WHERE reservation_id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(select)) {
+            statement.setString(1, reservationId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                Settled settled = new Settled(result.getString("scope_ref"),
+                        localInstant(result, "period_start"), result.getLong("reserved_tokens"));
+                try (PreparedStatement remove = connection.prepareStatement(delete)) {
+                    remove.setString(1, reservationId);
+                    remove.executeUpdate();
+                }
+                return settled;
+            }
+        }
+    }
+
+    /**
+     * 调整用量计数。
+     *
+     * @param connection  连接
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @param runsDelta   运行次数增量
+     * @param tokensDelta token 增量
+     * @throws SQLException 更新失败
+     */
+    private void adjustUsage(Connection connection, String scopeRef, Instant periodStart, int runsDelta,
+            long tokensDelta) throws SQLException {
+        String sql = "UPDATE " + usageTable + " SET runs = runs + ?, tokens = tokens + ?, updated_at = ?"
+                + " WHERE scope_ref = ? AND period_start = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, runsDelta);
+            statement.setLong(2, tokensDelta);
+            statement.setObject(3, LocalDateTime.now());
+            statement.setString(4, scopeRef);
+            statement.setObject(5, local(periodStart));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 更新用量计数并记录调用者。
+     *
+     * @param connection  连接
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @param callerRef   调用者标识
+     * @param runsDelta   运行次数增量
+     * @param tokensDelta token 增量
+     * @throws SQLException 更新失败
+     */
+    private void updateUsage(Connection connection, String scopeRef, Instant periodStart, String callerRef,
+            int runsDelta, long tokensDelta) throws SQLException {
+        String sql = "UPDATE " + usageTable
+                + " SET runs = runs + ?, tokens = tokens + ?, caller_ref = ?, updated_at = ?"
+                + " WHERE scope_ref = ? AND period_start = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, runsDelta);
+            statement.setLong(2, tokensDelta);
+            statement.setString(3, callerRef);
+            statement.setObject(4, LocalDateTime.now());
+            statement.setString(5, scopeRef);
+            statement.setObject(6, local(periodStart));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 在拒绝时读一次尚未提交的用量，用于返回给调用方。
+     *
+     * @param connection 连接
+     * @param request    预占请求
+     * @return 当前用量
+     * @throws SQLException 读取失败
+     */
+    private QuotaUsage usageUncommitted(Connection connection, Request request) throws SQLException {
+        String sql = "SELECT scope_ref, caller_ref, period_start, runs, tokens, updated_at FROM " + usageTable
+                + " WHERE scope_ref = ? AND period_start = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, request.scopeRef());
+            statement.setObject(2, local(request.periodStart()));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? readUsage(result) : null;
+            }
+        }
+    }
+
+    /**
+     * 从结果集读用量。
+     *
+     * @param result 结果集
+     * @return 用量
+     * @throws SQLException 读取失败
+     */
+    private static QuotaUsage readUsage(ResultSet result) throws SQLException {
+        return new QuotaUsage(result.getString("scope_ref"), result.getString("caller_ref"),
+                localInstant(result, "period_start"), result.getInt("runs"), result.getLong("tokens"),
+                localInstant(result, "updated_at"));
+    }
+
+    /**
+     * 回滚事务，尽量保留原始异常。
+     *
+     * @param connection 连接
+     * @param original   原始异常
+     */
+    private static void rollback(Connection connection, SQLException original) {
+        try {
+            connection.rollback();
+        } catch (SQLException rollbackFailure) {
+            original.addSuppressed(rollbackFailure);
+        }
+    }
+
+    /**
+     * 判断异常是否是唯一键冲突。
+     *
+     * @param exception 异常
+     * @return 是唯一键冲突时为 true
+     */
+    private static boolean duplicateKey(SQLException exception) {
+        String state = exception.getSQLState();
+        return state != null && state.startsWith("23");
+    }
+
+    /**
+     * 把时刻转成数据库使用的时间。
+     *
+     * @param instant 时刻
+     * @return 本地时间
+     */
+    private static LocalDateTime local(Instant instant) {
+        return LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+    }
+
+    /**
+     * 从结果集读时刻。
+     *
+     * @param result  结果集
+     * @param column  列名
+     * @return 时刻
+     * @throws SQLException 读取失败
+     */
+    private static Instant localInstant(ResultSet result, String column) throws SQLException {
+        LocalDateTime value = result.getObject(column, LocalDateTime.class);
+        return value == null ? null : value.atZone(ZoneId.systemDefault()).toInstant();
+    }
+
+    /**
+     * 用量计数。
+     *
+     * @param runs   运行次数
+     * @param tokens token 数
+     */
+    private record Counters(int runs, long tokens) {
+    }
+
+    /**
+     * 已经消费的凭据。
+     *
+     * @param scopeRef       作用域引用
+     * @param periodStart    周期起点
+     * @param reservedTokens 预占 token
+     */
+    private record Settled(String scopeRef, Instant periodStart, long reservedTokens) {
+    }
+}

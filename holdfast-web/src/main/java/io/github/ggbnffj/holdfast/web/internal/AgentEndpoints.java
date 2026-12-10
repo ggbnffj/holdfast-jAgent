@@ -448,6 +448,8 @@ public final class AgentEndpoints {
             case PERMISSION_DENIED -> HttpStatus.FORBIDDEN;
             case IDEMPOTENCY_CONFLICT, SESSION_IDLE -> HttpStatus.CONFLICT;
             case QUEUE_FULL, SESSION_BUSY -> HttpStatus.TOO_MANY_REQUESTS;
+            case RATE_LIMITED, BUDGET_EXHAUSTED -> HttpStatus.TOO_MANY_REQUESTS;
+            case QUOTA_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
             case SHUTTING_DOWN -> HttpStatus.SERVICE_UNAVAILABLE;
             default -> HttpStatus.BAD_REQUEST;
         };

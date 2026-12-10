@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.runtime;
 
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
+import io.github.ggbnffj.holdfast.DagDefinition;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -88,8 +89,38 @@ final class RunBudget {
                 calls++;
             }
         }
+        calls += dagToolCalls(run, definition, entries);
         return new RunBudget(definition.budget(), definition.noProgressTurns(), run.createdAt(), seen, calls,
                 idleTurns(entries, run.runId()));
+    }
+
+    /**
+     * 从已经落库的 node.started 恢复 DAG 工具节点的调用数：只有节点类型是 TOOL 的节点计入，
+     * 每次尝试各计一次，与工具调用的记账口径一致。
+     *
+     * @param run        运行记录
+     * @param definition 运行钉住的智能体定义
+     * @param entries    会话的全部条目
+     * @return 已经开始的 DAG 工具节点数
+     */
+    private static int dagToolCalls(RunRecord run, AgentDefinition definition, List<Entry> entries) {
+        if (definition.dag() == null) {
+            return 0;
+        }
+        Set<String> toolNodes = new HashSet<>();
+        for (DagDefinition.Node node : definition.dag().nodes()) {
+            if (node.type() == DagDefinition.NodeType.TOOL) {
+                toolNodes.add(node.id());
+            }
+        }
+        int calls = 0;
+        for (Entry entry : entries) {
+            if (entry.runId().equals(run.runId()) && entry.payload() instanceof EntryPayload.NodeStarted started
+                    && toolNodes.contains(started.nodeId())) {
+                calls++;
+            }
+        }
+        return calls;
     }
 
     /**
@@ -114,6 +145,16 @@ final class RunBudget {
             idleTurns = anySucceeded ? 0 : idleTurns + 1;
         }
         return repeated;
+    }
+
+    /**
+     * 记一个 DAG 工具节点的一次尝试：计入工具调用数，与 ReAct 的工具调用共用同一道预算闸。
+     *
+     * @param signature 调用签名，用于重复调用判断
+     */
+    void recordDagToolCall(String signature) {
+        seenCalls.add(signature);
+        toolCalls++;
     }
 
     /**

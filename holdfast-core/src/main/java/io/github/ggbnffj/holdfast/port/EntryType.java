@@ -21,6 +21,15 @@ public enum EntryType {
     /** 运行被新的持有者接管续跑。 */
     RUN_RESUMED("run.resumed"),
 
+    /** 请求路由决策：选中的智能体、配置版本与 A/B 分配。 */
+    ROUTE_DECIDED("route.decided"),
+
+    /** 技能正文被加载进已加载技能分区。 */
+    SKILL_LOADED("skill.loaded"),
+
+    /** 技能正文从已加载技能分区卸载。 */
+    SKILL_UNLOADED("skill.unloaded"),
+
     /** 用户输入。 */
     MESSAGE_USER("message.user"),
 
@@ -37,7 +46,28 @@ public enum EntryType {
     RUN_FINISHED("run.finished"),
 
     /** 压缩生成的摘要，记录摘要正文与首个保留条目的位置。 */
-    SUMMARY_COMPACTION("summary.compaction");
+    SUMMARY_COMPACTION("summary.compaction"),
+
+    /** 审批请求，记录待确认调用的工具、参数、风险与截止时间。 */
+    APPROVAL_REQUESTED("approval.requested"),
+
+    /** 审批决定，记录审批人、结论、理由与时间。 */
+    APPROVAL_DECIDED("approval.decided"),
+
+    /** 人工对账裁决，记录原运行、调用、结论与裁决人。 */
+    RECONCILIATION_DECIDED("reconciliation.decided"),
+
+    /** 链式阶段开始，记录阶段名与阶段起点的累计用量。 */
+    STAGE_STARTED("stage.started"),
+
+    /** 链式阶段结束，记录阶段名、转移、原因、阶段用量与下一阶段。 */
+    STAGE_FINISHED("stage.finished"),
+
+    /** DAG 节点开始，记录节点、输入引用与开始时间。 */
+    NODE_STARTED("node.started"),
+
+    /** DAG 节点结束，记录节点、状态、输出引用、用量与错误。 */
+    NODE_FINISHED("node.finished");
 
     /** 条目类型的代码，例如 message.user。 */
     private final String code;

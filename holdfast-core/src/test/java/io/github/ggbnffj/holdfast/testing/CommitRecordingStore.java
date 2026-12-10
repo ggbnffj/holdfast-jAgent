@@ -37,9 +37,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * @author liushuo
  * @date 2026/12/05
  */
-public final class CommitRecordingStore implements ExecutionStore {
+public final class CommitRecordingStore extends AbstractForwardingExecutionStore {
 
-    private final ExecutionStore delegate;
     private final List<List<Write>> commits = new CopyOnWriteArrayList<>();
     private final List<List<Write>> progressOnly = new CopyOnWriteArrayList<>();
     private final CountDownLatch progressWritten = new CountDownLatch(1);
@@ -54,7 +53,7 @@ public final class CommitRecordingStore implements ExecutionStore {
      * @param delegate 被包装的存储
      */
     public CommitRecordingStore(ExecutionStore delegate) {
-        this.delegate = delegate;
+        super(delegate);
     }
 
     /**

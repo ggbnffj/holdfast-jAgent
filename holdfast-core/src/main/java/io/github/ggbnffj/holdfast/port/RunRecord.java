@@ -29,12 +29,64 @@ import java.util.Optional;
  * @param usage         累计用量
  * @param createdAt     受理时间
  * @param finishedAt    结束时间，未结束为空
+ * @param scopeRef      宿主传入的租户或业务范围标识，不带时为空
+ * @param resumeFromRunId 后继运行继承的原运行标识，不是后继运行时为空
+ * @param resumeSeq     后继运行从哪一条条目之后继续，不是后继运行时为 0
  * @author liushuo
  * @date 2026/12/05
  */
 public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, String callerRef, String requestId,
         ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
-        Usage usage, Instant createdAt, Instant finishedAt) {
+        Usage usage, Instant createdAt, Instant finishedAt, String scopeRef, RunId resumeFromRunId, long resumeSeq) {
+
+    /**
+     * 不带续跑游标的运行记录，兼容一期与不是后继运行的调用方。
+     *
+     * @param runId         运行标识
+     * @param sessionId     所属会话
+     * @param status        运行状态
+     * @param callerRef     调用者标识
+     * @param requestId     请求标识
+     * @param configHash    配置快照哈希
+     * @param input         用户输入
+     * @param finishCause   结束原因
+     * @param turnCount     已执行的回合数
+     * @param interruptions 被崩溃打断的次数
+     * @param usage         累计用量
+     * @param createdAt     受理时间
+     * @param finishedAt    结束时间
+     * @param scopeRef      作用域引用
+     */
+    public RunRecord(RunId runId, SessionId sessionId, RunStatus status, String callerRef, String requestId,
+            ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
+            Usage usage, Instant createdAt, Instant finishedAt, String scopeRef) {
+        this(runId, sessionId, status, callerRef, requestId, configHash, input, finishCause, turnCount,
+                interruptions, usage, createdAt, finishedAt, scopeRef, null, NO_RESUME_SEQ);
+    }
+
+    /**
+     * 不带作用域的运行记录，兼容一期与尚未接入作用域的调用方。
+     *
+     * @param runId         运行标识
+     * @param sessionId     所属会话
+     * @param status        运行状态
+     * @param callerRef     调用者标识
+     * @param requestId     请求标识
+     * @param configHash    配置快照哈希
+     * @param input         用户输入
+     * @param finishCause   结束原因
+     * @param turnCount     已执行的回合数
+     * @param interruptions 被崩溃打断的次数
+     * @param usage         累计用量
+     * @param createdAt     受理时间
+     * @param finishedAt    结束时间
+     */
+    public RunRecord(RunId runId, SessionId sessionId, RunStatus status, String callerRef, String requestId,
+            ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
+            Usage usage, Instant createdAt, Instant finishedAt) {
+        this(runId, sessionId, status, callerRef, requestId, configHash, input, finishCause, turnCount,
+                interruptions, usage, createdAt, finishedAt, null);
+    }
 
     /** 回合数的最小值，还没跑过回合的运行是 0。 */
     private static final int NO_TURNS = 0;
@@ -50,6 +102,15 @@ public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, Stri
 
     /** 已结束的运行缺结束原因时报告的原因。 */
     private static final String CAUSE_MISSING = "已结束的运行必须带结束原因";
+
+    /** 不是后继运行时使用的续跑游标。 */
+    private static final long NO_RESUME_SEQ = 0L;
+
+    /** 后继运行的续跑游标不是正数时报告的原因。 */
+    private static final String RESUME_SEQ_INVALID = "后继运行的续跑游标必须是正数，实际是 ";
+
+    /** 不是后继运行却带续跑游标时报告的原因。 */
+    private static final String RESUME_SEQ_WITHOUT_SOURCE = "不是后继运行就不能带续跑游标，实际是 ";
 
     /**
      * 校验各组成部分存在，并且结束原因恰好在终态上出现：未结束时为空，结束后必须存在。
@@ -74,6 +135,12 @@ public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, Stri
         }
         if (status.terminal() && finishCause == null) {
             throw new IllegalArgumentException(CAUSE_MISSING);
+        }
+        if (resumeFromRunId == null && resumeSeq != NO_RESUME_SEQ) {
+            throw new IllegalArgumentException(RESUME_SEQ_WITHOUT_SOURCE + resumeSeq);
+        }
+        if (resumeFromRunId != null && resumeSeq < 1L) {
+            throw new IllegalArgumentException(RESUME_SEQ_INVALID + resumeSeq);
         }
     }
 

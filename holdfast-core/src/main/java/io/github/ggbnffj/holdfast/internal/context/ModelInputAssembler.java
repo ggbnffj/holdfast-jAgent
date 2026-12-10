@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.internal.context;
 
 import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.internal.skill.SkillCatalog;
 import io.github.ggbnffj.holdfast.port.ContextSource;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
@@ -13,10 +14,14 @@ import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.Usage;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 模型输入装配：由条目投影出这一次真正发给模型的内容。
@@ -100,6 +105,9 @@ public final class ModelInputAssembler {
     /** 一期默认的模型输入字符预算，后续由模型渠道的上下文窗口校准。 */
     public static final int DEFAULT_INPUT_CHAR_BUDGET = 32_000;
 
+    /** 已加载技能分区的字符预算，与分区定义保持一致。 */
+    public static final int LOADED_SKILLS_CHAR_BUDGET = 4_000;
+
     /** 单个工具结果进入模型输入时的字符预算。 */
     private static final int TOOL_RESULT_CHAR_BUDGET = 4_000;
 
@@ -118,6 +126,9 @@ public final class ModelInputAssembler {
     /** 模型输入的字符预算。 */
     private final int inputCharBudget;
 
+    /** 向模型暴露名称与描述的技能，按名称排序。 */
+    private final List<SkillCatalog.Skill> advertisedSkills;
+
     /** 当前使用的每 token 字符数，随供应商报的输入用量校准。 */
     private double charsPerToken = DEFAULT_CHARS_PER_TOKEN;
 
@@ -125,7 +136,7 @@ public final class ModelInputAssembler {
      * 用默认字符预算创建一个装配器。
      */
     public ModelInputAssembler() {
-        this(DEFAULT_INPUT_CHAR_BUDGET);
+        this(DEFAULT_INPUT_CHAR_BUDGET, List.of());
     }
 
     /**
@@ -134,10 +145,21 @@ public final class ModelInputAssembler {
      * @param inputCharBudget 模型输入的字符预算
      */
     public ModelInputAssembler(int inputCharBudget) {
+        this(inputCharBudget, List.of());
+    }
+
+    /**
+     * 用指定字符预算与技能目录创建一个装配器。
+     *
+     * @param inputCharBudget  模型输入的字符预算
+     * @param advertisedSkills 向模型暴露名称与描述的技能
+     */
+    public ModelInputAssembler(int inputCharBudget, List<SkillCatalog.Skill> advertisedSkills) {
         if (inputCharBudget <= 0) {
             throw new IllegalArgumentException("模型输入的字符预算必须是正数，实际是 " + inputCharBudget);
         }
         this.inputCharBudget = inputCharBudget;
+        this.advertisedSkills = List.copyOf(advertisedSkills);
     }
 
     /**
@@ -180,6 +202,8 @@ public final class ModelInputAssembler {
         StringBuilder prompt = new StringBuilder();
         appendSection(prompt, sources, ContextPartition.SYSTEM, "内核系统指令", KERNEL_INSTRUCTIONS);
         appendSection(prompt, sources, ContextPartition.PERSONA, "智能体配置快照", definition.systemPrompt());
+        appendSkillCatalog(prompt, sources);
+        appendLoadedSkills(prompt, sources, entries);
         int summaryChars = summaryMessageChars(summary);
         int recentChars = messageChars(recentMessages);
         int available = inputCharBudget - prompt.length() - toolChars(tools) - summaryChars - recentChars;
@@ -387,6 +411,76 @@ public final class ModelInputAssembler {
     }
 
     /**
+     * 追加技能目录：只给名称与描述，正文按需加载。描述进入系统指令分区，按受信内容对待。
+     *
+     * @param prompt 正在构造的系统提示词
+     * @param sources 来源清单
+     */
+    private void appendSkillCatalog(StringBuilder prompt, List<ContextSource> sources) {
+        if (advertisedSkills.isEmpty()) {
+            return;
+        }
+        StringBuilder catalog = new StringBuilder();
+        for (SkillCatalog.Skill skill : advertisedSkills) {
+            if (catalog.length() > 0) {
+                catalog.append('\n');
+            }
+            catalog.append("- ").append(skill.name()).append("：").append(skill.description());
+        }
+        appendSection(prompt, sources, ContextPartition.SKILL_CATALOG, "技能目录", catalog.toString());
+    }
+
+    /**
+     * 追加已加载技能：正文从条目重放，每次请求重新得到，不参与压缩；被卸载的技能留下标记。
+     *
+     * @param prompt  正在构造的系统提示词
+     * @param sources 来源清单
+     * @param entries 已落库的条目
+     */
+    private void appendLoadedSkills(StringBuilder prompt, List<ContextSource> sources, List<Entry> entries) {
+        LoadedSkills loaded = loadedSkills(entries);
+        if (loaded.bodies().isEmpty() && loaded.unloaded().isEmpty()) {
+            return;
+        }
+        StringBuilder section = new StringBuilder();
+        loaded.bodies().forEach((name, body) -> {
+            if (section.length() > 0) {
+                section.append(SECTION_GAP);
+            }
+            section.append("【技能：").append(name).append(SECTION_RIGHT).append(SECTION_NEWLINE).append(body);
+        });
+        loaded.unloaded().forEach((name, reason) -> {
+            if (section.length() > 0) {
+                section.append(SECTION_NEWLINE);
+            }
+            section.append("【技能未加载：").append(name).append("（").append(reason).append("）").append(SECTION_RIGHT);
+        });
+        appendSection(prompt, sources, ContextPartition.LOADED_SKILLS, "已加载技能", section.toString());
+    }
+
+    /**
+     * 从条目重放已加载技能与未加载标记：加载覆盖同名旧正文，卸载移除正文并留下原因。
+     *
+     * @param entries 已落库的条目
+     * @return 已加载正文与未加载标记
+     */
+    private static LoadedSkills loadedSkills(List<Entry> entries) {
+        Map<String, String> bodies = new LinkedHashMap<>();
+        Map<String, String> unloaded = new LinkedHashMap<>();
+        for (Entry entry : entries) {
+            if (entry.payload() instanceof EntryPayload.SkillLoaded loaded) {
+                bodies.remove(loaded.name());
+                bodies.put(loaded.name(), loaded.body());
+                unloaded.remove(loaded.name());
+            } else if (entry.payload() instanceof EntryPayload.SkillUnloaded dropped) {
+                bodies.remove(dropped.name());
+                unloaded.put(dropped.name(), dropped.reason());
+            }
+        }
+        return new LoadedSkills(bodies, unloaded);
+    }
+
+    /**
      * 追加业务对象快照：先看必需分区与近期条目占了多少空间，再把剩下的额度让给它，超长时保留头尾。
      *
      * @param messages 对话消息
@@ -446,6 +540,14 @@ public final class ModelInputAssembler {
      */
     private static List<ModelMessage> messages(List<Entry> entries, Map<TurnKey, List<ToolCall>> callsByTurn,
             Map<CallKey, String> toolNames, boolean[] truncated) {
+        Map<TurnKey, List<Entry>> resultsByTurn = new LinkedHashMap<>();
+        for (Entry entry : entries) {
+            if (entry.payload() instanceof EntryPayload.ToolResult) {
+                resultsByTurn.computeIfAbsent(new TurnKey(entry.runId(), entry.turnNo()),
+                        ignored -> new ArrayList<>()).add(entry);
+            }
+        }
+        Set<Long> emitted = new HashSet<>(entries.size());
         List<ModelMessage> messages = new ArrayList<>(entries.size());
         for (Entry entry : entries) {
             EntryPayload payload = entry.payload();
@@ -455,18 +557,69 @@ public final class ModelInputAssembler {
             } else if (payload instanceof EntryPayload.AssistantMessage assistant) {
                 TurnKey key = new TurnKey(entry.runId(), entry.turnNo());
                 messages.add(ModelMessage.assistant(assistant.text(), callsByTurn.getOrDefault(key, List.of())));
-            } else if (payload instanceof EntryPayload.ToolResult result) {
-                String toolName = toolNames.getOrDefault(new CallKey(entry.runId(), result.callId()), UNKNOWN_TOOL);
-                boolean cut = result.truncated() || result.content().length() > TOOL_RESULT_CHAR_BUDGET;
-                String content = result.content().length() > TOOL_RESULT_CHAR_BUDGET
-                        ? truncateHeadTail(result.content(), TOOL_RESULT_CHAR_BUDGET, result.content().length())
-                        : result.content();
-                truncated[0] = truncated[0] || cut;
-                messages.add(ModelMessage.toolResult(result.callId(),
-                        withToolSource(toolName, result.callId(), content)));
+                List<Entry> results = resultsByTurn.getOrDefault(key, List.of());
+                results.stream().sorted(toolResultOrder()).forEach(result -> {
+                    appendToolResult(messages, result, toolNames, truncated);
+                    emitted.add(result.seq());
+                });
+            } else if (payload instanceof EntryPayload.ToolResult && !emitted.contains(entry.seq())) {
+                appendToolResult(messages, entry, toolNames, truncated);
             }
         }
         return messages;
+    }
+
+    /**
+     * 工具结果的装配顺序：并行批次按源序号，旧数据按条目顺序号。
+     *
+     * @return 比较器
+     */
+    private static Comparator<Entry> toolResultOrder() {
+        return (left, right) -> {
+            int leftIndex = sourceIndex(left);
+            int rightIndex = sourceIndex(right);
+            if (leftIndex >= 0 && rightIndex >= 0) {
+                return Integer.compare(leftIndex, rightIndex);
+            }
+            if (leftIndex >= 0) {
+                return -1;
+            }
+            if (rightIndex >= 0) {
+                return 1;
+            }
+            return Long.compare(left.seq(), right.seq());
+        };
+    }
+
+    /**
+     * 一条工具结果的源序号，旧数据或顺序执行时为 -1。
+     *
+     * @param entry 条目
+     * @return 源序号
+     */
+    private static int sourceIndex(Entry entry) {
+        return ((EntryPayload.ToolResult) entry.payload()).sourceIndex();
+    }
+
+    /**
+     * 追加一条工具结果消息，超长时保留头尾。
+     *
+     * @param messages  对话消息
+     * @param entry     工具结果条目
+     * @param toolNames 调用标识到工具名的映射
+     * @param truncated 是否出现过工具结果截断的标记
+     */
+    private static void appendToolResult(List<ModelMessage> messages, Entry entry,
+            Map<CallKey, String> toolNames, boolean[] truncated) {
+        EntryPayload.ToolResult result = (EntryPayload.ToolResult) entry.payload();
+        String toolName = toolNames.getOrDefault(new CallKey(entry.runId(), result.callId()), UNKNOWN_TOOL);
+        boolean cut = result.truncated() || result.content().length() > TOOL_RESULT_CHAR_BUDGET;
+        String content = result.content().length() > TOOL_RESULT_CHAR_BUDGET
+                ? truncateHeadTail(result.content(), TOOL_RESULT_CHAR_BUDGET, result.content().length())
+                : result.content();
+        truncated[0] = truncated[0] || cut;
+        messages.add(ModelMessage.toolResult(result.callId(),
+                withToolSource(toolName, result.callId(), content)));
     }
 
     /**
@@ -772,5 +925,14 @@ public final class ModelInputAssembler {
      * @date 2026/12/06
      */
     private record CallKey(RunId runId, String callId) {
+    }
+
+    /**
+     * 从条目重放出的已加载技能：正文按加载顺序，未加载标记按卸载顺序。
+     *
+     * @param bodies   技能名到正文
+     * @param unloaded 技能名到卸载原因
+     */
+    private record LoadedSkills(Map<String, String> bodies, Map<String, String> unloaded) {
     }
 }

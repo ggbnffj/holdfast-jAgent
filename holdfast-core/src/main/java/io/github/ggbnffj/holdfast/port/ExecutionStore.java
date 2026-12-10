@@ -14,8 +14,10 @@ import java.util.Optional;
  * 在同一个事务里，分成两个存储就做不到原子，所以随执行存储一起实现。
  *
  * 约束说明：
- * 带持有者令牌的提交是唯一的写入口。不带令牌的方法只有受理与获取执行权，它们必然发生在持有者存在之前，
- * 各自有带条件的语义。租约与过期的比较全部用存储自己的时钟，所以租约参数是时长而不是时刻。
+ * 带持有者令牌的提交是唯一的例行写入口。不带令牌的写操作都是显式例外：受理、获取执行权与配额预占发生在
+ * 持有者出现之前；建会话、建任务、写收件箱、保存配置快照、投递信号、关闭等待与记录审批决定属于外部驱动或
+ * 管理类写入。
+ * 每个方法的说明里写明了适用场景。租约与过期的比较全部用存储自己的时钟，所以租约参数是时长而不是时刻。
  * 适配器无法完成读写或提交结果未知时抛出 StorageException；内核把它当作致命错误处理，不重试。
  *
  * @author liushuo
@@ -169,6 +171,18 @@ public interface ExecutionStore {
     Optional<RunRecord> run(RunId runId);
 
     /**
+     * 按会话列出运行，按受理时间倒序，最多 limit 条。任务视图用它汇总当前、排队与最近失败的运行。
+     *
+     * 这是只读查询，不占用执行权。同一受理时间按运行标识倒序，保证结果稳定。
+     *
+     * @param sessionId 会话标识
+     * @param limit     最多取几条，必须是正数
+     * @return 运行记录
+     * @throws IllegalArgumentException 会话标识为空或返回条数不是正数
+     */
+    List<RunRecord> runsBySession(SessionId sessionId, int limit);
+
+    /**
      * 读运行上暂存的生成中文本。它是模型还在输出时的进度，不是条目；回合完成后由助手条目取代并清除。
      *
      * @param runId 运行标识
@@ -213,6 +227,20 @@ public interface ExecutionStore {
     boolean cancelQueued(RunId runId, Instant finishedAt);
 
     /**
+     * 丢弃一次刚受理、还没有调度也没有任何条目的排队运行：删除运行行与幂等映射，让同一个 requestId
+     * 的重试重新走受理与配额判定，而不是命中一条已取消或注定不该存在的运行。这是受理阶段配额预占失败
+     * 或调度失败时的补偿入口，只对仍然排队、没有条目、也没有持有者握着执行权的运行生效。
+     *
+     * 不实现这个能力的适配器退回 false，由调用方改用 cancelQueued(RunId, Instant) 兜底。
+     *
+     * @param runId 运行标识
+     * @return 本次调用删除了这条排队运行时为 true；运行不在排队、已有条目、已被持有或不存在时为 false
+     */
+    default boolean discardQueued(RunId runId) {
+        return false;
+    }
+
+    /**
      * 增量读取条目：顺序号大于 afterSeq 的全部条目，按顺序号升序。
      *
      * @param sessionId 会话标识
@@ -246,6 +274,354 @@ public interface ExecutionStore {
     Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash);
 
     /**
+     * 创建一个任务并绑定会话。任务与会话一一对应，同一会话只能有一个任务。
+     *
+     * 这是持有者出现之前的写入：任务在受理运行之前建立，与建会话同属一类例外。会话不存在或已有任务时抛出异常。
+     *
+     * @param sessionId  所属会话
+     * @param agentKey   任务使用的智能体
+     * @param callerRef  调用者标识
+     * @param scopeRef   作用域引用，可空
+     * @param goal       业务目标
+     * @param acceptance 验收条件
+     * @param createdAt  创建时间
+     * @return 带标识的任务记录
+     * @throws IllegalArgumentException 会话不存在，或该会话已经绑定任务
+     */
+    TaskRecord createTask(SessionId sessionId, String agentKey, String callerRef, String scopeRef, String goal,
+            String acceptance, Instant createdAt);
+
+    /**
+     * 按标识读任务。
+     *
+     * @param taskId 任务标识
+     * @return 任务记录，不存在时为空
+     */
+    Optional<TaskRecord> task(String taskId);
+
+    /**
+     * 按会话读任务。任务与会话一一对应，所以最多一条。
+     *
+     * @param sessionId 会话标识
+     * @return 任务记录，没有绑定任务时为空
+     */
+    Optional<TaskRecord> taskBySession(SessionId sessionId);
+
+    /**
+     * 按作用域列出任务，按创建时间升序，最多 limit 条。管理类查询必须带作用域。
+     *
+     * @param scopeRef 作用域引用，不能为空白
+     * @param limit    最多取几条，必须是正数
+     * @return 任务记录
+     * @throws IllegalArgumentException 作用域缺失，或返回条数不是正数
+     */
+    List<TaskRecord> tasks(String scopeRef, int limit);
+
+    /**
+     * 关闭任务：写入关闭时间，已经关闭时是空操作。任务关闭不改变它下面运行的状态。
+     *
+     * @param taskId   任务标识
+     * @param closedAt 关闭时间
+     * @return 本次调用首次关闭任务时为 true
+     */
+    boolean closeTask(String taskId, Instant closedAt);
+
+    /**
+     * 按运行读等待记录。
+     *
+     * @param runId 运行标识
+     * @return 等待记录，没有等待时为空
+     */
+    Optional<RunWaitRecord> runWait(RunId runId);
+
+    /**
+     * 取已经到期、尚未关闭的等待记录，按截止时间升序，最多 limit 条。唤醒巡检用它发现需要推进的运行。
+     *
+     * @param now   当前时间
+     * @param limit 最多取几条，必须是正数
+     * @return 到期的等待记录
+     */
+    List<RunWaitRecord> dueRunWaits(Instant now, int limit);
+
+    /**
+     * 投递一个信号：把信号键交给运行的等待。这是外部驱动的写入，发生在持有者之外。
+     *
+     * 等待不存在时信号作为提前信号保存，运行睡下时立即消费；等待存在时只接受等待声明的信号键。
+     * 同一个键只服务一次等待，重复投递不会再次唤醒。
+     *
+     * @param runId     运行标识
+     * @param signalKey 信号键
+     * @param at        投递时间
+     * @return 投递结论：已送达、重复、无效、已关闭或未找到
+     */
+    SignalDelivery deliverSignal(RunId runId, String signalKey, Instant at);
+
+    /**
+     * 关闭等待：写入状态与关闭时间，并清除运行的唤醒时间。等待不存在或已经关闭时返回 false。
+     * 这是外部驱动或管理类写入，取消与超时收口都走它。
+     *
+     * @param runId    运行标识
+     * @param status   关闭后的等待状态
+     * @param closedAt 关闭时间
+     * @return 本次调用关闭了一个未关闭的等待时为 true
+     */
+    boolean closeRunWait(RunId runId, String status, Instant closedAt);
+
+    /**
+     * 取消一个挂起中的运行：直接进入已取消并写终态，同时关闭等待、清除唤醒时间。
+     * 只有运行仍在挂起、已经登记取消请求，并且没有持有者握着这次运行的执行权时才生效。
+     * 取消之后投递的信号不再唤醒这个运行。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时刻
+     * @return 本次调用把运行推进到已取消时为 true
+     */
+    boolean cancelWaiting(RunId runId, Instant finishedAt);
+
+    /**
+     * 读一个运行的全部审批记录，按创建顺序。
+     *
+     * @param runId 运行标识
+     * @return 审批记录列表，没有时为空列表
+     */
+    List<ApprovalRecord> approvals(RunId runId);
+
+    /**
+     * 按作用域列出待确认的审批，按创建时间升序，最多 limit 条。管理类查询必须带作用域。
+     *
+     * @param scopeRef 作用域引用
+     * @param limit    最多取几条，必须是正数
+     * @return 待确认的审批记录
+     */
+    List<ApprovalRecord> pendingApprovals(String scopeRef, int limit);
+
+    /**
+     * 按作用域、状态与创建时间列出审批，按创建时间升序，最多 limit 条。管理类查询必须带作用域。
+     *
+     * 这是审批域服务的只读查询入口。状态为空表示不限状态；起止时间为空表示不限时间，两端都是闭区间。
+     *
+     * @param scopeRef 作用域引用
+     * @param status   审批状态，可空
+     * @param from     创建时间下界，可空
+     * @param to       创建时间上界，可空
+     * @param limit    最多取几条，必须是正数
+     * @return 审批记录
+     */
+    List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to, int limit);
+
+    /**
+     * 按作用域、状态与创建时间列出审批，并从游标之后继续，按（创建时间、运行标识、调用标识）升序。
+     *
+     * 游标为上一页最后一条的创建时间、运行标识与调用标识；三者都为空表示第一页。三者一起构成稳定顺序，
+     * 同一创建时间下的多条审批不会漏发或重发。管理类查询必须带作用域。
+     *
+     * @param scopeRef       作用域引用
+     * @param status         审批状态，可空
+     * @param from           创建时间下界，可空
+     * @param to             创建时间上界，可空
+     * @param afterCreatedAt 游标的创建时间，第一页为空
+     * @param afterRunId     游标的运行标识，第一页为空
+     * @param afterCallId    游标的调用标识，第一页为空
+     * @param limit          最多取几条，必须是正数
+     * @return 审批记录
+     * @throws IllegalArgumentException 作用域缺失、游标部分缺失或返回条数不是正数
+     */
+    List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to,
+            Instant afterCreatedAt, RunId afterRunId, String afterCallId, int limit);
+
+    /**
+     * 记录一次审批决定：把待确认的审批改为新状态并记下审批人、决定理由与决定时间。
+     *
+     * 这是外部驱动的管理类写入，发生在运行挂起、没有持有者的时候。它只更新审批行，不写条目；
+     * 唤醒后的持有者以 approval.decided 条目把决定落成事实。影响行数为 1 才算生效，已经决定或不存在时返回 false。
+     *
+     * @param runId        运行标识
+     * @param callId       工具调用标识
+     * @param status       决定后的状态，不能是待确认
+     * @param approverRef  审批人标识
+     * @param reason       决定理由，可空
+     * @param decidedAt    决定时间
+     * @return 本次调用把审批从待确认推进到终态时为 true
+     */
+    boolean recordApprovalDecision(RunId runId, String callId, ApprovalStatus status, String approverRef,
+            String reason, Instant decidedAt);
+
+    /**
+     * 按原运行取它的后继运行。恢复游标记在运行行上，一个原运行最多对应一个后继运行。
+     *
+     * @param runId 原运行标识
+     * @return 后继运行记录，还没有时为 empty
+     */
+    Optional<RunRecord> successorOf(RunId runId);
+
+    /**
+     * 读一个原运行的全部对账记录，按决定时间升序。
+     *
+     * @param runId 原运行标识
+     * @return 对账记录列表，没有时为空列表
+     */
+    List<ReconciliationRecord> reconciliations(RunId runId);
+
+    /**
+     * 按运行与调用读一条对账记录。
+     *
+     * @param runId  原运行标识
+     * @param callId 调用标识
+     * @return 对账记录，没有裁决时为空
+     */
+    Optional<ReconciliationRecord> reconciliation(RunId runId, String callId);
+
+    /**
+     * 按作用域与受理时间列出还在等待人工裁决的对账运行，按受理时间升序，最多 limit 条。
+     *
+     * 待对账指运行以 RECONCILIATION_REQUIRED 结束、且还没有任何对账记录。管理类查询必须带作用域。
+     *
+     * @param scopeRef 作用域引用
+     * @param from     受理时间下界，可空
+     * @param to       受理时间上界，可空
+     * @param limit    最多取几条，必须是正数
+     * @return 待对账的运行记录
+     */
+    List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, int limit);
+
+    /**
+     * 按作用域与受理时间列出待对账运行，并从游标之后继续，按（受理时间、运行标识）升序。
+     *
+     * 游标为上一页最后一条的受理时间与运行标识；二者都为空表示第一页。二者一起构成稳定顺序，
+     * 同一受理时间下的多个运行不会漏发或重发。管理类查询必须带作用域。
+     *
+     * @param scopeRef       作用域引用
+     * @param from           受理时间下界，可空
+     * @param to             受理时间上界，可空
+     * @param afterCreatedAt 游标的受理时间，第一页为空
+     * @param afterRunId     游标的运行标识，第一页为空
+     * @param limit          最多取几条，必须是正数
+     * @return 待对账的运行记录
+     * @throws IllegalArgumentException 作用域缺失、游标部分缺失或返回条数不是正数
+     */
+    List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, Instant afterCreatedAt,
+            RunId afterRunId, int limit);
+
+    /**
+     * 按作用域、裁决与决定时间列出已裁决的对账记录，按决定时间升序，最多 limit 条。
+     * 裁决为空表示不限结论；起止时间为空表示不限时间，两端都是闭区间。管理类查询必须带作用域。
+     *
+     * @param scopeRef 作用域引用
+     * @param decision 裁决，可空
+     * @param from     决定时间下界，可空
+     * @param to       决定时间上界，可空
+     * @param limit    最多取几条，必须是正数
+     * @return 对账记录
+     */
+    List<ReconciliationRecord> queryReconciliations(String scopeRef, ReconciliationDecision decision, Instant from,
+            Instant to, int limit);
+
+    /**
+     * 记录一次对账裁决：原运行与调用标识组合唯一，只写入一次。
+     *
+     * 这是外部驱动的管理类写入，发生在原运行已经失败、没有持有者的时候。它只写对账行，不写条目；
+     * 后继运行的持有者在启动提交里以 reconciliation.decided 条目把裁决落成事实。
+     *
+     * @param record 对账记录
+     * @return 本次写入生效时为 true，已经裁决过时为 false
+     */
+    boolean recordReconciliationDecision(ReconciliationRecord record);
+
+    /**
+     * 追加一条运行尝试记录：运行与尝试序号的组合唯一。
+     *
+     * 这是执行事实的独立写入，发生在模型尝试结束时。它不追加条目、不改运行状态，所以不走持有者提交；
+     * 适配器写入失败时抛出 StorageException。重复的尝试序号违反约束，由调用方决定是否忽略。
+     *
+     * @param attempt 尝试记录
+     */
+    void appendRunAttempt(RunAttemptRecord attempt);
+
+    /**
+     * 读一个运行的全部模型尝试，按尝试序号升序。
+     *
+     * @param runId 运行标识
+     * @return 尝试记录列表，没有时为空列表
+     */
+    List<RunAttemptRecord> runAttempts(RunId runId);
+
+    /**
+     * 删除开始时间早于截止时刻的尝试记录，返回删除行数。清理任务按保留期调用它，不删除条目。
+     *
+     * @param cutoff 截止时刻
+     * @return 删除的尝试记录数
+     */
+    default int deleteRunAttemptsBefore(Instant cutoff) {
+        return deleteRunAttemptsBefore(cutoff, Integer.MAX_VALUE);
+    }
+
+    /**
+     * 有上限地删除开始时间早于截止时刻的尝试记录，返回删除行数。清理任务分批调用它，单次不把库压满。
+     *
+     * @param cutoff 截止时刻
+     * @param limit  本次最多删除几行，必须是正数
+     * @return 删除的尝试记录数
+     */
+    int deleteRunAttemptsBefore(Instant cutoff, int limit);
+
+    /**
+     * 读一个作用域在某个周期的配额用量。
+     *
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @return 配额用量，还没有记录时为空
+     */
+    Optional<QuotaUsage> quotaUsage(String scopeRef, Instant periodStart);
+
+    /**
+     * 原子累加配额用量：没有记录时新建，有记录时在存储里累加。受理写库后、调度前的预占与运行结束的结算都用它，
+     * 每次都返回累加后的完整用量。这是配额预占的例外入口，发生在调度之前。
+     *
+     * @param scopeRef    作用域引用
+     * @param callerRef   调用者标识
+     * @param periodStart 周期起点
+     * @param runs        本次增加或减少的运行次数，可以为负数
+     * @param tokens      本次增加或减少的 token 数，可以为负数
+     * @param updatedAt   更新时间
+     * @return 累加后的配额用量
+     */
+    QuotaUsage addQuotaUsage(String scopeRef, String callerRef, Instant periodStart, int runs, long tokens,
+            Instant updatedAt);
+
+    /**
+     * 保存一个大对象：内容哈希已经存在时复用，不覆盖已有内容。
+     *
+     * @param blob 大对象记录
+     * @return 本次写入了一个新大对象时为 true
+     */
+    boolean saveBlob(BlobRecord blob);
+
+    /**
+     * 按内容哈希读大对象。
+     *
+     * @param sha256 内容哈希
+     * @return 大对象记录，不存在时为空
+     */
+    Optional<BlobRecord> blob(String sha256);
+
+    /**
+     * 按内容哈希删除大对象。删除不存在的哈希时返回 false。
+     *
+     * @param sha256 内容哈希
+     * @return 删除了一行时为 true
+     */
+    boolean deleteBlob(String sha256);
+
+    /**
+     * 读一个运行里属于某个编排节点或阶段的条目，按顺序号升序。
+     *
+     * @param runId  运行标识
+     * @param nodeId 节点或阶段标识
+     * @return 条目列表，没有时为空列表
+     */
+    List<Entry> entriesByNode(RunId runId, String nodeId);
+
+    /**
      * 一条已经过期的执行权：哪个会话、当时握着的运行、租约在什么时候到期。
      *
      * @param sessionId  会话标识
@@ -272,18 +648,56 @@ public interface ExecutionStore {
      * @param configHash 钉住的配置快照哈希
      * @param input      用户输入
      * @param createdAt  受理时间
+     * @param scopeRef   宿主传入的作用域引用，不带时为空
+     * @param resumeFromRunId 后继运行继承的原运行，不是后继运行时为空
+     * @param resumeSeq  后继运行从哪一条条目之后继续，不是后继运行时为 0
      */
     record RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
-            Instant createdAt) {
+            Instant createdAt, String scopeRef, RunId resumeFromRunId, long resumeSeq) {
 
         /**
-         * 校验调用者、配置快照哈希、用户输入与受理时间存在。
+         * 校验调用者、配置快照哈希、用户输入与受理时间存在；续跑游标与来源运行一致。
          */
         public RunDraft {
             Objects.requireNonNull(callerRef, "调用者标识不能为空");
             Objects.requireNonNull(configHash, "配置快照哈希不能为空");
             Objects.requireNonNull(input, "用户输入不能为空");
             Objects.requireNonNull(createdAt, "受理时间不能为空");
+            if (resumeFromRunId == null && resumeSeq != 0L) {
+                throw new IllegalArgumentException("不是后继运行就不能带续跑游标，实际是 " + resumeSeq);
+            }
+            if (resumeFromRunId != null && resumeSeq < 1L) {
+                throw new IllegalArgumentException("后继运行的续跑游标必须是正数，实际是 " + resumeSeq);
+            }
+        }
+
+        /**
+         * 不带续跑游标的受理内容，兼容一期与普通运行。
+         *
+         * @param callerRef  调用者标识
+         * @param requestId  请求标识
+         * @param configHash 钉住的配置快照哈希
+         * @param input      用户输入
+         * @param createdAt  受理时间
+         * @param scopeRef   宿主传入的作用域引用，不带时为空
+         */
+        public RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
+                Instant createdAt, String scopeRef) {
+            this(callerRef, requestId, configHash, input, createdAt, scopeRef, null, 0L);
+        }
+
+        /**
+         * 不带作用域与续跑游标的受理内容，兼容一期与尚未接入作用域的调用方。
+         *
+         * @param callerRef  调用者标识
+         * @param requestId  请求标识
+         * @param configHash 钉住的配置快照哈希
+         * @param input      用户输入
+         * @param createdAt  受理时间
+         */
+        public RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
+                Instant createdAt) {
+            this(callerRef, requestId, configHash, input, createdAt, null, null, 0L);
         }
     }
 
@@ -291,7 +705,8 @@ public interface ExecutionStore {
      * 一次提交里的一条写入。
      */
     sealed interface Write permits AppendEntry, AppendToolLedger, PermitToolLedger, FinishToolLedger, UpdateRun,
-            ReleaseExecutionRight, UpdateProgress, ConsumeRunInputs {
+            ReleaseExecutionRight, UpdateProgress, ConsumeRunInputs, OpenRunWait, CloseRunWait, AppendApproval,
+            DecideApproval, AppendRunAttempt {
     }
 
     /**
@@ -390,6 +805,100 @@ public interface ExecutionStore {
             if (consumedSeq < 1L) {
                 throw new IllegalArgumentException("落成条目的顺序号必须是正数，实际是 " + consumedSeq);
             }
+        }
+    }
+
+    /**
+     * 开启一次等待：写入等待记录，消费已经提前到达的信号，并把运行的唤醒时间设为截止时间或最早信号到达时间。
+     * 运行已有未关闭的等待时整批作废；已经关闭的等待可以被新等待覆盖。
+     *
+     * @param waitRecord 等待记录
+     */
+    record OpenRunWait(RunWaitRecord waitRecord) implements Write {
+
+        /**
+         * 校验等待记录存在，且属于本次提交的运行。
+         */
+        public OpenRunWait {
+            Objects.requireNonNull(waitRecord, "等待记录不能为空");
+        }
+    }
+
+    /**
+     * 关闭本次运行的等待：写入状态与关闭时间，并清除唤醒时间。运行没有等待时整批作废。
+     *
+     * @param status   关闭后的等待状态
+     * @param closedAt 关闭时间
+     */
+    record CloseRunWait(String status, Instant closedAt) implements Write {
+
+        /**
+         * 校验状态非空白、关闭时间存在。
+         */
+        public CloseRunWait {
+            Objects.requireNonNull(status, "等待状态不能为空");
+            Objects.requireNonNull(closedAt, "关闭时间不能为空");
+            if (status.isBlank()) {
+                throw new IllegalArgumentException("等待状态不能为空白");
+            }
+        }
+    }
+
+    /**
+     * 追加一条待确认的审批。运行与调用标识的组合在存储里唯一。
+     *
+     * @param approval 审批记录
+     */
+    record AppendApproval(ApprovalRecord approval) implements Write {
+
+        /**
+         * 校验审批记录存在。
+         */
+        public AppendApproval {
+            Objects.requireNonNull(approval, "审批记录不能为空");
+        }
+    }
+
+    /**
+     * 记录审批决定：把待确认的审批改为新状态并记下审批人、理由与决定时间。记录不存在或已经决定时整批作废。
+     *
+     * 这是持有者在等待之外补记决定的写法；运行挂起、没有持有者时用端口上的管理类写入。
+     *
+     * @param callId      工具调用标识
+     * @param status      决定后的状态，不能是待确认
+     * @param approverRef 审批人标识
+     * @param reason      决定理由，可空
+     * @param decidedAt   决定时间
+     */
+    record DecideApproval(String callId, String status, String approverRef, String reason, Instant decidedAt)
+            implements Write {
+
+        /**
+         * 校验调用标识、状态、审批人与决定时间存在，状态已经离开待确认。
+         */
+        public DecideApproval {
+            Objects.requireNonNull(callId, "调用标识不能为空");
+            Objects.requireNonNull(status, "审批状态不能为空");
+            Objects.requireNonNull(approverRef, "审批人标识不能为空");
+            Objects.requireNonNull(decidedAt, "决定时间不能为空");
+            if (!ApprovalStatus.fromCode(status).decided()) {
+                throw new IllegalArgumentException("决定后的审批状态不能是待确认");
+            }
+        }
+    }
+
+    /**
+     * 追加一条运行尝试记录。运行与尝试序号的组合在存储里唯一。
+     *
+     * @param attempt 运行尝试记录
+     */
+    record AppendRunAttempt(RunAttemptRecord attempt) implements Write {
+
+        /**
+         * 校验尝试记录存在。
+         */
+        public AppendRunAttempt {
+            Objects.requireNonNull(attempt, "运行尝试记录不能为空");
         }
     }
 

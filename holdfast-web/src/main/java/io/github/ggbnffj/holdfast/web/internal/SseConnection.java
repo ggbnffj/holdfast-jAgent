@@ -428,6 +428,19 @@ final class SseConnection {
     }
 
     /**
+     * 收到广播唤醒：立即安排一次补读。连接已经关闭时是无操作。
+     */
+    void wake() {
+        boolean open;
+        synchronized (deliveryLock) {
+            open = !closed;
+        }
+        if (open) {
+            schedulePoll();
+        }
+    }
+
+    /**
      * 记录这次连接丢弃的事件数，供遥测适配器转成指标。
      */
     private void logDropped() {

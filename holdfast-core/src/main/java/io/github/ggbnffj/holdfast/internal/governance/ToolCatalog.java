@@ -1,8 +1,11 @@
 package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolExecutionMode;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.UnknownOutcome;
+import io.github.ggbnffj.holdfast.port.BlobRecord;
+import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -33,9 +36,10 @@ import java.util.concurrent.TimeoutException;
  *
  * 职责说明：
  * 注册时扫描 @AgentTool 方法并生成参数结构；调用时解析参数 JSON、校验结构、按白名单与宿主权限策略裁定，
- * 再按确认策略决定拒绝还是执行。写工具通过检查后只标记为需要放行，由运行层先做放行提交；
- * 执行在带超时的工具线程上完成，最后把结果截断成落库上限之内的文本。参数不合法、权限拒绝、需要确认、
- * 超时、工具抛异常与序列化失败都变成失败的调用结论，由运行层写成工具结果条目回传模型，运行本身继续。
+ * 写工具通过检查后只标记为需要放行，由运行层先做放行提交；需要人工确认与否由运行层在准备阶段询问审批策略，
+ * 本类只标出显式免确认的工具。执行在带超时的工具线程上完成，最后把结果截断成落库上限之内的文本。
+ * 参数不合法、权限拒绝、超时、工具抛异常与序列化失败都变成失败的调用结论，由运行层写成工具结果条目回传模型，
+ * 运行本身继续。
  *
  * 约束说明：
  * 名称在注册表里唯一；白名单里的工具必须在注册表里。工具线程数上限由每实例并发运行上限决定。
@@ -64,6 +68,12 @@ public final class ToolCatalog {
     /** 工具结果无法序列化。 */
     private static final String SERIALIZE_FAILED = "工具结果无法序列化：";
 
+    /** 大对象转存失败时的说明。 */
+    private static final String BLOB_FAILED = "工具结果转存大对象失败，退回内联截断：";
+
+    /** 大对象内容类型。 */
+    private static final String BLOB_CONTENT_TYPE = "text/plain";
+
     /** 工具调用超时的说明。 */
     private static final String TIMEOUT = "工具调用超时，超过 ";
 
@@ -78,9 +88,6 @@ public final class ToolCatalog {
 
     /** 模型调用了不在智能体白名单里的工具。 */
     private static final String OUTSIDE_ALLOWED = "工具不在智能体的白名单里：";
-
-    /** 写与敏感工具需要人工确认，一期没有确认机制。 */
-    private static final String APPROVAL_REQUIRED = "写与敏感工具需要人工确认，一期没有确认机制，已拒绝：";
 
     /** 宿主权限策略拒绝了一次调用。 */
     private static final String POLICY_REJECTED = "权限策略拒绝了这个工具调用：";
@@ -118,8 +125,14 @@ public final class ToolCatalog {
     /** 宿主权限策略，默认白名单内允许。 */
     private final ToolPermissionPolicy policy;
 
+    /** 大对象存储，没有启用时为空。 */
+    private final BlobStore blobStore;
+
+    /** 转存大对象的字节阈值，零表示不转存。 */
+    private final int blobThresholdBytes;
+
     /**
-     * 用 JSON 编解码端口、执行器、全局超时、结果上限与权限策略构造。
+     * 用 JSON 编解码端口、执行器、全局超时、结果上限与权限策略构造，不启用大对象转存。
      *
      * @param codec           JSON 编解码端口
      * @param executor        工具执行器
@@ -129,6 +142,22 @@ public final class ToolCatalog {
      */
     public ToolCatalog(JsonCodec codec, ToolExecutor executor, Duration defaultTimeout, int maxResultBytes,
             ToolPermissionPolicy policy) {
+        this(codec, executor, defaultTimeout, maxResultBytes, policy, null, 0);
+    }
+
+    /**
+     * 用 JSON 编解码端口、执行器、全局超时、结果上限、权限策略与大对象存储构造。
+     *
+     * @param codec           JSON 编解码端口
+     * @param executor        工具执行器
+     * @param defaultTimeout  全局单次调用超时
+     * @param maxResultBytes  工具结果落库的字节上限
+     * @param policy          宿主权限策略
+     * @param blobStore       大对象存储，为空表示不转存
+     * @param blobThresholdBytes 转存阈值，零表示不转存
+     */
+    public ToolCatalog(JsonCodec codec, ToolExecutor executor, Duration defaultTimeout, int maxResultBytes,
+            ToolPermissionPolicy policy, BlobStore blobStore, int blobThresholdBytes) {
         this.codec = codec;
         this.executor = Objects.requireNonNull(executor, "工具执行器不能为空");
         this.defaultTimeout = Objects.requireNonNull(defaultTimeout, "工具超时不能为空");
@@ -139,7 +168,12 @@ public final class ToolCatalog {
         if (maxResultBytes < 1) {
             throw new IllegalArgumentException("工具结果上限必须为正数");
         }
+        if (blobThresholdBytes < 0) {
+            throw new IllegalArgumentException("大对象阈值不能为负数");
+        }
         this.maxResultBytes = maxResultBytes;
+        this.blobStore = blobStore;
+        this.blobThresholdBytes = blobThresholdBytes;
     }
 
     /**
@@ -163,6 +197,21 @@ public final class ToolCatalog {
      */
     public boolean isEmpty() {
         return tools.isEmpty();
+    }
+
+    /**
+     * 全部写风险工具的名称。DAG 编译时用它校验写节点是否如实声明了写标记。
+     *
+     * @return 写风险工具名集合
+     */
+    public Set<String> writeRiskNames() {
+        Set<String> names = new java.util.LinkedHashSet<>(tools.size());
+        for (RegisteredTool tool : tools.values()) {
+            if (tool.riskLevel() != RiskLevel.READ_ONLY) {
+                names.add(tool.name());
+            }
+        }
+        return Set.copyOf(names);
     }
 
     /**
@@ -196,6 +245,28 @@ public final class ToolCatalog {
     public Optional<UnknownOutcome> unknownOutcomeOf(String name) {
         RegisteredTool tool = tools.get(name);
         return tool == null ? Optional.empty() : Optional.of(tool.onUnknownOutcome());
+    }
+
+    /**
+     * 按名取执行方式。
+     *
+     * @param name 工具名
+     * @return 执行方式，没有登记时为空
+     */
+    public Optional<ToolExecutionMode> executionModeOf(String name) {
+        RegisteredTool tool = tools.get(name);
+        return tool == null ? Optional.empty() : Optional.of(tool.executionMode());
+    }
+
+    /**
+     * 按名取是否显式免确认。
+     *
+     * @param name 工具名
+     * @return 显式免确认时为 true，没有登记时为空
+     */
+    public Optional<Boolean> approvalExemptOf(String name) {
+        RegisteredTool tool = tools.get(name);
+        return tool == null ? Optional.empty() : Optional.of(tool.approvalExempt());
     }
 
     /**
@@ -261,10 +332,8 @@ public final class ToolCatalog {
         if (denial.isPresent()) {
             return rejected(toolName, denial.get());
         }
-        if (tool.requiresApproval()) {
-            return ToolCallPlan.rejected(toolName, ToolInvocation.failed(APPROVAL_REQUIRED + toolName), true);
-        }
-        return ToolCallPlan.ready(tool, bound, tool.riskLevel() != RiskLevel.READ_ONLY);
+        return ToolCallPlan.ready(tool, bound, tool.riskLevel() != RiskLevel.READ_ONLY, tool.approvalExempt(),
+                tool.executionMode() == ToolExecutionMode.SEQUENTIAL, context.callId());
     }
 
     /**
@@ -275,7 +344,7 @@ public final class ToolCatalog {
      * @return 被拒绝的计划
      */
     private static ToolCallPlan rejected(String toolName, ToolInvocation rejection) {
-        return ToolCallPlan.rejected(toolName, rejection, false);
+        return ToolCallPlan.rejected(toolName, rejection);
     }
 
     /**
@@ -299,12 +368,26 @@ public final class ToolCatalog {
      * @throws IllegalStateException 计划已经被拒绝
      */
     public ToolExecution execute(ToolCallPlan plan, CancellationToken cancellation) {
+        return execute(plan, cancellation, null);
+    }
+
+    /**
+     * 执行一个已经准备好的调用，并把可选的节点超时收紧到工具自身的超时之内。
+     * 实际等待取工具超时（没有单独声明时取全局工具超时）与节点超时里更小的一个。
+     *
+     * @param plan         准备好且没有被拒绝的计划
+     * @param cancellation 取消令牌
+     * @param nodeTimeout  节点声明的超时，没有时为空
+     * @return 调用结论与退出信号
+     * @throws IllegalStateException 计划已经被拒绝
+     */
+    public ToolExecution execute(ToolCallPlan plan, CancellationToken cancellation, Duration nodeTimeout) {
         Objects.requireNonNull(plan, "工具调用计划不能为空");
         Objects.requireNonNull(cancellation, "取消令牌不能为空");
         if (plan.rejection().isPresent()) {
             throw new IllegalStateException("被拒绝的调用不能执行：" + plan.toolName());
         }
-        return execute(plan.tool, plan.bound, plan.toolName(), cancellation);
+        return execute(plan.tool, plan.bound, plan.callId(), cancellation, nodeTimeout);
     }
 
     /**
@@ -365,6 +448,21 @@ public final class ToolCatalog {
      */
     private ToolExecution execute(RegisteredTool tool, Object[] bound, String callId,
             CancellationToken cancellation) {
+        return execute(tool, bound, callId, cancellation, null);
+    }
+
+    /**
+     * 在工具线程上执行方法，等待上限取工具超时与可选节点超时里更小的一个。
+     *
+     * @param tool         工具
+     * @param bound        方法实参
+     * @param callId       调用标识
+     * @param cancellation 取消令牌
+     * @param nodeTimeout  节点声明的超时，没有时为空
+     * @return 调用结论与退出信号
+     */
+    private ToolExecution execute(RegisteredTool tool, Object[] bound, String callId,
+            CancellationToken cancellation, Duration nodeTimeout) {
         if (cancellation.isCancelled()) {
             return new ToolExecution(ToolInvocation.cancelled(CANCELLED_RESULT), callId, EXITED);
         }
@@ -387,6 +485,9 @@ public final class ToolCatalog {
         }
         long timeoutMs = tool.timeoutMs() > 0
                 ? tool.timeoutMs() : Math.max(1L, defaultTimeout.toMillis());
+        if (nodeTimeout != null) {
+            timeoutMs = Math.min(timeoutMs, Math.max(1L, nodeTimeout.toMillis()));
+        }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         try {
             while (true) {
@@ -503,14 +604,25 @@ public final class ToolCatalog {
             }
         }
         ToolResults.Result truncated = ToolResults.truncate(content, maxResultBytes);
+        if (blobStore != null && blobThresholdBytes > 0 && BlobStore.utf8Length(content) > blobThresholdBytes) {
+            try {
+                BlobRecord blob = blobStore.put(BLOB_CONTENT_TYPE, content);
+                String reference = BlobStore.reference(blob.sha256());
+                return ToolInvocation.succeeded(truncated.content() + "\n[大对象引用 " + reference + "]", true,
+                        reference);
+            } catch (RuntimeException exception) {
+                LOGGER.warn(BLOB_FAILED + exception.getMessage());
+            }
+        }
         return ToolInvocation.succeeded(truncated.content(), truncated.truncated());
     }
 
     /**
-     * 一次工具调用的准备结果：可以执行并说明是否需要放行，或者已经被拒绝并带上结果。
+     * 一次工具调用的准备结果：可以执行并说明是否需要放行与是否免确认，或者已经被拒绝并带上结果。
      *
      * 约束说明：
-     * 被拒绝的计划不能执行；需要放行的计划必须先由运行层完成放行提交。属于内核内部，不在公开面上。
+     * 被拒绝的计划不能执行；需要放行的计划必须先由运行层完成放行提交；显式免确认的工具跳过审批策略。
+     * 属于内核内部，不在公开面上。
      *
      * @author liushuo
      * @date 2026/12/06
@@ -519,6 +631,9 @@ public final class ToolCatalog {
 
         /** 工具名。 */
         private final String toolName;
+
+        /** 调用标识，执行结论与遗留遥测使用；被拒绝的计划沿用工具名。 */
+        private final String callId;
 
         /** 可以执行的工具，被拒绝时为空。 */
         private final RegisteredTool tool;
@@ -529,42 +644,48 @@ public final class ToolCatalog {
         /** 拒绝结论，可以执行时为空。 */
         private final ToolInvocation rejection;
 
-        /** 拒绝是否来自确认策略。 */
-        private final boolean approvalRejected;
+        /** 是否显式声明免确认。 */
+        private final boolean approvalExempt;
 
         /** 执行前是否必须先放行。 */
         private final boolean requiresPermit;
 
+        /** 是否显式要求顺序执行。 */
+        private final boolean sequential;
+
         /**
-         * 用工具名、可执行的工具或拒绝结论构造一个计划。
+         * 用工具名、调用标识、可执行的工具或拒绝结论构造一个计划。
          *
-         * @param toolName         工具名
-         * @param tool             可以执行的工具，被拒绝时为空
-         * @param bound            方法实参，被拒绝时为空
-         * @param rejection        拒绝结论，可以执行时为空
-         * @param approvalRejected 拒绝是否来自确认策略
-         * @param requiresPermit   执行前是否必须先放行
+         * @param toolName       工具名
+         * @param callId         调用标识
+         * @param tool           可以执行的工具，被拒绝时为空
+         * @param bound          方法实参，被拒绝时为空
+         * @param rejection      拒绝结论，可以执行时为空
+         * @param approvalExempt 是否显式声明免确认
+         * @param requiresPermit 执行前是否必须先放行
+         * @param sequential     是否显式要求顺序执行
          */
-        private ToolCallPlan(String toolName, RegisteredTool tool, Object[] bound, ToolInvocation rejection,
-                boolean approvalRejected, boolean requiresPermit) {
+        private ToolCallPlan(String toolName, String callId, RegisteredTool tool, Object[] bound,
+                ToolInvocation rejection, boolean approvalExempt, boolean requiresPermit, boolean sequential) {
             this.toolName = toolName;
+            this.callId = callId;
             this.tool = tool;
             this.bound = bound;
             this.rejection = rejection;
-            this.approvalRejected = approvalRejected;
+            this.approvalExempt = approvalExempt;
             this.requiresPermit = requiresPermit;
+            this.sequential = sequential;
         }
 
         /**
          * 一个被拒绝的计划。
          *
-         * @param toolName        工具名
-         * @param rejection       拒绝结论
-         * @param approvalRejected 是否因为需要确认而拒绝
+         * @param toolName  工具名
+         * @param rejection 拒绝结论
          * @return 计划
          */
-        static ToolCallPlan rejected(String toolName, ToolInvocation rejection, boolean approvalRejected) {
-            return new ToolCallPlan(toolName, null, null, rejection, approvalRejected, false);
+        static ToolCallPlan rejected(String toolName, ToolInvocation rejection) {
+            return new ToolCallPlan(toolName, toolName, null, null, rejection, false, false, false);
         }
 
         /**
@@ -573,10 +694,15 @@ public final class ToolCatalog {
          * @param tool           工具
          * @param bound          方法实参
          * @param requiresPermit 执行前是否必须先放行
+         * @param approvalExempt 是否显式声明免确认
+         * @param sequential     是否显式要求顺序执行
+         * @param callId         调用标识
          * @return 计划
          */
-        static ToolCallPlan ready(RegisteredTool tool, Object[] bound, boolean requiresPermit) {
-            return new ToolCallPlan(tool.name(), tool, bound, null, false, requiresPermit);
+        static ToolCallPlan ready(RegisteredTool tool, Object[] bound, boolean requiresPermit,
+                boolean approvalExempt, boolean sequential, String callId) {
+            return new ToolCallPlan(tool.name(), callId, tool, bound, null, approvalExempt, requiresPermit,
+                    sequential);
         }
 
         /**
@@ -589,6 +715,15 @@ public final class ToolCatalog {
         }
 
         /**
+         * 调用标识。
+         *
+         * @return 调用标识
+         */
+        public String callId() {
+            return callId;
+        }
+
+        /**
          * 拒绝结论。
          *
          * @return 被拒绝时为拒绝结论，可以执行时为空
@@ -598,12 +733,12 @@ public final class ToolCatalog {
         }
 
         /**
-         * 拒绝是否来自确认策略：写与敏感工具没有显式声明免确认。
+         * 是否显式声明免确认：显式免确认的工具跳过审批策略。
          *
-         * @return 因为需要确认而拒绝时为 true
+         * @return 显式免确认时为 true
          */
-        public boolean rejectedByApproval() {
-            return approvalRejected;
+        public boolean approvalExempt() {
+            return approvalExempt;
         }
 
         /**
@@ -613,6 +748,15 @@ public final class ToolCatalog {
          */
         public boolean requiresPermit() {
             return requiresPermit;
+        }
+
+        /**
+         * 是否显式要求顺序执行。
+         *
+         * @return 顺序执行时为 true
+         */
+        public boolean sequential() {
+            return sequential;
         }
     }
 }

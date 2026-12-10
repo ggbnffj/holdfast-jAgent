@@ -88,6 +88,17 @@ final class SseEventEncoder {
             tool(data, started.callId(), started.toolName(), started.status().name());
         } else if (event instanceof AgentEvent.ToolCompleted completed) {
             tool(data, completed.callId(), completed.toolName(), completed.status().name());
+        } else if (event instanceof AgentEvent.ApprovalRequested requested) {
+            data.put("callId", requested.callId());
+            data.put("toolName", requested.toolName());
+            data.put("riskLevel", requested.riskLevel().name());
+            data.put("deadline", requested.deadline() == null ? null : requested.deadline().toString());
+        } else if (event instanceof AgentEvent.ApprovalDecided decided) {
+            data.put("callId", decided.callId());
+            data.put("status", decided.status().name());
+            data.put("approverRef", decided.approverRef());
+            data.put("reason", decided.reason());
+            data.put("decidedAt", decided.decidedAt() == null ? null : decided.decidedAt().toString());
         } else if (event instanceof AgentEvent.RunFinishing finishing) {
             data.put("cause", finishing.cause().name());
         } else if (event instanceof AgentEvent.RunCompleted completed) {

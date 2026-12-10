@@ -4,10 +4,13 @@ import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
+import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,6 +49,92 @@ final class LoggingRunTelemetry implements RunTelemetry {
     @Override
     public void runQueued(RunId runId, ConfigSnapshotHash configHash) {
         LOGGER.info("run.queued runId={} configHash={}", runId.value(), configHash.value());
+    }
+
+    /**
+     * 一次请求被路由。接口说明见运行遥测。
+     *
+     * @param runId         运行标识
+     * @param agentKey      选中的智能体键
+     * @param configVersion 配置版本名
+     * @param variant       A/B 分配标识
+     */
+    @Override
+    public void requestRouted(RunId runId, String agentKey, String configVersion, String variant) {
+        LOGGER.info("run.route.decided runId={} agentKey={} configVersion={} variant={}", runId.value(), agentKey,
+                configVersion, variant);
+    }
+
+    /**
+     * 一次技能加载。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     * @param skill 技能名
+     */
+    @Override
+    public void skillLoaded(RunId runId, String skill) {
+        LOGGER.info("run.skill.loaded runId={} skill={}", runId.value(), skill);
+    }
+
+    /**
+     * 一次技能卸载。接口说明见运行遥测。
+     *
+     * @param runId  运行标识
+     * @param skill  技能名
+     * @param reason 卸载原因
+     */
+    @Override
+    public void skillUnloaded(RunId runId, String skill, String reason) {
+        LOGGER.info("run.skill.unloaded runId={} skill={} reason={}", runId.value(), skill, reason);
+    }
+
+    /**
+     * 一次技能加载被拒绝。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     * @param skill 技能名
+     */
+    @Override
+    public void skillLoadRejected(RunId runId, String skill) {
+        LOGGER.warn("run.skill.rejected runId={} skill={}", runId.value(), skill);
+    }
+
+    /**
+     * 一次回放开始。接口说明见运行遥测。
+     *
+     * @param replayRunId   回放运行标识
+     * @param originalRunId 原运行标识
+     * @param mode          回放模式
+     */
+    @Override
+    public void replayStarted(RunId replayRunId, RunId originalRunId, ReplayMode mode) {
+        LOGGER.info("replay.started replayRunId={} originalRunId={} mode={}", replayRunId.value(),
+                originalRunId.value(), mode.name());
+    }
+
+    /**
+     * 一次回放结束。接口说明见运行遥测。
+     *
+     * @param replayRunId      回放运行标识，材料校验失败时为空
+     * @param originalRunId    原运行标识
+     * @param mode             回放模式
+     * @param status           回放运行终态
+     * @param cause            回放结束原因
+     * @param usage            回放累计用量
+     * @param elapsedMillis    回放耗时毫秒数
+     * @param entriesMatch     执行条目序列是否一致
+     * @param completed        回放是否完整执行完成
+     * @param skillHashMatched 技能哈希是否与配置快照一致
+     */
+    @Override
+    public void replayFinished(RunId replayRunId, RunId originalRunId, ReplayMode mode, RunStatus status,
+            FinishCause cause, Usage usage, long elapsedMillis, boolean entriesMatch, boolean completed,
+            boolean skillHashMatched) {
+        LOGGER.info("replay.finished replayRunId={} originalRunId={} mode={} status={} cause={} inputTokens={} "
+                        + "outputTokens={} elapsedMillis={} entriesMatch={} completed={} skillHashMatched={}",
+                replayRunId == null ? "-" : replayRunId.value(), originalRunId.value(), mode.name(), status, cause,
+                usage.inputTokens(), usage.outputTokens(), elapsedMillis, entriesMatch, completed,
+                skillHashMatched);
     }
 
     /**
@@ -99,6 +188,20 @@ final class LoggingRunTelemetry implements RunTelemetry {
     }
 
     /**
+     * 一次并行工具批次。接口说明见运行遥测。
+     *
+     * @param runId       运行标识
+     * @param size        批大小
+     * @param parallelism 并行上限
+     * @param discarded   丢弃数
+     */
+    @Override
+    public void toolBatch(RunId runId, int size, int parallelism, int discarded) {
+        LOGGER.info("run.tool.batch runId={} size={} parallelism={} discarded={}", runId.value(), size, parallelism,
+                discarded);
+    }
+
+    /**
      * 一次存储提交完成。接口说明见运行遥测。
      *
      * @param durationMillis 提交耗时毫秒数
@@ -107,6 +210,39 @@ final class LoggingRunTelemetry implements RunTelemetry {
     @Override
     public void storeCommit(long durationMillis, boolean committed) {
         LOGGER.debug("store.commit durationMillis={} committed={}", durationMillis, committed);
+    }
+
+    /**
+     * 运行挂起。接口说明见运行遥测。
+     *
+     * @param runId  运行标识
+     * @param reason 等待原因
+     */
+    @Override
+    public void runSuspended(RunId runId, String reason) {
+        LOGGER.info("run.suspended runId={} reason={}", runId.value(), reason);
+    }
+
+    /**
+     * 运行从挂起中被唤醒。接口说明见运行遥测。
+     *
+     * @param runId      运行标识
+     * @param cause      唤醒来源
+     * @param waitMillis 等待毫秒数
+     */
+    @Override
+    public void runResumed(RunId runId, ResumeCause cause, long waitMillis) {
+        LOGGER.info("run.resumed runId={} cause={} waitMillis={}", runId.value(), cause, waitMillis);
+    }
+
+    /**
+     * 等待因截止时间先到而结束。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     */
+    @Override
+    public void runWaitTimedOut(RunId runId) {
+        LOGGER.warn("run.wait.timed-out runId={}", runId.value());
     }
 
     /**
@@ -224,5 +360,29 @@ final class LoggingRunTelemetry implements RunTelemetry {
         LOGGER.info("run.model.attempt runId={} channel={} status={} inputTokens={} outputTokens={} costMicros={} "
                         + "elapsedMillis={} firstTokenMillis={} failure={}", runId.value(), channel, status,
                 usage.inputTokens(), usage.outputTokens(), costMicros, elapsedMillis, firstTokenMillis, failure);
+    }
+
+    /**
+     * 一次模型尝试的输出被截断。接口说明见运行遥测。
+     *
+     * @param runId         运行标识
+     * @param originalBytes 截断前的字节数
+     */
+    @Override
+    public void runAttemptTruncated(RunId runId, int originalBytes) {
+        LOGGER.warn("run.model.attempt.truncated runId={} originalBytes={}", runId.value(), originalBytes);
+    }
+
+    /**
+     * 一次人工对账裁决与后继运行。接口说明见运行遥测。
+     *
+     * @param originalRunId  原运行标识
+     * @param decision       人工裁决
+     * @param successorRunId 后继运行标识
+     */
+    @Override
+    public void reconciliationDecided(RunId originalRunId, ReconciliationDecision decision, RunId successorRunId) {
+        LOGGER.info("run.reconciliation.decided originalRunId={} decision={} successorRunId={}",
+                originalRunId.value(), decision, successorRunId.value());
     }
 }

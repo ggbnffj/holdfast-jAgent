@@ -163,7 +163,7 @@ class ToolCatalogTest {
     }
 
     @Test
-    void shouldRejectWriteToolsThatNeedApproval() {
+    void shouldLeaveApprovalToThePolicyAndRequireAPermitForWriteTools() {
         FakeTools tools = new FakeTools();
         ToolCatalog catalog = catalog();
         catalog.register(tools);
@@ -171,12 +171,9 @@ class ToolCatalogTest {
         ToolCatalog.ToolCallPlan plan = catalog.prepare(context(), "write", "{\"text\":\"你好\"}",
                 Set.of("write"), false);
 
-        assertThat(plan.rejectedByApproval()).isTrue();
-        assertThat(plan.requiresPermit()).isFalse();
-        assertThat(plan.rejection()).hasValueSatisfying(invocation -> {
-            assertThat(invocation.status()).isEqualTo(ToolStatus.FAILED);
-            assertThat(invocation.content()).contains("需要人工确认");
-        });
+        assertThat(plan.rejection()).as("确认策略在运行层询问，准备阶段不拒绝").isEmpty();
+        assertThat(plan.approvalExempt()).isFalse();
+        assertThat(plan.requiresPermit()).isTrue();
         assertThat(tools.calls()).isZero();
     }
 
@@ -190,6 +187,7 @@ class ToolCatalogTest {
 
         ToolCatalog.ToolCallPlan plan = catalog.prepare(context(), "writeFree", arguments, allowed, false);
         assertThat(plan.rejection()).isEmpty();
+        assertThat(plan.approvalExempt()).isTrue();
         assertThat(plan.requiresPermit()).isTrue();
         assertThat(tools.calls()).as("准备阶段不执行工具").isZero();
 

@@ -16,11 +16,12 @@ import java.util.Objects;
  * @param runId     产生它的运行
  * @param seq       会话内的顺序号，从 1 起
  * @param turnNo    回合序号，不属于任何回合时为 0
+ * @param nodeId    所属的编排节点或阶段标识，非编排条目为空
  * @param payload   内容
  * @author liushuo
  * @date 2026/12/05
  */
-public record Entry(SessionId sessionId, RunId runId, long seq, int turnNo, EntryPayload payload) {
+public record Entry(SessionId sessionId, RunId runId, long seq, int turnNo, String nodeId, EntryPayload payload) {
 
     /** 顺序号从 1 起，没有 0 号条目。 */
     private static final long FIRST_SEQ = 1L;
@@ -30,9 +31,11 @@ public record Entry(SessionId sessionId, RunId runId, long seq, int turnNo, Entr
     private static final String BAD_SEQ = "顺序号从 1 起，实际是 ";
     /** 回合序号为负数时报告的原因。 */
     private static final String BAD_TURN = "回合序号不能为负数，实际是 ";
+    /** 节点标识为空白时报告的原因。 */
+    private static final String BLANK_NODE = "节点标识不能为空白";
 
     /**
-     * 校验各组成部分存在，顺序号与回合序号不越界。
+     * 校验各组成部分存在，顺序号与回合序号不越界，节点标识非空白。
      */
     public Entry {
         Objects.requireNonNull(sessionId, "会话标识不能为空");
@@ -44,6 +47,22 @@ public record Entry(SessionId sessionId, RunId runId, long seq, int turnNo, Entr
         if (turnNo < NO_TURN) {
             throw new IllegalArgumentException(BAD_TURN + turnNo);
         }
+        if (nodeId != null && nodeId.isBlank()) {
+            throw new IllegalArgumentException(BLANK_NODE);
+        }
+    }
+
+    /**
+     * 一条不属于任何编排节点或阶段的条目。
+     *
+     * @param sessionId 所属会话
+     * @param runId     产生它的运行
+     * @param seq       会话内的顺序号，从 1 起
+     * @param turnNo    回合序号，不属于任何回合时为 0
+     * @param payload   内容
+     */
+    public Entry(SessionId sessionId, RunId runId, long seq, int turnNo, EntryPayload payload) {
+        this(sessionId, runId, seq, turnNo, null, payload);
     }
 
     /**

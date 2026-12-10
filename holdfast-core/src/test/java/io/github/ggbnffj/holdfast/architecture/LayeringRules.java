@@ -30,20 +30,25 @@ final class LayeringRules {
     static final String LAYER_ORCHESTRATION = "orchestration";
     static final String LAYER_CONTEXT = "context";
     static final String LAYER_GOVERNANCE = "governance";
+    static final String LAYER_SKILL = "skill";
     static final String LAYER_STATE = "state";
     static final String LAYER_PORT = "port";
 
-    /** 六个内部层，自上而下。 */
+    /** 七个内部层，自上而下。 */
     static final List<String> LAYERS = List.of(
             LAYER_RUNTIME,
             LAYER_ORCHESTRATION,
             LAYER_CONTEXT,
             LAYER_GOVERNANCE,
+            LAYER_SKILL,
             LAYER_STATE,
             LAYER_PORT);
 
     /** 可以访问 context 与 governance 的层。两者互不列在对方的可访问名单里，所以互不访问。 */
     private static final String[] ABOVE_CROSS_CUTTING_LAYERS = {LAYER_RUNTIME, LAYER_ORCHESTRATION};
+
+    /** 可以访问技能的层：运行、编排与上下文。 */
+    private static final String[] ABOVE_SKILL_LAYERS = {LAYER_RUNTIME, LAYER_ORCHESTRATION, LAYER_CONTEXT};
 
     /** 可以访问 state 的层。 */
     private static final String[] ABOVE_STATE_LAYERS = {
@@ -78,12 +83,14 @@ final class LayeringRules {
                 .layer(LAYER_ORCHESTRATION).definedBy(layerPackage(internalRoot, LAYER_ORCHESTRATION))
                 .layer(LAYER_CONTEXT).definedBy(layerPackage(internalRoot, LAYER_CONTEXT))
                 .layer(LAYER_GOVERNANCE).definedBy(layerPackage(internalRoot, LAYER_GOVERNANCE))
+                .layer(LAYER_SKILL).definedBy(layerPackage(internalRoot, LAYER_SKILL))
                 .layer(LAYER_STATE).definedBy(layerPackage(internalRoot, LAYER_STATE))
                 .layer(LAYER_PORT).definedBy(layerPackage(internalRoot, LAYER_PORT))
                 .whereLayer(LAYER_RUNTIME).mayNotBeAccessedByAnyLayer()
                 .whereLayer(LAYER_ORCHESTRATION).mayOnlyBeAccessedByLayers(LAYER_RUNTIME)
                 .whereLayer(LAYER_CONTEXT).mayOnlyBeAccessedByLayers(ABOVE_CROSS_CUTTING_LAYERS)
                 .whereLayer(LAYER_GOVERNANCE).mayOnlyBeAccessedByLayers(ABOVE_CROSS_CUTTING_LAYERS)
+                .whereLayer(LAYER_SKILL).mayOnlyBeAccessedByLayers(ABOVE_SKILL_LAYERS)
                 .whereLayer(LAYER_STATE).mayOnlyBeAccessedByLayers(ABOVE_STATE_LAYERS)
                 .whereLayer(LAYER_PORT).mayOnlyBeAccessedByLayers(ABOVE_PORT_LAYERS)
                 .allowEmptyShould(true);

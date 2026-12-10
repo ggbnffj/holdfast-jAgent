@@ -1,5 +1,7 @@
 package io.github.ggbnffj.holdfast.testing;
 
+import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
@@ -12,6 +14,7 @@ import io.github.ggbnffj.holdfast.port.Usage;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -53,6 +56,10 @@ class SimpleJsonCodecTest {
                 new Usage(INPUT_TOKENS, OUTPUT_TOKENS)), EntryPayload.RunFinished.class);
         roundTrip(new EntryPayload.SummaryCompaction(TEXT, 2L, 120, new Usage(INPUT_TOKENS, OUTPUT_TOKENS)),
                 EntryPayload.SummaryCompaction.class);
+        roundTrip(new EntryPayload.ApprovalRequested("c1", "write", "{\"x\":1}", RiskLevel.WRITE, null, "tenant-a",
+                Instant.EPOCH.plusSeconds(60)), EntryPayload.ApprovalRequested.class);
+        roundTrip(new EntryPayload.ApprovalDecided("c1", ApprovalStatus.APPROVED, "bob", "同意",
+                Instant.EPOCH.plusSeconds(5)), EntryPayload.ApprovalDecided.class);
     }
 
     @Test
@@ -67,6 +74,51 @@ class SimpleJsonCodecTest {
                 Map.of("echo", "a".repeat(64), "fail", "b".repeat(64)));
 
         roundTrip(snapshot, ConfigSnapshot.class);
+    }
+
+    @Test
+    void configSnapshotsWithPlansShouldRoundTrip() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo"), "CHAINED", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
+                Map.of("echo", "a".repeat(64)), Map.of("skill", "c".repeat(64)),
+                "AQAAAAE", "AQAAAAI");
+
+        roundTrip(snapshot, ConfigSnapshot.class);
+    }
+
+    @Test
+    void configSnapshotsWithParallelismShouldRoundTrip() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3, 1,
+                Map.of("echo", "a".repeat(64)), Map.of());
+
+        roundTrip(snapshot, ConfigSnapshot.class);
+    }
+
+    @Test
+    void legacyConfigSnapshotsWithoutParallelismShouldDecodeAsTheDefault() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
+                Map.of("echo", "a".repeat(64)));
+        String legacy = codec.encode(snapshot)
+                .replace(",\"parallelism\":" + AgentDefinition.DEFAULT_PARALLELISM, "");
+
+        ConfigSnapshot decoded = codec.decode(legacy, ConfigSnapshot.class);
+
+        assertThat(decoded.parallelism()).isEqualTo(AgentDefinition.DEFAULT_PARALLELISM);
+    }
+
+    @Test
+    void legacyConfigSnapshotsWithoutPlansShouldDecodeAsEmpty() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
+                Map.of("echo", "a".repeat(64)));
+        String legacy = codec.encode(snapshot).replace(",\"chainedPlan\":\"\",\"dagPlan\":\"\"", "");
+
+        ConfigSnapshot decoded = codec.decode(legacy, ConfigSnapshot.class);
+
+        assertThat(decoded.chainedPlan()).isEmpty();
+        assertThat(decoded.dagPlan()).isEmpty();
     }
 
     @Test

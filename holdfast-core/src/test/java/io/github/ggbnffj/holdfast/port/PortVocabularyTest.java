@@ -1,6 +1,8 @@
 package io.github.ggbnffj.holdfast.port;
 
+import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.architecture.PublicSurfaceList;
+import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -29,9 +31,9 @@ class PortVocabularyTest {
     private static final String INPUT = "你好";
     private static final String REQUEST_ID = "req-1";
     private static final int NO_TURNS = 0;
-    private static final int FINISH_CAUSES = 11;
+    private static final int FINISH_CAUSES = 12;
     private static final int MODEL_ERROR_CATEGORIES = 9;
-    private static final int RUN_STATUSES = 7;
+    private static final int RUN_STATUSES = 8;
     private static final int OUTSIDE_TURNS = 0;
     private static final int LIST_CAPACITY = 16;
 
@@ -48,8 +50,10 @@ class PortVocabularyTest {
                 .map(PublicSurfaceList.Entry::value)
                 .toList();
 
-        assertThat(codes).containsExactly("session.created", "run.started", "run.resumed", "message.user",
-                "message.assistant", "tool.call", "tool.result", "run.finished", "summary.compaction");
+        assertThat(codes).containsExactly("session.created", "run.started", "run.resumed", "route.decided",
+                "skill.loaded", "skill.unloaded", "message.user", "message.assistant", "tool.call", "tool.result",
+                "run.finished", "summary.compaction", "approval.requested", "approval.decided",
+                "reconciliation.decided", "stage.started", "stage.finished", "node.started", "node.finished");
         assertThat(codes).as("条目类型是落库的契约，代码与公开面清单必须逐项一致").containsExactlyElementsOf(listed);
     }
 
@@ -80,9 +84,39 @@ class PortVocabularyTest {
 
         List<RunStatus> terminal = Arrays.stream(RunStatus.values()).filter(RunStatus::terminal).toList();
 
-        assertThat(names).hasSize(RUN_STATUSES).containsExactly("QUEUED", "RUNNING", "RECOVERING", "FINISHING",
-                "COMPLETED", "FAILED", "CANCELLED");
+        assertThat(names).hasSize(RUN_STATUSES).containsExactly("QUEUED", "RUNNING", "RECOVERING", "WAITING",
+                "FINISHING", "COMPLETED", "FAILED", "CANCELLED");
         assertThat(terminal).containsExactly(RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED);
+    }
+
+    @Test
+    void runEventsShouldCarryResumeCauseAndSuspensionConditions() {
+        SessionId sessionId = new SessionId("s1");
+        RunId runId = new RunId("r1");
+
+        AgentEvent.RunResuming resuming = new AgentEvent.RunResuming(sessionId, 1L, runId, ResumeCause.SIGNAL);
+        assertThat(resuming.cause()).isEqualTo(ResumeCause.SIGNAL);
+        assertThatThrownBy(() -> new AgentEvent.RunResuming(sessionId, 1L, runId, null))
+                .isInstanceOf(NullPointerException.class);
+
+        AgentEvent.RunSuspended suspended = new AgentEvent.RunSuspended(sessionId, runId, List.of("approval"),
+                T0, "APPROVAL");
+        assertThat(suspended.signalKeys()).containsExactly("approval");
+        assertThatThrownBy(() -> new AgentEvent.RunSuspended(sessionId, runId, List.of(), null, "APPROVAL"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(new EntryPayload.RunResumed().cause()).isEqualTo(ResumeCause.TAKEOVER);
+    }
+
+    @Test
+    void legacyRunResumedPayloadsShouldMigrateToTakeover() {
+        SimpleJsonCodec codec = new SimpleJsonCodec();
+
+        EntryPayload.RunResumed legacy = codec.decode("{}", EntryPayload.RunResumed.class);
+        assertThat(legacy.cause()).as("一期条目没有 cause 字段，读取时按接管处理").isEqualTo(ResumeCause.TAKEOVER);
+
+        EntryPayload.RunResumed signaled = codec.decode("{\"cause\":\"SIGNAL\"}",
+                EntryPayload.RunResumed.class);
+        assertThat(signaled.cause()).isEqualTo(ResumeCause.SIGNAL);
     }
 
     @Test
@@ -131,11 +165,19 @@ class PortVocabularyTest {
                 new EntryPayload.RunStarted(new ConfigSnapshotHash("abc123")),
                 new EntryPayload.UserMessage(INPUT),
                 new EntryPayload.AssistantMessage(INPUT, Usage.NONE),
-                new EntryPayload.RunFinished(RunStatus.COMPLETED, FinishCause.GOAL_REACHED, Usage.NONE));
+                new EntryPayload.RunFinished(RunStatus.COMPLETED, FinishCause.GOAL_REACHED, Usage.NONE),
+                new EntryPayload.ApprovalRequested("c1", "write", "{}", RiskLevel.WRITE, null, "tenant-a", null),
+                new EntryPayload.ApprovalDecided("c1", ApprovalStatus.APPROVED, "bob", "同意", Instant.EPOCH),
+                new EntryPayload.ReconciliationDecided("c1", ReconciliationDecision.SUCCEEDED, "bob", "已核对",
+                        Instant.EPOCH, new RunId("r0")),
+                new EntryPayload.StageStarted("理解", Usage.NONE, Instant.EPOCH),
+                new EntryPayload.StageFinished("理解", "ADVANCE", "阶段完成", Usage.NONE, Instant.EPOCH, "收集"));
 
         assertThat(payloads).extracting(EntryPayload::type).containsExactly(
                 EntryType.SESSION_CREATED, EntryType.RUN_STARTED, EntryType.MESSAGE_USER,
-                EntryType.MESSAGE_ASSISTANT, EntryType.RUN_FINISHED);
+                EntryType.MESSAGE_ASSISTANT, EntryType.RUN_FINISHED, EntryType.APPROVAL_REQUESTED,
+                EntryType.APPROVAL_DECIDED, EntryType.RECONCILIATION_DECIDED, EntryType.STAGE_STARTED,
+                EntryType.STAGE_FINISHED);
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.context;
 
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
+import io.github.ggbnffj.holdfast.internal.skill.SkillCatalog;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ModelMessage;
@@ -159,6 +160,25 @@ class ModelInputAssemblerTest {
                 .containsExactly(new ToolCall("c1", "echo", "{}"));
         assertThat(request.messages().get(2).toolCallId()).isEqualTo("c1");
         assertThat(request.messages().get(3)).isEqualTo(ModelMessage.assistant("新回答", List.of()));
+        assertThat(request.messages()).noneMatch(message -> message.content().contains("旧问题"));
+    }
+
+    @Test
+    void shouldReplayTheLoadedSkillBodyAfterACompactionBoundary() {
+        SkillCatalog.Skill skill = new SkillCatalog.Skill("alpha", "alpha 描述", "alpha-body", List.of(), "hash-1");
+        ModelInputAssembler assembler = new ModelInputAssembler(ModelInputAssembler.DEFAULT_INPUT_CHAR_BUDGET,
+                List.of(skill));
+        List<Entry> entries = List.of(
+                entry(1L, 1, new EntryPayload.UserMessage("旧问题")),
+                entry(2L, 1, new EntryPayload.SkillLoaded("alpha", "alpha-body", "hash-1")),
+                entry(3L, 0, new EntryPayload.SummaryCompaction("旧对话摘要", 4L, 120, SUMMARY_USAGE)),
+                entry(4L, 2, new EntryPayload.UserMessage("新问题")));
+
+        ModelRequest request = assembler.assemble(definition(), SESSION, entries, List.of(), null);
+
+        assertThat(request.systemPrompt()).contains("【已加载技能】").contains("alpha-body").contains("alpha 描述");
+        assertThat(request.messages().get(0))
+                .isEqualTo(ModelMessage.user(ModelInputAssembler.withSummarySource("旧对话摘要")));
         assertThat(request.messages()).noneMatch(message -> message.content().contains("旧问题"));
     }
 

@@ -76,4 +76,13 @@ class SseEventEncoderTest {
         assertThat(frame).doesNotContain("id:");
         assertThat(frame).contains("event: RunCancelled", "\"status\":\"CANCELLED\"");
     }
+
+    @Test
+    void shouldEncodeApprovalEventsWithTheirCursor() {
+        String frame = encoder.encode(new AgentEvent.ApprovalDecided(SESSION, 7L, RUN, "c1",
+                io.github.ggbnffj.holdfast.port.ApprovalStatus.APPROVED, "bob", "同意", null));
+
+        assertThat(frame).contains("id: s1:7", "event: ApprovalDecided", "\"callId\":\"c1\"",
+                "\"status\":\"APPROVED\"", "\"approverRef\":\"bob\"");
+    }
 }

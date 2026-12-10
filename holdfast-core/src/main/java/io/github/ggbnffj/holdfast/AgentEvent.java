@@ -1,10 +1,15 @@
 package io.github.ggbnffj.holdfast;
 
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.ResumeCause;
+import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -94,13 +99,54 @@ public sealed interface AgentEvent {
     }
 
     /**
-     * 运行被新的持有者接管续跑。对应 run.resumed 条目。
+     * 运行被新的持有者接管续跑，或从挂起中被唤醒。对应 run.resumed 条目。
      *
      * @param sessionId 会话标识
      * @param seq       顺序号
      * @param runId     运行标识
+     * @param cause     续跑原因：接管、信号到达或截止时间先到
      */
-    record RunResuming(SessionId sessionId, long seq, RunId runId) implements Persistent {
+    record RunResuming(SessionId sessionId, long seq, RunId runId, ResumeCause cause) implements Persistent {
+
+        /**
+         * 校验各组成部分存在。
+         */
+        public RunResuming {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(cause, "续跑原因不能为空");
+        }
+    }
+
+    /**
+     * 运行挂起，等信号或截止时间。等待条件已经落库，运行不再持有线程与执行权；
+     * 这个事件不属于持久事件，等待记录本身就是事实。
+     *
+     * @param sessionId  会话标识
+     * @param runId      运行标识
+     * @param signalKeys 等待的信号键，至少一个
+     * @param deadline   截止时间，可空
+     * @param reason     等待原因，例如 APPROVAL、USER_INPUT、EXTERNAL_EVENT
+     */
+    record RunSuspended(SessionId sessionId, RunId runId, List<String> signalKeys, Instant deadline, String reason)
+            implements AgentEvent {
+
+        /**
+         * 校验各组成部分存在，冻结信号键列表。
+         */
+        public RunSuspended {
+            Objects.requireNonNull(sessionId, "会话标识不能为空");
+            Objects.requireNonNull(runId, "运行标识不能为空");
+            Objects.requireNonNull(signalKeys, "信号键不能为空");
+            Objects.requireNonNull(reason, "等待原因不能为空");
+            if (signalKeys.isEmpty() || signalKeys.stream().anyMatch(String::isBlank)) {
+                throw new IllegalArgumentException("信号键不能为空，也不能含空白");
+            }
+            if (reason.isBlank()) {
+                throw new IllegalArgumentException("等待原因不能为空白");
+            }
+            signalKeys = List.copyOf(signalKeys);
+        }
     }
 
     /**
@@ -112,6 +158,37 @@ public sealed interface AgentEvent {
      * @param text      回复的完整文本
      */
     record MessageCompleted(SessionId sessionId, long seq, RunId runId, String text) implements Persistent {
+    }
+
+    /**
+     * 一次工具调用进入待确认。对应 approval.requested 条目。
+     *
+     * @param sessionId 会话标识
+     * @param seq       顺序号
+     * @param runId     运行标识
+     * @param callId    调用标识
+     * @param toolName  工具名
+     * @param riskLevel 风险等级
+     * @param deadline  审批截止时间，可空
+     */
+    record ApprovalRequested(SessionId sessionId, long seq, RunId runId, String callId, String toolName,
+            RiskLevel riskLevel, Instant deadline) implements Persistent {
+    }
+
+    /**
+     * 一次工具调用的审批已有结论。对应 approval.decided 条目。
+     *
+     * @param sessionId   会话标识
+     * @param seq         顺序号
+     * @param runId       运行标识
+     * @param callId      调用标识
+     * @param status      审批结论
+     * @param approverRef 审批人标识
+     * @param reason      决定理由，可空
+     * @param decidedAt   决定时间
+     */
+    record ApprovalDecided(SessionId sessionId, long seq, RunId runId, String callId, ApprovalStatus status,
+            String approverRef, String reason, Instant decidedAt) implements Persistent {
     }
 
     /**

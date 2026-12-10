@@ -18,6 +18,6 @@
 
     <!--
         本制品只有版本清单，没有任何代码与依赖。
-        清单来自父 POM 的 dependencyManagement，即除 bom 自身外的六个制品；不要在这里加别的内容。
+        清单来自父 POM 的 dependencyManagement，即除 bom 自身外的七个制品；不要在这里加别的内容。
     -->
 </project>

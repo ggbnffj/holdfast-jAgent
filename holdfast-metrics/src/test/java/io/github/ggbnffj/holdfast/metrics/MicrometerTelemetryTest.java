@@ -38,6 +38,9 @@ class MicrometerTelemetryTest {
         MicrometerTelemetry telemetry = new MicrometerTelemetry(registry);
 
         telemetry.onEvent(new TelemetryEvent.RunQueued(RUN, HASH));
+        telemetry.onEvent(new TelemetryEvent.RunSuspended(RUN, "APPROVAL"));
+        telemetry.onEvent(new TelemetryEvent.RunResumed(RUN, "SIGNAL", 90L));
+        telemetry.onEvent(new TelemetryEvent.RunWaitTimedOut(RUN));
         telemetry.onEvent(new TelemetryEvent.RunStarted(RUN, 50L));
         telemetry.onEvent(new TelemetryEvent.RunFinishing(RUN));
         telemetry.onEvent(new TelemetryEvent.RunFinished(RUN, RunStatus.COMPLETED, FinishCause.GOAL_REACHED,
@@ -45,6 +48,7 @@ class MicrometerTelemetryTest {
         telemetry.onEvent(new TelemetryEvent.CleanupCompleted(RUN, Instant.now(), 0, 20L));
         telemetry.onEvent(new TelemetryEvent.ModelAttempt(RUN, CHANNEL, new Usage(5, 8), 1200L, 300L, 80L,
                 "COMPLETED", ""));
+        telemetry.onEvent(new TelemetryEvent.RunAttemptTruncated(RUN, 2_000_000));
         telemetry.onEvent(new TelemetryEvent.ModelCallStarted(CHANNEL, 2));
         telemetry.onEvent(new TelemetryEvent.ModelCallFinished(CHANNEL, 1));
         telemetry.onEvent(new TelemetryEvent.ModelCallLeftBehind(CHANNEL, 30L, 2));
@@ -58,6 +62,7 @@ class MicrometerTelemetryTest {
         telemetry.onEvent(new TelemetryEvent.ToolLeftBehind(RUN, "c1", 60L));
         telemetry.onEvent(new TelemetryEvent.EventsDropped("telemetry", 3L));
         telemetry.onEvent(new TelemetryEvent.ModelLeniency(CHANNEL, "MISSING_USAGE"));
+        telemetry.onEvent(new TelemetryEvent.ReconciliationDecided(RUN, "SUCCEEDED", new RunId("r2")));
 
         assertThat(gauge(registry, "holdfast.runs.active")).isZero();
         assertThat(gauge(registry, "holdfast.runs.queued")).isZero();
@@ -65,12 +70,18 @@ class MicrometerTelemetryTest {
         assertThat(registry.get("holdfast.runs.finished").tags("status", "COMPLETED", "cause", "GOAL_REACHED")
                 .counter().count()).isEqualTo(1.0);
         assertThat(registry.get("holdfast.run.queue.wait").timer().count()).isEqualTo(1L);
+        assertThat(registry.get("holdfast.runs.suspended").tags("reason", "APPROVAL").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.run.wait.duration").tags("cause", "SIGNAL").timer().count())
+                .isEqualTo(1L);
+        assertThat(registry.get("holdfast.runs.wait.timeouts").counter().count()).isEqualTo(1.0);
         assertThat(registry.get("holdfast.run.response").timer().count()).isEqualTo(1L);
         assertThat(registry.get("holdfast.run.cancel.cleanup").timer().count()).isEqualTo(1L);
         assertThat(registry.get("holdfast.model.attempt").timer().count()).isEqualTo(1L);
         assertThat(registry.get("holdfast.model.first.token").timer().count()).isEqualTo(1L);
         assertThat(registry.get("holdfast.model.attempts").counter().count()).isEqualTo(1.0);
         assertThat(registry.get("holdfast.model.cost").summary().totalAmount()).isEqualTo(1200.0);
+        assertThat(registry.get("holdfast.model.attempts.truncated").counter().count()).isEqualTo(1.0);
         assertThat(gauge(registry, "holdfast.model.calls.active", "channel", CHANNEL)).isEqualTo(2.0);
         assertThat(gauge(registry, "holdfast.model.calls.queued", "channel", CHANNEL)).isZero();
         assertThat(registry.get("holdfast.model.calls.left.behind").tags("channel", CHANNEL).counter().count())
@@ -90,6 +101,53 @@ class MicrometerTelemetryTest {
                 .isEqualTo(3.0);
         assertThat(registry.get("holdfast.model.leniency").tags("channel", CHANNEL, "kind", "MISSING_USAGE")
                 .counter().count()).isEqualTo(1.0);
+        assertThat(gauge(registry, "holdfast.reconciliations.pending")).isZero();
+        assertThat(registry.get("holdfast.reconciliations.decided").tags("decision", "SUCCEEDED").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.reconciliations.successors").tags("decision", "SUCCEEDED").counter().count())
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    void shouldTrackThePendingReconciliationQueueAndSuccessorCount() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MicrometerTelemetry telemetry = new MicrometerTelemetry(registry);
+
+        telemetry.onEvent(new TelemetryEvent.RunFinished(new RunId("r1"), RunStatus.FAILED,
+                FinishCause.RECONCILIATION_REQUIRED, new Usage(1, 1), 10L));
+
+        assertThat(gauge(registry, "holdfast.reconciliations.pending")).isEqualTo(1.0);
+        assertThat(registry.get("holdfast.reconciliations.required").counter().count()).isEqualTo(1.0);
+
+        telemetry.onEvent(new TelemetryEvent.ReconciliationDecided(new RunId("r1"), "RETRY", new RunId("r2")));
+
+        assertThat(gauge(registry, "holdfast.reconciliations.pending")).isZero();
+        assertThat(registry.get("holdfast.reconciliations.decided").tags("decision", "RETRY").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.reconciliations.successors").tags("decision", "RETRY").counter().count())
+                .isEqualTo(1.0);
+        Set<String> tagKeys = registry.getMeters().stream()
+                .flatMap(meter -> meter.getId().getTags().stream())
+                .map(tag -> tag.getKey())
+                .collect(Collectors.toSet());
+        assertThat(tagKeys).doesNotContainAnyElementsOf(FORBIDDEN_TAGS);
+    }
+
+    @Test
+    void shouldCountQuotaRejectionsAndStoreFailuresByReason() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MicrometerTelemetry telemetry = new MicrometerTelemetry(registry);
+
+        telemetry.onEvent(new TelemetryEvent.QuotaRejected("BUDGET_EXHAUSTED"));
+        telemetry.onEvent(new TelemetryEvent.QuotaRejected("RATE_LIMITED"));
+        telemetry.onEvent(new TelemetryEvent.QuotaRejected("QUOTA_UNAVAILABLE"));
+
+        assertThat(registry.get("holdfast.quota.rejected").tags("reason", "BUDGET_EXHAUSTED").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.quota.rejected").tags("reason", "RATE_LIMITED").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.quota.rejected").tags("reason", "QUOTA_UNAVAILABLE").counter().count())
+                .isEqualTo(1.0);
     }
 
     @Test

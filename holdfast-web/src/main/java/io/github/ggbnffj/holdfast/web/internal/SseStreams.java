@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.TelemetryEmitter;
+import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.http.HttpServletResponse;
@@ -13,7 +14,10 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -86,14 +90,33 @@ public final class SseStreams implements AutoCloseable {
     /** 遥测发射器。 */
     private final TelemetryEmitter telemetry;
 
+    /** 按会话索引的活动连接，用于广播到达时立即唤醒。 */
+    private final Map<String, Set<SseConnection>> connections = new ConcurrentHashMap<>();
+
+    /** 广播订阅凭据，没有广播时为空。 */
+    private final AutoCloseable broadcastSubscription;
+
     /**
-     * 用 JSON 编码器、轮询间隔与遥测发射器构造。
+     * 用 JSON 编码器、轮询间隔与遥测发射器构造，不接广播。
      *
      * @param mapper       JSON 编码器
      * @param pollInterval 轮询间隔，必须是正数
      * @param telemetry    遥测发射器
      */
     public SseStreams(ObjectMapper mapper, Duration pollInterval, TelemetryEmitter telemetry) {
+        this(mapper, pollInterval, telemetry, null);
+    }
+
+    /**
+     * 用 JSON 编码器、轮询间隔、遥测发射器与可选的事件广播构造。
+     *
+     * @param mapper       JSON 编码器
+     * @param pollInterval 轮询间隔，必须是正数
+     * @param telemetry    遥测发射器
+     * @param broadcast    事件广播，为空时只靠轮询
+     */
+    public SseStreams(ObjectMapper mapper, Duration pollInterval, TelemetryEmitter telemetry,
+            EventBroadcast broadcast) {
         Objects.requireNonNull(mapper, "JSON 编码器不能为空");
         Objects.requireNonNull(pollInterval, "轮询间隔不能为空");
         if (pollInterval.isZero() || pollInterval.isNegative()) {
@@ -105,6 +128,22 @@ public final class SseStreams implements AutoCloseable {
         ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(POLL_THREADS, THREAD_FACTORY);
         executor.setRemoveOnCancelPolicy(true);
         this.scheduler = executor;
+        this.broadcastSubscription = broadcast == null ? null : broadcast.subscribe(this::wake);
+    }
+
+    /**
+     * 广播到达时唤醒对应会话的连接，让它们立即从条目存储补读。
+     *
+     * @param signal 唤醒信号
+     */
+    private void wake(EventBroadcast.Signal signal) {
+        Set<SseConnection> sessionConnections = connections.get(signal.sessionId());
+        if (sessionConnections == null) {
+            return;
+        }
+        for (SseConnection connection : sessionConnections) {
+            connection.wake();
+        }
     }
 
     /**
@@ -122,18 +161,55 @@ public final class SseStreams implements AutoCloseable {
         ServletOutputStream output = configure(response);
         SseConnection connection = new SseConnection(client, session, run, afterSeq,
                 new SseOutboundQueue(QUEUE_CAPACITY), encoder, scheduler, pollInterval, output, telemetry);
+        register(run.sessionId().value(), connection);
         try {
             connection.run();
         } catch (RuntimeException exception) {
             LOGGER.warn(CONNECTION_FAILED, exception);
+        } finally {
+            unregister(run.sessionId().value(), connection);
         }
     }
 
     /**
-     * 关闭轮询调度器。重复调用无副作用。
+     * 登记一条活动连接。
+     *
+     * @param sessionId 会话标识
+     * @param connection 连接
+     */
+    private void register(String sessionId, SseConnection connection) {
+        connections.computeIfAbsent(sessionId, ignored -> ConcurrentHashMap.newKeySet()).add(connection);
+    }
+
+    /**
+     * 移除一条已经结束的连接。
+     *
+     * @param sessionId 会话标识
+     * @param connection 连接
+     */
+    private void unregister(String sessionId, SseConnection connection) {
+        Set<SseConnection> sessionConnections = connections.get(sessionId);
+        if (sessionConnections == null) {
+            return;
+        }
+        sessionConnections.remove(connection);
+        if (sessionConnections.isEmpty()) {
+            connections.remove(sessionId, sessionConnections);
+        }
+    }
+
+    /**
+     * 关闭轮询调度器与广播订阅。重复调用无副作用。
      */
     @Override
     public void close() {
+        if (broadcastSubscription != null) {
+            try {
+                broadcastSubscription.close();
+            } catch (Exception exception) {
+                LOGGER.warn("关闭 SSE 广播订阅时出错：{}", exception.getMessage());
+            }
+        }
         scheduler.shutdownNow();
     }
 

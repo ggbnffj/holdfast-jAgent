@@ -22,6 +22,7 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
+import io.github.ggbnffj.holdfast.testing.AbstractForwardingExecutionStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -177,13 +178,12 @@ class LeaseRenewalTest {
     /**
      * 只统计续租次数的存储包装，其余操作原样交给内存适配器。
      */
-    private static final class RenewCountingStore implements ExecutionStore {
+    private static final class RenewCountingStore extends AbstractForwardingExecutionStore {
 
-        private final ExecutionStore delegate;
         private final AtomicInteger renews = new AtomicInteger();
 
         RenewCountingStore(ExecutionStore delegate) {
-            this.delegate = delegate;
+            super(delegate);
         }
 
         int renews() {

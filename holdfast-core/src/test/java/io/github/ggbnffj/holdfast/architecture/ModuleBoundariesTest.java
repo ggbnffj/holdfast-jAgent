@@ -105,7 +105,7 @@ class ModuleBoundariesTest {
         assertThat(violations).anyMatch(violation -> violation.contains("holdfast-core 的非测试依赖只能是日志门面"));
         assertThat(violations).anyMatch(violation -> violation.contains("适配器彼此不依赖"));
         assertThat(violations).anyMatch(violation -> violation.contains("holdfast-bom 不得含任何代码与资源"));
-        assertThat(violations).anyMatch(violation -> violation.contains("holdfast-bom 只能管理 holdfast 自己的六个制品"));
+        assertThat(violations).anyMatch(violation -> violation.contains("holdfast-bom 只能管理 holdfast 自己的七个制品"));
         assertThat(violations).anyMatch(violation -> violation.contains("声明的版本不一致"));
         assertThat(violations).anyMatch(violation -> violation.contains("类型 com.example.Missing")
                 && violation.contains("实际是 []"));

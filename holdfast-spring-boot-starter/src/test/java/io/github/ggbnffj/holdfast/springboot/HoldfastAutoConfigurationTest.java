@@ -4,15 +4,24 @@ import io.github.ggbnffj.holdfast.AdmissionRejectedException;
 import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
+import io.github.ggbnffj.holdfast.AgentTool;
+import io.github.ggbnffj.holdfast.OperationsClient;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
+import io.github.ggbnffj.holdfast.TaskClient;
 import io.github.ggbnffj.holdfast.TelemetryEvent;
 import io.github.ggbnffj.holdfast.TelemetryListener;
+import io.github.ggbnffj.holdfast.TelemetrySink;
+import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
+import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
+import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher;
 import io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry;
+import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
@@ -33,6 +42,7 @@ import org.springframework.context.annotation.Configuration;
 import javax.sql.DataSource;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
@@ -41,6 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 /**
  * 自动装配的边界契约：配置绑定、JSON 端口、自定义存储、缺存储拒绝启动与虚拟线程的 JDK 约束。
@@ -63,6 +74,8 @@ class HoldfastAutoConfigurationTest {
         runner.withPropertyValues(modelAndAgent()).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(AgentClient.class);
+            assertThat(context).hasSingleBean(TaskClient.class);
+            assertThat(context).hasSingleBean(OperationsClient.class);
             assertThat(context).hasSingleBean(JsonCodec.class);
             HoldfastProperties properties = context.getBean(HoldfastProperties.class);
             assertThat(properties.models().get("default").maxConcurrentCalls()).isEqualTo(7);
@@ -75,6 +88,60 @@ class HoldfastAutoConfigurationTest {
     }
 
     @Test
+    void shouldEnableBlobStoreByDefaultAndKeepSinkAndQuotaOff() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(BlobStore.class);
+            assertThat(context).doesNotHaveBean(TelemetrySink.class);
+            assertThat(context).doesNotHaveBean(io.github.ggbnffj.holdfast.port.QuotaStore.class);
+            assertThat(context).doesNotHaveBean(io.github.ggbnffj.holdfast.port.EventBroadcast.class);
+        });
+    }
+
+    @Test
+    void shouldSpill300KbToolResultWithTheDefaultBlobSettings() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            BlobStore blobs = context.getBean(BlobStore.class);
+            assertThat(blobs.maxBytes()).isGreaterThan(300 * 1024);
+            String full = "x".repeat(300 * 1024);
+            ToolCatalog catalog = new ToolCatalog(context.getBean(JsonCodec.class), new ToolExecutor(2),
+                    Duration.ofSeconds(5), 256 * 1024, (toolContext, spec, arguments) -> true, blobs,
+                    256 * 1024);
+            catalog.register(new BigTool(full));
+            ToolContext toolContext = new ToolContext("alice", "assistant", new RunId("r1"), "c1");
+
+            ToolInvocation invocation = catalog.execute(catalog.prepare(toolContext, "big", "{}",
+                    Set.of("big"), false));
+
+            assertThat(invocation.blobRef()).isNotNull();
+            assertThat(invocation.truncated()).isTrue();
+            String hash = BlobStore.hashOf(invocation.blobRef()).orElseThrow();
+            assertThat(blobs.get(hash)).isPresent();
+            assertThat(blobs.get(hash).orElseThrow().content()).isEqualTo(full);
+        });
+    }
+
+    @Test
+    void shouldRejectABlobAboveTheConfiguredMaximum() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            BlobStore blobs = context.getBean(BlobStore.class);
+            String oversized = "x".repeat(blobs.maxBytes() + 1);
+
+            assertThatThrownBy(() -> blobs.put("text/plain", oversized))
+                    .isInstanceOf(IllegalArgumentException.class);
+        });
+    }
+
+    @Test
+    void shouldDegradeTracingToEmptyWhenNoTracerIsPresent() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context.getBean(io.github.ggbnffj.holdfast.port.TraceContextSource.class).current()
+                    .present()).isFalse();
+        });
+    }
+
+    @Test
     void shouldBackOffWhenTheHostProvidesItsOwnAgentClient() {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
@@ -83,6 +150,25 @@ class HoldfastAutoConfigurationTest {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(AgentClient.class);
                     assertThat(context).doesNotHaveBean(ExecutionStore.class);
+                });
+    }
+
+    @Test
+    void shouldBackOffWhenTheHostProvidesItsOwnTaskAndOperationsClients() {
+        TaskClient tasks = mock(TaskClient.class);
+        OperationsClient operations = mock(OperationsClient.class);
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(HoldfastAutoConfiguration.class))
+                .withUserConfiguration(StoreConfiguration.class)
+                .withBean(TaskClient.class, () -> tasks)
+                .withBean(OperationsClient.class, () -> operations)
+                .withPropertyValues(modelAndAgent())
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(TaskClient.class);
+                    assertThat(context).hasSingleBean(OperationsClient.class);
+                    assertThat(context.getBean(TaskClient.class)).isSameAs(tasks);
+                    assertThat(context.getBean(OperationsClient.class)).isSameAs(operations);
                 });
     }
 
@@ -376,6 +462,34 @@ class HoldfastAutoConfigurationTest {
         @Override
         public Flow.Publisher<AgentEvent> events(RunId runId) {
             throw new UnsupportedOperationException("测试替身");
+        }
+    }
+
+    /**
+     * 返回固定长文本的工具，用来验证默认大对象配置下的转存。
+     */
+    static final class BigTool {
+
+        /** 工具返回的正文。 */
+        private final String text;
+
+        /**
+         * 用固定正文构造。
+         *
+         * @param text 正文
+         */
+        BigTool(String text) {
+            this.text = text;
+        }
+
+        /**
+         * 返回固定正文。
+         *
+         * @return 正文
+         */
+        @AgentTool(name = "big", description = "返回长文本")
+        public String big() {
+            return text;
         }
     }
 

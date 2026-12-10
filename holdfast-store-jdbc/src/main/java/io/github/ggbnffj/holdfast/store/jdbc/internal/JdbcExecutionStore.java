@@ -1,6 +1,9 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.ApprovalRecord;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
+import io.github.ggbnffj.holdfast.port.BlobRecord;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
@@ -11,14 +14,21 @@ import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.QuotaUsage;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
+import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
+import io.github.ggbnffj.holdfast.port.RunAttemptRecord;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunInputRecord;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.RunWaitRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
+import io.github.ggbnffj.holdfast.port.SignalDelivery;
 import io.github.ggbnffj.holdfast.port.StorageException;
+import io.github.ggbnffj.holdfast.port.TaskRecord;
 import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
@@ -38,6 +48,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -158,6 +170,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 取消排队中的运行失败。 */
     private static final String CANCEL_QUEUED_FAILED = "取消排队中的运行失败";
 
+    /** 丢弃刚受理的排队运行失败。 */
+    private static final String DISCARD_QUEUED_FAILED = "丢弃刚受理的排队运行失败";
+
+    /** 取消挂起中的运行失败。 */
+    private static final String CANCEL_WAITING_FAILED = "取消挂起中的运行失败";
+
     /** 回滚失败。 */
     private static final String ROLLBACK_FAILED = "回滚失败";
 
@@ -203,6 +221,30 @@ public final class JdbcExecutionStore implements ExecutionStore {
     /** 配置快照表名。 */
     private final String configTable;
 
+    /** 任务表名。 */
+    private final String taskTable;
+
+    /** 等待表名。 */
+    private final String waitTable;
+
+    /** 信号收件箱表名。 */
+    private final String signalTable;
+
+    /** 审批表名。 */
+    private final String approvalTable;
+
+    /** 对账表名。 */
+    private final String reconciliationTable;
+
+    /** 运行尝试表名。 */
+    private final String attemptTable;
+
+    /** 配额用量表名。 */
+    private final String quotaTable;
+
+    /** 大对象表名。 */
+    private final String blobTable;
+
     /**
      * 用数据源、JSON 编解码器与配置构造，构造时校验模式版本。
      *
@@ -220,6 +262,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
         this.toolCallTable = config.tablePrefix() + "_tool_call";
         this.runInputTable = config.tablePrefix() + "_run_input";
         this.configTable = config.tablePrefix() + "_config_version";
+        this.taskTable = config.tablePrefix() + "_task";
+        this.waitTable = config.tablePrefix() + "_run_wait";
+        this.signalTable = config.tablePrefix() + "_run_signal";
+        this.approvalTable = config.tablePrefix() + "_approval";
+        this.reconciliationTable = config.tablePrefix() + "_reconciliation";
+        this.attemptTable = config.tablePrefix() + "_run_attempt";
+        this.quotaTable = config.tablePrefix() + "_quota_usage";
+        this.blobTable = config.tablePrefix() + "_blob";
         this.dialect = detectDialect(dataSource);
         new JdbcSchema(dataSource, config, dialect).verify();
     }
@@ -565,14 +615,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
-     * 幂等键命中时比较受理内容：用户输入必须一致。一次性运行每次建私有会话，会话不参与比较。
+     * 幂等键命中时比较受理内容：用户输入与作用域必须一致。一次性运行每次建私有会话，会话不参与比较。
      *
      * @param existing 已有的运行
      * @param draft    这次受理的内容
      * @return 内容一致时为 true
      */
     private static boolean sameContent(RunRecord existing, RunDraft draft) {
-        return existing.input().equals(draft.input());
+        return existing.input().equals(draft.input()) && Objects.equals(existing.scopeRef(), draft.scopeRef());
     }
 
     /**
@@ -630,7 +680,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
     private RunRecord insertRun(Connection connection, SessionId sessionId, RunDraft draft) throws SQLException {
         String sql = "INSERT INTO " + runTable
                 + " (session_id, status, caller_ref, request_id, config_hash, input_text, turn_count, token_in,"
-                + " token_out, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + " token_out, created_at, scope_ref, resume_from_run_id, resume_seq)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setLong(1, requiredId(sessionId));
             statement.setString(2, RunStatus.QUEUED.name());
@@ -642,6 +693,14 @@ public final class JdbcExecutionStore implements ExecutionStore {
             statement.setInt(8, NO_TURNS);
             statement.setInt(9, NO_TURNS);
             statement.setObject(10, local(draft.createdAt()));
+            statement.setString(11, draft.scopeRef());
+            if (draft.resumeFromRunId() == null) {
+                statement.setObject(12, null);
+                statement.setObject(13, null);
+            } else {
+                statement.setLong(12, requiredId(draft.resumeFromRunId()));
+                statement.setLong(13, draft.resumeSeq());
+            }
             statement.executeUpdate();
             try (ResultSet keys = statement.getGeneratedKeys()) {
                 if (!keys.next()) {
@@ -649,7 +708,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 }
                 return new RunRecord(new RunId(Long.toString(keys.getLong(1))), sessionId, RunStatus.QUEUED,
                         draft.callerRef(), draft.requestId(), draft.configHash(), draft.input(), null, NO_TURNS,
-                        NO_TURNS, Usage.NONE, draft.createdAt(), null);
+                        NO_TURNS, Usage.NONE, draft.createdAt(), null, draft.scopeRef(), draft.resumeFromRunId(),
+                        draft.resumeSeq());
             }
         }
     }
@@ -800,6 +860,1172 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 创建一个任务并绑定会话。接口说明见执行存储端口。
+     *
+     * @param sessionId  所属会话
+     * @param agentKey   任务使用的智能体
+     * @param callerRef  调用者标识
+     * @param scopeRef   作用域引用
+     * @param goal       业务目标
+     * @param acceptance 验收条件
+     * @param createdAt  创建时间
+     * @return 带标识的任务记录
+     */
+    @Override
+    public TaskRecord createTask(SessionId sessionId, String agentKey, String callerRef, String scopeRef,
+            String goal, String acceptance, Instant createdAt) {
+        if (session(sessionId).isEmpty()) {
+            throw new IllegalArgumentException("会话不存在：" + sessionId.value());
+        }
+        String sql = "INSERT INTO " + taskTable
+                + " (session_id, agent_key, caller_ref, scope_ref, goal, acceptance, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setString(2, agentKey);
+            statement.setString(3, callerRef);
+            statement.setString(4, scopeRef);
+            statement.setString(5, goal);
+            statement.setString(6, acceptance);
+            statement.setObject(7, local(createdAt));
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+                if (!keys.next()) {
+                    throw new IllegalStateException("创建任务失败：数据库没有返回标识");
+                }
+                return new TaskRecord(Long.toString(keys.getLong(1)), sessionId, agentKey, callerRef, scopeRef, goal,
+                        acceptance, createdAt, null);
+            }
+        } catch (SQLException exception) {
+            if (dialect.duplicateKey(exception)) {
+                throw new IllegalArgumentException("会话已经绑定任务：" + sessionId.value());
+            }
+            throw new StorageException("创建任务失败", exception);
+        }
+    }
+
+    /**
+     * 按标识读任务。接口说明见执行存储端口。
+     *
+     * @param taskId 任务标识
+     * @return 任务记录，不存在时为空
+     */
+    @Override
+    public Optional<TaskRecord> task(String taskId) {
+        Long id = numeric(taskId);
+        if (id == null) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + taskColumns() + " FROM " + taskTable + " WHERE task_id = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(task(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取任务失败", exception);
+        }
+    }
+
+    /**
+     * 按会话读任务。接口说明见执行存储端口。
+     *
+     * @param sessionId 会话标识
+     * @return 任务记录，没有绑定任务时为空
+     */
+    @Override
+    public Optional<TaskRecord> taskBySession(SessionId sessionId) {
+        String sql = "SELECT " + taskColumns() + " FROM " + taskTable + " WHERE session_id = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(task(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取任务失败", exception);
+        }
+    }
+
+    /**
+     * 按作用域列出任务。接口说明见执行存储端口。
+     */
+    @Override
+    public List<TaskRecord> tasks(String scopeRef, int limit) {
+        if (scopeRef == null || scopeRef.isBlank()) {
+            throw new IllegalArgumentException("任务查询必须带作用域引用");
+        }
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT " + taskColumns() + " FROM " + taskTable
+                + " WHERE scope_ref = ? ORDER BY created_at, task_id LIMIT ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<TaskRecord> records = new ArrayList<>(Math.min(limit, 16));
+                while (result.next()) {
+                    records.add(task(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取任务失败", exception);
+        }
+    }
+
+    /**
+     * 关闭任务。接口说明见执行存储端口。
+     *
+     * @param taskId   任务标识
+     * @param closedAt 关闭时间
+     * @return 本次调用首次关闭任务时为 true
+     */
+    @Override
+    public boolean closeTask(String taskId, Instant closedAt) {
+        Long id = numeric(taskId);
+        if (id == null) {
+            return false;
+        }
+        String sql = "UPDATE " + taskTable + " SET closed_at = ? WHERE task_id = ? AND closed_at IS NULL";
+        return withTransientRetry("关闭任务失败", () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, local(closedAt));
+                statement.setLong(2, id);
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    /**
+     * 按运行读等待记录。接口说明见执行存储端口。
+     *
+     * @param runId 运行标识
+     * @return 等待记录，没有等待时为空
+     */
+    @Override
+    public Optional<RunWaitRecord> runWait(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + waitColumns() + " FROM " + waitTable + " WHERE run_id = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(wait(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取等待失败", exception);
+        }
+    }
+
+    /**
+     * 取已经到期的等待记录。接口说明见执行存储端口。
+     *
+     * @param now   当前时间
+     * @param limit 最多取几条
+     * @return 到期的等待记录
+     */
+    @Override
+    public List<RunWaitRecord> dueRunWaits(Instant now, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT " + waitColumns() + " FROM " + waitTable
+                + " WHERE closed_at IS NULL AND run_id IN (SELECT id FROM " + runTable
+                + " WHERE wake_at IS NOT NULL AND wake_at <= ?)"
+                + " ORDER BY CASE WHEN deadline IS NULL THEN 1 ELSE 0 END, deadline LIMIT ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, local(now));
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunWaitRecord> due = new ArrayList<>(limit);
+                while (result.next()) {
+                    due.add(wait(result));
+                }
+                return due;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取到期的等待失败", exception);
+        }
+    }
+
+    /**
+     * 投递一个信号。接口说明见执行存储端口。
+     *
+     * @param runId     运行标识
+     * @param signalKey 信号键
+     * @param at        投递时间
+     * @return 投递结论
+     */
+    @Override
+    public SignalDelivery deliverSignal(RunId runId, String signalKey, Instant at) {
+        if (signalKey == null || signalKey.isBlank()) {
+            throw new IllegalArgumentException("信号键不能为空白");
+        }
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return SignalDelivery.NOT_FOUND;
+        }
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                SignalDelivery result = deliverSignalOnce(connection, id, signalKey, at);
+                if (result == SignalDelivery.NOT_FOUND) {
+                    connection.rollback();
+                } else {
+                    connection.commit();
+                }
+                return result;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("投递信号失败", exception);
+        }
+    }
+
+    /**
+     * 在事务里投递一个信号：锁住运行行与等待行，按等待状态给出五类结论。
+     *
+     * @param connection 事务连接
+     * @param id         运行主键
+     * @param signalKey  信号键
+     * @param at         投递时间
+     * @return 投递结论
+     * @throws SQLException 执行失败
+     */
+    private SignalDelivery deliverSignalOnce(Connection connection, long id, String signalKey, Instant at)
+            throws SQLException {
+        String runSql = "SELECT status FROM " + runTable + " WHERE id = ? FOR UPDATE";
+        String runStatus;
+        try (PreparedStatement statement = connection.prepareStatement(runSql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return SignalDelivery.NOT_FOUND;
+                }
+                runStatus = result.getString(1);
+            }
+        }
+        String waitSql = "SELECT status, signal_keys, closed_at FROM " + waitTable + " WHERE run_id = ? FOR UPDATE";
+        String waitStatus = null;
+        List<String> keys = List.of();
+        boolean closed = false;
+        try (PreparedStatement statement = connection.prepareStatement(waitSql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                if (result.next()) {
+                    waitStatus = result.getString("status");
+                    keys = decodeSignalKeys(result.getString("signal_keys"));
+                    closed = result.getObject("closed_at") != null;
+                }
+            }
+        }
+        if (waitStatus == null) {
+            if (isTerminalStatus(runStatus)) {
+                return SignalDelivery.CLOSED;
+            }
+            return storeEarlySignal(connection, id, signalKey, at);
+        }
+        if (closed) {
+            return SignalDelivery.CLOSED;
+        }
+        if (signalExists(connection, id, signalKey)) {
+            return SignalDelivery.DUPLICATE;
+        }
+        if (!keys.contains(signalKey)) {
+            return SignalDelivery.INVALID;
+        }
+        if ("SIGNALED".equals(waitStatus)) {
+            return SignalDelivery.DUPLICATE;
+        }
+        String insert = "INSERT INTO " + signalTable
+                + " (run_id, signal_key, delivered_at, consumed_at) VALUES (?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(insert)) {
+            statement.setLong(1, id);
+            statement.setString(2, signalKey);
+            statement.setObject(3, local(at));
+            statement.setObject(4, local(at));
+            statement.executeUpdate();
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE " + waitTable + " SET status = ? WHERE run_id = ? AND closed_at IS NULL")) {
+            statement.setString(1, "SIGNALED");
+            statement.setLong(2, id);
+            statement.executeUpdate();
+        }
+        String wake = "UPDATE " + runTable + " SET wake_at = CASE WHEN wake_at IS NULL OR wake_at > ?"
+                + " THEN ? ELSE wake_at END WHERE id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(wake)) {
+            statement.setObject(1, local(at));
+            statement.setObject(2, local(at));
+            statement.setLong(3, id);
+            statement.executeUpdate();
+        }
+        return SignalDelivery.DELIVERED;
+    }
+
+    /**
+     * 保存一个提前到达的信号；同一个键已经存在时报告重复。
+     *
+     * @param connection 事务连接
+     * @param id         运行主键
+     * @param signalKey  信号键
+     * @param at         投递时间
+     * @return 投递结论
+     * @throws SQLException 执行失败
+     */
+    private SignalDelivery storeEarlySignal(Connection connection, long id, String signalKey, Instant at)
+            throws SQLException {
+        if (signalExists(connection, id, signalKey)) {
+            return SignalDelivery.DUPLICATE;
+        }
+        String insert = "INSERT INTO " + signalTable
+                + " (run_id, signal_key, delivered_at, consumed_at) VALUES (?, ?, ?, NULL)";
+        try (PreparedStatement statement = connection.prepareStatement(insert)) {
+            statement.setLong(1, id);
+            statement.setString(2, signalKey);
+            statement.setObject(3, local(at));
+            statement.executeUpdate();
+        }
+        return SignalDelivery.DELIVERED;
+    }
+
+    /**
+     * 信号收件箱里是否已经有这个键。
+     *
+     * @param connection 事务连接
+     * @param id         运行主键
+     * @param signalKey  信号键
+     * @return 已经存在时为 true
+     * @throws SQLException 执行失败
+     */
+    private boolean signalExists(Connection connection, long id, String signalKey) throws SQLException {
+        String sql = "SELECT 1 FROM " + signalTable + " WHERE run_id = ? AND signal_key = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            statement.setString(2, signalKey);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    /**
+     * 锁住运行行，作为等待与信号相关写入的互斥点。锁顺序统一为先运行行、后等待行与信号行，
+     * 避免信号投递与打开/关闭等待之间出现死锁或丢失提前信号。
+     *
+     * @param connection 事务连接
+     * @param id         运行主键
+     * @throws SQLException 执行失败
+     */
+    private void lockRun(Connection connection, long id) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT id FROM " + runTable + " WHERE id = ? FOR UPDATE")) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                result.next();
+            }
+        }
+    }
+
+    /**
+     * 运行状态是不是终态。
+     *
+     * @param status 运行状态文本
+     * @return 终态时为 true
+     */
+    private static boolean isTerminalStatus(String status) {
+        return RunStatus.COMPLETED.name().equals(status) || RunStatus.FAILED.name().equals(status)
+                || RunStatus.CANCELLED.name().equals(status);
+    }
+
+    /**
+     * 关闭等待。接口说明见执行存储端口。
+     *
+     * @param runId    运行标识
+     * @param status   关闭后的等待状态
+     * @param closedAt 关闭时间
+     * @return 本次调用关闭了一个未关闭的等待时为 true
+     */
+    @Override
+    public boolean closeRunWait(RunId runId, String status, Instant closedAt) {
+        Objects.requireNonNull(status, "等待状态不能为空");
+        Objects.requireNonNull(closedAt, "关闭时间不能为空");
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        String updateWait = "UPDATE " + waitTable + " SET status = ?, closed_at = ?"
+                + " WHERE run_id = ? AND closed_at IS NULL";
+        String clearWake = "UPDATE " + runTable + " SET wake_at = NULL WHERE id = ?";
+        String consumeSignals = "UPDATE " + signalTable + " SET consumed_at = ?"
+                + " WHERE run_id = ? AND consumed_at IS NULL";
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                lockRun(connection, id);
+                int closed;
+                try (PreparedStatement statement = connection.prepareStatement(updateWait)) {
+                    statement.setString(1, status);
+                    statement.setObject(2, local(closedAt));
+                    statement.setLong(3, id);
+                    closed = statement.executeUpdate();
+                }
+                if (closed != 1) {
+                    connection.rollback();
+                    return false;
+                }
+                try (PreparedStatement statement = connection.prepareStatement(clearWake)) {
+                    statement.setLong(1, id);
+                    statement.executeUpdate();
+                }
+                try (PreparedStatement statement = connection.prepareStatement(consumeSignals)) {
+                    statement.setObject(1, local(closedAt));
+                    statement.setLong(2, id);
+                    statement.executeUpdate();
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("关闭等待失败", exception);
+        }
+    }
+
+    /**
+     * 取消一个挂起中的运行。接口说明见执行存储端口。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时刻
+     * @return 本次调用把运行推进到已取消时为 true
+     */
+    @Override
+    public boolean cancelWaiting(RunId runId, Instant finishedAt) {
+        Objects.requireNonNull(finishedAt, "结束时间不能为空");
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        return withTransientRetry(CANCEL_WAITING_FAILED, () -> cancelWaitingOnce(id, finishedAt));
+    }
+
+    /**
+     * 取消挂起运行的一次事务尝试。
+     *
+     * @param id         运行主键
+     * @param finishedAt 结束时刻
+     * @return 本次调用把运行推进到已取消时为 true
+     * @throws SQLException 执行失败
+     */
+    private boolean cancelWaitingOnce(long id, Instant finishedAt) throws SQLException {
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Long sessionId = waitingSessionForUpdate(connection, id);
+                if (sessionId == null || executionRightHeld(connection, sessionId, id)) {
+                    connection.rollback();
+                    return false;
+                }
+                String sql = "UPDATE " + runTable
+                        + " SET status = ?, finish_cause = ?, finished_at = ?, wake_at = NULL WHERE id = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, RunStatus.CANCELLED.name());
+                    statement.setString(2, FinishCause.CANCELLED.name());
+                    statement.setObject(3, local(finishedAt));
+                    statement.setLong(4, id);
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE " + waitTable + " SET status = ?, closed_at = ?"
+                                + " WHERE run_id = ? AND closed_at IS NULL")) {
+                    statement.setString(1, "CANCELLED");
+                    statement.setObject(2, local(finishedAt));
+                    statement.setLong(3, id);
+                    statement.executeUpdate();
+                }
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE " + signalTable + " SET consumed_at = ?"
+                                + " WHERE run_id = ? AND consumed_at IS NULL")) {
+                    statement.setObject(1, local(finishedAt));
+                    statement.setLong(2, id);
+                    statement.executeUpdate();
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        }
+    }
+
+    /**
+     * 锁住一条挂起中的运行行，返回它所属的会话；运行不在挂起、没有取消请求或不存在时返回空。
+     *
+     * @param connection 事务连接
+     * @param runId      运行主键
+     * @return 会话主键，不可取消时为空
+     * @throws SQLException 执行失败
+     */
+    private Long waitingSessionForUpdate(Connection connection, long runId) throws SQLException {
+        String sql = "SELECT session_id, status, cancel_requested_at FROM " + runTable + " WHERE id = ? FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                if (!RunStatus.WAITING.name().equals(result.getString("status"))
+                        || result.getObject("cancel_requested_at") == null) {
+                    return null;
+                }
+                return result.getLong("session_id");
+            }
+        }
+    }
+
+    /**
+     * 读一个运行的全部审批记录。接口说明见执行存储端口。
+     *
+     * @param runId 运行标识
+     * @return 审批记录列表
+     */
+    @Override
+    public List<ApprovalRecord> approvals(RunId runId) {
+        String sql = "SELECT " + approvalColumns() + " FROM " + approvalTable + " WHERE run_id = ? ORDER BY id";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            try (ResultSet result = statement.executeQuery()) {
+                List<ApprovalRecord> records = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    records.add(approval(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取审批失败", exception);
+        }
+    }
+
+    /**
+     * 按作用域列出待确认的审批。接口说明见执行存储端口。
+     *
+     * @param scopeRef 作用域引用
+     * @param limit    最多取几条
+     * @return 待确认的审批记录
+     */
+    @Override
+    public List<ApprovalRecord> pendingApprovals(String scopeRef, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        String sql = "SELECT " + approvalColumns() + " FROM " + approvalTable
+                + " WHERE scope_ref = ? AND status = ? ORDER BY created_at, run_id, call_id LIMIT ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setString(2, ApprovalStatus.PENDING.code());
+            statement.setInt(3, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<ApprovalRecord> records = new ArrayList<>(limit);
+                while (result.next()) {
+                    records.add(approval(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取待确认审批失败", exception);
+        }
+    }
+
+    /**
+     * 按作用域、状态与创建时间列出审批。接口说明见执行存储端口。
+     *
+     * @param scopeRef 作用域引用
+     * @param status   审批状态，可空
+     * @param from     创建时间下界，可空
+     * @param to       创建时间上界，可空
+     * @param limit    最多取几条
+     * @return 审批记录
+     */
+    @Override
+    public List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to,
+            int limit) {
+        return queryApprovals(scopeRef, status, from, to, null, null, null, limit);
+    }
+
+    /**
+     * 按作用域、状态与创建时间列出审批，并从游标之后继续。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ApprovalRecord> queryApprovals(String scopeRef, ApprovalStatus status, Instant from, Instant to,
+            Instant afterCreatedAt, RunId afterRunId, String afterCallId, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        requireApprovalCursor(afterCreatedAt, afterRunId, afterCallId);
+        StringBuilder sql = new StringBuilder("SELECT ").append(approvalColumns())
+                .append(" FROM ").append(approvalTable).append(" WHERE scope_ref = ?");
+        List<Object> parameters = new ArrayList<>(9);
+        parameters.add(scopeRef);
+        if (status != null) {
+            sql.append(" AND status = ?");
+            parameters.add(status.code());
+        }
+        if (from != null) {
+            sql.append(" AND created_at >= ?");
+            parameters.add(local(from));
+        }
+        if (to != null) {
+            sql.append(" AND created_at <= ?");
+            parameters.add(local(to));
+        }
+        if (afterCreatedAt != null) {
+            sql.append(" AND (created_at > ? OR (created_at = ? AND (run_id > ? OR (run_id = ? AND call_id > ?))))");
+            parameters.add(local(afterCreatedAt));
+            parameters.add(local(afterCreatedAt));
+            parameters.add(requiredId(afterRunId));
+            parameters.add(requiredId(afterRunId));
+            parameters.add(afterCallId);
+        }
+        sql.append(" ORDER BY created_at, run_id, call_id LIMIT ?");
+        parameters.add(limit);
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            for (int index = 0; index < parameters.size(); index++) {
+                statement.setObject(index + 1, parameters.get(index));
+            }
+            try (ResultSet result = statement.executeQuery()) {
+                List<ApprovalRecord> records = new ArrayList<>(limit);
+                while (result.next()) {
+                    records.add(approval(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("按条件读取审批失败", exception);
+        }
+    }
+
+    /**
+     * 校验审批游标：三部分要么都为空，要么都不为空，且运行标识必须是数字。
+     *
+     * @param createdAt 游标创建时间
+     * @param runId     游标运行标识
+     * @param callId    游标调用标识
+     */
+    private static void requireApprovalCursor(Instant createdAt, RunId runId, String callId) {
+        int present = (createdAt == null ? 0 : 1) + (runId == null ? 0 : 1) + (callId == null ? 0 : 1);
+        if (present == 0) {
+            return;
+        }
+        if (present != 3 || callId.isBlank() || numeric(runId.value()) == null) {
+            throw new IllegalArgumentException("审批游标不合法");
+        }
+    }
+
+    /**
+     * 记录一次审批决定，只更新审批行。接口说明见执行存储端口。
+     *
+     * @param runId       运行标识
+     * @param callId      调用标识
+     * @param status      决定后的状态
+     * @param approverRef 审批人标识
+     * @param reason      决定理由
+     * @param decidedAt   决定时间
+     * @return 本次调用把审批推进到终态时为 true
+     */
+    @Override
+    public boolean recordApprovalDecision(RunId runId, String callId, ApprovalStatus status, String approverRef,
+            String reason, Instant decidedAt) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(callId, "调用标识不能为空");
+        Objects.requireNonNull(status, "审批状态不能为空");
+        Objects.requireNonNull(approverRef, "审批人标识不能为空");
+        Objects.requireNonNull(decidedAt, "决定时间不能为空");
+        if (!status.decided()) {
+            throw new IllegalArgumentException("决定后的审批状态不能是待确认");
+        }
+        String sql = "UPDATE " + approvalTable
+                + " SET status = ?, approver_ref = ?, decision_reason = ?, decided_at = ?"
+                + " WHERE run_id = ? AND call_id = ? AND status = ?";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, status.code());
+            statement.setString(2, approverRef);
+            statement.setString(3, reason == null ? "" : reason);
+            statement.setObject(4, local(decidedAt));
+            statement.setLong(5, requiredId(runId));
+            statement.setString(6, callId);
+            statement.setString(7, ApprovalStatus.PENDING.code());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            throw new StorageException("记录审批决定失败", exception);
+        }
+    }
+
+    /**
+     * 按原运行取它的后继运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> successorOf(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE resume_from_run_id = ? ORDER BY id LIMIT 1";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(run(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取后继运行失败", exception);
+        }
+    }
+
+    /**
+     * 读一个原运行的全部对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ReconciliationRecord> reconciliations(RunId runId) {
+        String sql = "SELECT " + reconciliationColumns() + " FROM " + reconciliationTable
+                + " WHERE run_id = ? ORDER BY decided_at, id";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            try (ResultSet result = statement.executeQuery()) {
+                List<ReconciliationRecord> records = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    records.add(reconciliation(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取对账记录失败", exception);
+        }
+    }
+
+    /**
+     * 按运行与调用读一条对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<ReconciliationRecord> reconciliation(RunId runId, String callId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return Optional.empty();
+        }
+        String sql = "SELECT " + reconciliationColumns() + " FROM " + reconciliationTable
+                + " WHERE run_id = ? AND call_id = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            statement.setString(2, callId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(reconciliation(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取对账记录失败", exception);
+        }
+    }
+
+    /**
+     * 按作用域与受理时间列出待对账运行。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, int limit) {
+        return pendingReconciliations(scopeRef, from, to, null, null, limit);
+    }
+
+    /**
+     * 按作用域与受理时间列出待对账运行，并从游标之后继续。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> pendingReconciliations(String scopeRef, Instant from, Instant to, Instant afterCreatedAt,
+            RunId afterRunId, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        if ((afterCreatedAt == null) != (afterRunId == null)) {
+            throw new IllegalArgumentException("对账游标必须同时带受理时间与运行标识");
+        }
+        StringBuilder sql = new StringBuilder("SELECT ").append(runColumns()).append(" FROM ").append(runTable)
+                .append(" r WHERE r.status = ? AND r.finish_cause = ? AND r.scope_ref = ?"
+                        + " AND NOT EXISTS (SELECT 1 FROM ").append(reconciliationTable)
+                .append(" c WHERE c.run_id = r.id)");
+        List<Object> parameters = new ArrayList<>(7);
+        parameters.add(RunStatus.FAILED.name());
+        parameters.add(FinishCause.RECONCILIATION_REQUIRED.name());
+        parameters.add(scopeRef);
+        if (from != null) {
+            sql.append(" AND r.created_at >= ?");
+            parameters.add(local(from));
+        }
+        if (to != null) {
+            sql.append(" AND r.created_at <= ?");
+            parameters.add(local(to));
+        }
+        if (afterCreatedAt != null) {
+            sql.append(" AND (r.created_at > ? OR (r.created_at = ? AND r.id > ?))");
+            parameters.add(local(afterCreatedAt));
+            parameters.add(local(afterCreatedAt));
+            parameters.add(requiredId(afterRunId));
+        }
+        sql.append(" ORDER BY r.created_at, r.id LIMIT ?");
+        parameters.add(limit);
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            bind(statement, parameters);
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunRecord> records = new ArrayList<>(limit);
+                while (result.next()) {
+                    records.add(run(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取待对账运行失败", exception);
+        }
+    }
+
+    /**
+     * 按作用域、裁决与决定时间列出已裁决的对账记录。接口说明见执行存储端口。
+     */
+    @Override
+    public List<ReconciliationRecord> queryReconciliations(String scopeRef, ReconciliationDecision decision,
+            Instant from, Instant to, int limit) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        StringBuilder sql = new StringBuilder("SELECT ").append(reconciliationColumns())
+                .append(" FROM ").append(reconciliationTable).append(" WHERE scope_ref = ?");
+        List<Object> parameters = new ArrayList<>(5);
+        parameters.add(scopeRef);
+        if (decision != null) {
+            sql.append(" AND decision = ?");
+            parameters.add(decision.code());
+        }
+        if (from != null) {
+            sql.append(" AND decided_at >= ?");
+            parameters.add(local(from));
+        }
+        if (to != null) {
+            sql.append(" AND decided_at <= ?");
+            parameters.add(local(to));
+        }
+        sql.append(" ORDER BY decided_at, id LIMIT ?");
+        parameters.add(limit);
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            bind(statement, parameters);
+            try (ResultSet result = statement.executeQuery()) {
+                List<ReconciliationRecord> records = new ArrayList<>(limit);
+                while (result.next()) {
+                    records.add(reconciliation(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("查询对账记录失败", exception);
+        }
+    }
+
+    /**
+     * 记录一次对账裁决。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean recordReconciliationDecision(ReconciliationRecord record) {
+        Objects.requireNonNull(record, "对账记录不能为空");
+        String sql = "INSERT INTO " + reconciliationTable
+                + " (run_id, call_id, tool_name, parameters, idempotency_key, decision, decided_by,"
+                + " decision_reason, scope_ref, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(record.runId()));
+            statement.setString(2, record.callId());
+            statement.setString(3, record.toolName());
+            statement.setString(4, record.parameters());
+            statement.setString(5, record.idempotencyKey());
+            statement.setString(6, record.decision().code());
+            statement.setString(7, record.decidedBy());
+            statement.setString(8, record.reason());
+            statement.setString(9, record.scopeRef());
+            statement.setObject(10, local(record.decidedAt()));
+            return statement.executeUpdate() == 1;
+        } catch (SQLException exception) {
+            if (dialect.duplicateKey(exception)) {
+                return false;
+            }
+            throw new StorageException("记录对账裁决失败", exception);
+        }
+    }
+
+    /**
+     * 按顺序绑定一组参数，位置从 1 开始。
+     *
+     * @param statement  预编译语句
+     * @param parameters 参数列表
+     * @throws SQLException 绑定失败
+     */
+    private static void bind(PreparedStatement statement, List<Object> parameters) throws SQLException {
+        for (int index = 0; index < parameters.size(); index++) {
+            statement.setObject(index + 1, parameters.get(index));
+        }
+    }
+
+    /**
+     * 追加一条运行尝试记录。接口说明见执行存储端口。
+     *
+     * @param attempt 尝试记录
+     */
+    @Override
+    public void appendRunAttempt(RunAttemptRecord attempt) {
+        Objects.requireNonNull(attempt, "运行尝试记录不能为空");
+        withTransientRetry("写入运行尝试失败", () -> {
+            try (Connection connection = openForWrite()) {
+                appendRunAttempt(connection, attempt.runId(), attempt);
+                return Boolean.TRUE;
+            }
+        });
+    }
+
+    /**
+     * 读一个运行的全部模型尝试。接口说明见执行存储端口。
+     *
+     * @param runId 运行标识
+     * @return 尝试记录列表
+     */
+    @Override
+    public List<RunAttemptRecord> runAttempts(RunId runId) {
+        String sql = "SELECT " + attemptColumns() + " FROM " + attemptTable
+                + " WHERE run_id = ? ORDER BY attempt_no";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunAttemptRecord> records = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    records.add(attempt(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取运行尝试失败", exception);
+        }
+    }
+
+    /**
+     * 删除开始时间早于截止时刻的尝试记录。接口说明见执行存储端口。
+     *
+     * @param cutoff 截止时刻
+     * @return 删除的尝试记录数
+     */
+    @Override
+    public int deleteRunAttemptsBefore(Instant cutoff, int limit) {
+        Objects.requireNonNull(cutoff, "截止时刻不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("单次清理上限必须是正数");
+        }
+        String sql = dialect == SqlDialect.MYSQL
+                ? "DELETE FROM " + attemptTable + " WHERE started_at < ? ORDER BY started_at LIMIT ?"
+                : "DELETE FROM " + attemptTable + " WHERE id IN (SELECT id FROM " + attemptTable
+                        + " WHERE started_at < ? ORDER BY started_at LIMIT ?)";
+        return withTransientRetry("清理运行尝试失败", () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setObject(1, local(cutoff));
+                statement.setInt(2, limit);
+                return statement.executeUpdate();
+            }
+        });
+    }
+
+    /**
+     * 读一个作用域在某个周期的配额用量。接口说明见执行存储端口。
+     *
+     * @param scopeRef    作用域引用
+     * @param periodStart 周期起点
+     * @return 配额用量，还没有记录时为空
+     */
+    @Override
+    public Optional<QuotaUsage> quotaUsage(String scopeRef, Instant periodStart) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        String sql = "SELECT " + quotaColumns() + " FROM " + quotaTable
+                + " WHERE scope_ref = ? AND period_start = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setObject(2, local(periodStart));
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(quotaUsage(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取配额用量失败", exception);
+        }
+    }
+
+    /**
+     * 原子累加配额用量。接口说明见执行存储端口。
+     *
+     * @param scopeRef    作用域引用
+     * @param callerRef   调用者标识
+     * @param periodStart 周期起点
+     * @param runs        本次增加或减少的运行次数
+     * @param tokens      本次增加或减少的 token 数
+     * @param updatedAt   更新时间
+     * @return 累加后的配额用量
+     */
+    @Override
+    public QuotaUsage addQuotaUsage(String scopeRef, String callerRef, Instant periodStart, int runs, long tokens,
+            Instant updatedAt) {
+        Objects.requireNonNull(scopeRef, "作用域引用不能为空");
+        Objects.requireNonNull(callerRef, "调用者标识不能为空");
+        Objects.requireNonNull(periodStart, "周期起点不能为空");
+        Objects.requireNonNull(updatedAt, "更新时间不能为空");
+        String sql = quotaUpsert();
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, scopeRef);
+            statement.setString(2, callerRef);
+            statement.setObject(3, local(periodStart));
+            statement.setInt(4, runs);
+            statement.setLong(5, tokens);
+            statement.setObject(6, local(updatedAt));
+            statement.executeUpdate();
+        } catch (SQLException exception) {
+            throw new StorageException("累加配额用量失败", exception);
+        }
+        return quotaUsage(scopeRef, periodStart)
+                .orElseThrow(() -> new IllegalStateException("累加配额用量之后读不到记录"));
+    }
+
+    /**
+     * 保存一个大对象。接口说明见执行存储端口。
+     *
+     * @param blob 大对象记录
+     * @return 本次写入了一个新大对象时为 true
+     */
+    @Override
+    public boolean saveBlob(BlobRecord blob) {
+        String sql = "INSERT INTO " + blobTable
+                + " (sha256, content_type, size_bytes, content, storage_ref, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?)";
+        try (Connection connection = openForWrite();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, blob.sha256());
+            statement.setString(2, blob.contentType());
+            statement.setLong(3, blob.sizeBytes());
+            statement.setString(4, blob.content());
+            statement.setString(5, blob.storageRef());
+            statement.setObject(6, local(blob.createdAt()));
+            statement.executeUpdate();
+            return true;
+        } catch (SQLException exception) {
+            if (dialect.duplicateKey(exception)) {
+                return false;
+            }
+            throw new StorageException("保存大对象失败", exception);
+        }
+    }
+
+    /**
+     * 按内容哈希读大对象。接口说明见执行存储端口。
+     *
+     * @param sha256 内容哈希
+     * @return 大对象记录，不存在时为空
+     */
+    @Override
+    public Optional<BlobRecord> blob(String sha256) {
+        String sql = "SELECT " + blobColumns() + " FROM " + blobTable + " WHERE sha256 = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, sha256);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(blob(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取大对象失败", exception);
+        }
+    }
+
+    /**
+     * 按内容哈希删除大对象。接口说明见执行存储端口。
+     *
+     * @param sha256 内容哈希
+     * @return 删除了一行时为 true
+     */
+    @Override
+    public boolean deleteBlob(String sha256) {
+        String sql = "DELETE FROM " + blobTable + " WHERE sha256 = ?";
+        return withTransientRetry("删除大对象失败", () -> {
+            try (Connection connection = openForWrite();
+                    PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, sha256);
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    /**
+     * 读一个运行里属于某个编排节点或阶段的条目。接口说明见执行存储端口。
+     *
+     * @param runId  运行标识
+     * @param nodeId 节点或阶段标识
+     * @return 条目列表
+     */
+    @Override
+    public List<Entry> entriesByNode(RunId runId, String nodeId) {
+        Objects.requireNonNull(nodeId, "节点标识不能为空");
+        String sql = "SELECT session_id, run_id, seq, turn_no, node_id, type, payload FROM " + entryTable
+                + " WHERE run_id = ? AND node_id = ? ORDER BY seq";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setString(2, nodeId);
+            try (ResultSet result = statement.executeQuery()) {
+                List<Entry> entries = new ArrayList<>(ENTRY_CAPACITY);
+                while (result.next()) {
+                    entries.add(entry(result));
+                }
+                return entries;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("按节点读取条目失败", exception);
+        }
+    }
+
+    /**
      * 按标识读会话。
      *
      * @param sessionId 会话标识
@@ -844,6 +2070,33 @@ public final class JdbcExecutionStore implements ExecutionStore {
             }
         } catch (SQLException exception) {
             throw new StorageException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * 按会话列出运行。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> runsBySession(SessionId sessionId, int limit) {
+        Objects.requireNonNull(sessionId, "会话标识不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(sessionId));
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunRecord> records = new ArrayList<>(Math.min(limit, 16));
+                while (result.next()) {
+                    records.add(run(result));
+                }
+                return records;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取会话运行失败", exception);
         }
     }
 
@@ -1011,6 +2264,112 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 丢弃一次刚受理、还没有调度也没有任何条目的排队运行：删除运行行，连带删除幂等映射。
+     * 只对仍然排队、没有条目、也没有持有者握着执行权的运行生效。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean discardQueued(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        return withTransientRetry(DISCARD_QUEUED_FAILED, () -> discardQueuedOnce(id));
+    }
+
+    /**
+     * 丢弃排队运行的一次事务尝试。提交之前的瞬时错误回滚后重新抛出，交给外层重试；
+     * 已经发出提交之后的错误不再重试，按存储失败报告。
+     *
+     * @param id 运行主键
+     * @return 本次调用删除了这条排队运行时为 true
+     * @throws SQLException 提交之前的瞬时错误
+     */
+    private boolean discardQueuedOnce(long id) throws SQLException {
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Long sessionId = queuedRunSessionForUpdate(connection, id);
+                if (sessionId == null) {
+                    connection.rollback();
+                    return false;
+                }
+                if (executionRightHeld(connection, sessionId, id)) {
+                    connection.rollback();
+                    return false;
+                }
+                if (runHasEntries(connection, id)) {
+                    connection.rollback();
+                    return false;
+                }
+                String sql = "DELETE FROM " + runTable + " WHERE id = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setLong(1, id);
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                try {
+                    connection.commit();
+                } catch (SQLException exception) {
+                    throw new StorageException(DISCARD_QUEUED_FAILED, exception);
+                }
+                return true;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            } catch (RuntimeException exception) {
+                rollback(connection, exception);
+                if (exception instanceof StorageException storage) {
+                    throw storage;
+                }
+                throw new IllegalStateException(DISCARD_QUEUED_FAILED, exception);
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        }
+    }
+
+    /**
+     * 锁住一条排队中的运行行并返回它所属的会话；运行不在排队或不存在时返回空。丢弃不要求已经登记取消请求。
+     *
+     * @param connection 事务连接
+     * @param runId      运行主键
+     * @return 会话主键，不可丢弃时为空
+     * @throws SQLException 执行失败
+     */
+    private Long queuedRunSessionForUpdate(Connection connection, long runId) throws SQLException {
+        String sql = "SELECT session_id, status FROM " + runTable + " WHERE id = ? FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next() || !RunStatus.QUEUED.name().equals(result.getString("status"))) {
+                    return null;
+                }
+                return result.getLong("session_id");
+            }
+        }
+    }
+
+    /**
+     * 这次运行是否已经写过条目。已经产生事实的运行不能丢弃，只能取消。
+     *
+     * @param connection 事务连接
+     * @param runId      运行主键
+     * @return 有至少一条条目时为 true
+     * @throws SQLException 执行失败
+     */
+    private boolean runHasEntries(Connection connection, long runId) throws SQLException {
+        String sql = "SELECT 1 FROM " + entryTable + " WHERE run_id = ? LIMIT 1";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    /**
      * 锁住一条排队中的运行行，返回它所属的会话；运行不在排队、没有取消请求或不存在时返回空。
      *
      * @param connection 事务连接
@@ -1065,7 +2424,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     @Override
     public List<Entry> entries(SessionId sessionId, long afterSeq) {
-        String sql = "SELECT session_id, run_id, seq, turn_no, type, payload FROM " + entryTable
+        String sql = "SELECT session_id, run_id, seq, turn_no, node_id, type, payload FROM " + entryTable
                 + " WHERE session_id = ? AND seq > ? ORDER BY seq";
         try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -1214,6 +2573,16 @@ public final class JdbcExecutionStore implements ExecutionStore {
             updateProgress(connection, runId, update.text());
         } else if (write instanceof ConsumeRunInputs consume) {
             consumeInputs(connection, runId, consume);
+        } else if (write instanceof OpenRunWait open) {
+            openRunWait(connection, runId, open.waitRecord());
+        } else if (write instanceof CloseRunWait close) {
+            closeRunWait(connection, runId, close.status(), close.closedAt());
+        } else if (write instanceof AppendApproval append) {
+            appendApproval(connection, runId, append.approval());
+        } else if (write instanceof DecideApproval decide) {
+            decideApproval(connection, runId, decide);
+        } else if (write instanceof AppendRunAttempt append) {
+            appendRunAttempt(connection, runId, append.attempt());
         } else {
             throw new IllegalArgumentException("不认识的写入类型：" + write.getClass().getName());
         }
@@ -1229,17 +2598,18 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     private void append(Connection connection, Entry entry) throws SQLException {
         String sql = "INSERT INTO " + entryTable
-                + " (session_id, run_id, seq, turn_no, schema_version, type, payload, call_id, created_at)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, " + dialect.now() + ")";
+                + " (session_id, run_id, seq, turn_no, node_id, schema_version, type, payload, call_id, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, " + dialect.now() + ")";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, requiredId(entry.sessionId()));
             statement.setLong(2, requiredId(entry.runId()));
             statement.setLong(3, entry.seq());
             statement.setInt(4, entry.turnNo());
-            statement.setInt(5, ENTRY_SCHEMA_VERSION);
-            statement.setString(6, entry.type().code());
-            statement.setString(7, codec.encode(entry.payload()));
-            statement.setString(8, callId(entry.payload()));
+            statement.setString(5, entry.nodeId());
+            statement.setInt(6, ENTRY_SCHEMA_VERSION);
+            statement.setString(7, entry.type().code());
+            statement.setString(8, codec.encode(entry.payload()));
+            statement.setString(9, callId(entry.payload()));
             statement.executeUpdate();
         }
     }
@@ -1256,6 +2626,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
         }
         if (payload instanceof EntryPayload.ToolResult result) {
             return result.callId();
+        }
+        if (payload instanceof EntryPayload.ApprovalRequested requested) {
+            return requested.callId();
+        }
+        if (payload instanceof EntryPayload.ApprovalDecided decided) {
+            return decided.callId();
         }
         return null;
     }
@@ -1410,6 +2786,485 @@ public final class JdbcExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 开启一次等待：写入等待记录，消费已经提前到达的信号，并把运行的唤醒时间设为截止时间或最早信号到达时间。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param wait       等待记录
+     * @throws SQLException 执行失败
+     */
+    private void openRunWait(Connection connection, RunId runId, RunWaitRecord wait) throws SQLException {
+        if (!wait.runId().equals(runId)) {
+            throw new IllegalArgumentException("等待记录不属于本次提交的运行");
+        }
+        long id = requiredId(runId);
+        lockRun(connection, id);
+        String openSql = "SELECT 1 FROM " + waitTable + " WHERE run_id = ? AND closed_at IS NULL";
+        try (PreparedStatement statement = connection.prepareStatement(openSql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                if (result.next()) {
+                    throw new IllegalStateException("运行已经有未关闭的等待：" + runId);
+                }
+            }
+        }
+        String update = "UPDATE " + waitTable + " SET signal_keys = ?, deadline = ?, checkpoint = ?, reason = ?,"
+                + " status = ?, created_at = ?, closed_at = NULL WHERE run_id = ? AND closed_at IS NOT NULL";
+        int updated;
+        try (PreparedStatement statement = connection.prepareStatement(update)) {
+            statement.setString(1, encodeSignalKeys(wait.signalKeys()));
+            statement.setObject(2, wait.deadline() == null ? null : local(wait.deadline()));
+            statement.setString(3, wait.checkpoint());
+            statement.setString(4, wait.reason());
+            statement.setString(5, wait.status());
+            statement.setObject(6, local(wait.createdAt()));
+            statement.setLong(7, id);
+            updated = statement.executeUpdate();
+        }
+        if (updated == 0) {
+            String insert = "INSERT INTO " + waitTable
+                    + " (run_id, signal_keys, deadline, checkpoint, reason, status, created_at)"
+                    + " VALUES (?, ?, ?, ?, ?, ?, ?)";
+            try (PreparedStatement statement = connection.prepareStatement(insert)) {
+                statement.setLong(1, id);
+                statement.setString(2, encodeSignalKeys(wait.signalKeys()));
+                statement.setObject(3, wait.deadline() == null ? null : local(wait.deadline()));
+                statement.setString(4, wait.checkpoint());
+                statement.setString(5, wait.reason());
+                statement.setString(6, wait.status());
+                statement.setObject(7, local(wait.createdAt()));
+                statement.executeUpdate();
+            }
+        }
+        Instant earliest = consumeEarlySignals(connection, id, wait);
+        if (earliest != null) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE " + waitTable + " SET status = ? WHERE run_id = ? AND closed_at IS NULL")) {
+                statement.setString(1, "SIGNALED");
+                statement.setLong(2, id);
+                statement.executeUpdate();
+            }
+        }
+        Instant wakeAt = earliest == null ? wait.deadline() : earliest(wait.deadline(), earliest);
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE " + runTable + " SET wake_at = ? WHERE id = ?")) {
+            statement.setObject(1, wakeAt == null ? null : local(wakeAt));
+            statement.setLong(2, id);
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 消费等待信号键集合里已经提前到达的信号，返回最早到达时间。
+     *
+     * @param connection 提交用的连接
+     * @param runId      运行主键
+     * @param wait       等待记录
+     * @return 最早到达时间，没有提前信号时为空
+     * @throws SQLException 执行失败
+     */
+    private Instant consumeEarlySignals(Connection connection, long runId, RunWaitRecord wait) throws SQLException {
+        String select = "SELECT signal_key, delivered_at FROM " + signalTable
+                + " WHERE run_id = ? AND consumed_at IS NULL FOR UPDATE";
+        List<String> matched = new ArrayList<>(wait.signalKeys().size());
+        Instant earliest = null;
+        try (PreparedStatement statement = connection.prepareStatement(select)) {
+            statement.setLong(1, runId);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    String key = result.getString("signal_key");
+                    if (!wait.signalKeys().contains(key)) {
+                        continue;
+                    }
+                    matched.add(key);
+                    Instant deliveredAt = instant(result, "delivered_at");
+                    if (earliest == null || deliveredAt.isBefore(earliest)) {
+                        earliest = deliveredAt;
+                    }
+                }
+            }
+        }
+        if (matched.isEmpty()) {
+            return null;
+        }
+        String consume = "UPDATE " + signalTable + " SET consumed_at = ?"
+                + " WHERE run_id = ? AND signal_key = ? AND consumed_at IS NULL";
+        try (PreparedStatement statement = connection.prepareStatement(consume)) {
+            for (String key : matched) {
+                statement.setObject(1, local(wait.createdAt()));
+                statement.setLong(2, runId);
+                statement.setString(3, key);
+                statement.executeUpdate();
+            }
+        }
+        return earliest;
+    }
+
+    /**
+     * 取两个时间里较早的一个，其中一个为空时取另一个。
+     *
+     * @param first  第一个时间，可空
+     * @param second 第二个时间，可空
+     * @return 较早的时间，两个都为空时为空
+     */
+    private static Instant earliest(Instant first, Instant second) {
+        if (first == null) {
+            return second;
+        }
+        if (second == null) {
+            return first;
+        }
+        return first.isBefore(second) ? first : second;
+    }
+
+    /**
+     * 关闭本次运行的等待，清除唤醒时间，并把还没消费的信号标记为已消费。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param status     关闭后的等待状态
+     * @param closedAt   关闭时间
+     * @throws SQLException 执行失败
+     */
+    private void closeRunWait(Connection connection, RunId runId, String status, Instant closedAt)
+            throws SQLException {
+        lockRun(connection, requiredId(runId));
+        String update = "UPDATE " + waitTable + " SET status = ?, closed_at = ?"
+                + " WHERE run_id = ? AND closed_at IS NULL";
+        try (PreparedStatement statement = connection.prepareStatement(update)) {
+            statement.setString(1, status);
+            statement.setObject(2, local(closedAt));
+            statement.setLong(3, requiredId(runId));
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("关闭等待失败：运行没有未关闭的等待，整批回滚");
+            }
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE " + runTable + " SET wake_at = NULL WHERE id = ?")) {
+            statement.setLong(1, requiredId(runId));
+            statement.executeUpdate();
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE " + signalTable + " SET consumed_at = ? WHERE run_id = ? AND consumed_at IS NULL")) {
+            statement.setObject(1, local(closedAt));
+            statement.setLong(2, requiredId(runId));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 追加一条待确认的审批。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param approval   审批记录
+     * @throws SQLException 执行失败
+     */
+    private void appendApproval(Connection connection, RunId runId, ApprovalRecord approval) throws SQLException {
+        if (!approval.runId().equals(runId)) {
+            throw new IllegalArgumentException("审批记录不属于本次提交的运行");
+        }
+        String sql = "INSERT INTO " + approvalTable
+                + " (run_id, call_id, tool_name, parameters, suggestion, risk_level, status, approver_ref,"
+                + " decided_at, decision_reason, deadline, scope_ref, created_at)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setString(2, approval.callId());
+            statement.setString(3, approval.toolName());
+            statement.setString(4, approval.parameters());
+            statement.setString(5, approval.suggestion());
+            statement.setString(6, approval.riskLevel().name());
+            statement.setString(7, approval.status());
+            statement.setString(8, approval.approverRef());
+            statement.setObject(9, approval.decidedAt() == null ? null : local(approval.decidedAt()));
+            statement.setString(10, approval.decisionReason());
+            statement.setObject(11, approval.deadline() == null ? null : local(approval.deadline()));
+            statement.setString(12, approval.scopeRef());
+            statement.setObject(13, local(approval.createdAt()));
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 记录审批决定：只能从待确认流转一次。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param decide     决定内容
+     * @throws SQLException 执行失败
+     */
+    private void decideApproval(Connection connection, RunId runId, DecideApproval decide) throws SQLException {
+        String sql = "UPDATE " + approvalTable
+                + " SET status = ?, approver_ref = ?, decision_reason = ?, decided_at = ?"
+                + " WHERE run_id = ? AND call_id = ? AND status = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, decide.status());
+            statement.setString(2, decide.approverRef());
+            statement.setString(3, decide.reason() == null ? "" : decide.reason());
+            statement.setObject(4, local(decide.decidedAt()));
+            statement.setLong(5, requiredId(runId));
+            statement.setString(6, decide.callId());
+            statement.setString(7, ApprovalStatus.PENDING.code());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("记录审批决定失败：审批不存在或已经决定，整批回滚");
+            }
+        }
+    }
+
+    /**
+     * 追加一条运行尝试。
+     *
+     * @param connection 提交用的连接
+     * @param runId      提交者的运行
+     * @param attempt    尝试记录
+     * @throws SQLException 执行失败
+     */
+    private void appendRunAttempt(Connection connection, RunId runId, RunAttemptRecord attempt) throws SQLException {
+        if (!attempt.runId().equals(runId)) {
+            throw new IllegalArgumentException("尝试记录不属于本次提交的运行");
+        }
+        String sql = "INSERT INTO " + attemptTable
+                + " (run_id, attempt_no, model, error_category, token_in, token_out, config_hash, skill_hash,"
+                + " started_at, finished_at, result_ref, output, output_truncated)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, requiredId(runId));
+            statement.setInt(2, attempt.attemptNo());
+            statement.setString(3, attempt.model());
+            statement.setString(4, attempt.errorCategory());
+            statement.setInt(5, attempt.usage().inputTokens());
+            statement.setInt(6, attempt.usage().outputTokens());
+            statement.setString(7, attempt.configHash());
+            statement.setString(8, attempt.skillHash());
+            statement.setObject(9, local(attempt.startedAt()));
+            statement.setObject(10, attempt.finishedAt() == null ? null : local(attempt.finishedAt()));
+            statement.setString(11, attempt.resultRef());
+            statement.setString(12, attempt.output());
+            statement.setBoolean(13, attempt.outputTruncated());
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 从结果集读任务。
+     *
+     * @param result 结果集，当前行是任务
+     * @return 任务记录
+     * @throws SQLException 读取失败
+     */
+    private static TaskRecord task(ResultSet result) throws SQLException {
+        return new TaskRecord(Long.toString(result.getLong("task_id")),
+                new SessionId(Long.toString(result.getLong("session_id"))), result.getString("agent_key"),
+                result.getString("caller_ref"), result.getString("scope_ref"), result.getString("goal"),
+                result.getString("acceptance"), instant(result, "created_at"), instant(result, "closed_at"));
+    }
+
+    /**
+     * 从结果集读等待记录。
+     *
+     * @param result 结果集，当前行是等待
+     * @return 等待记录
+     * @throws SQLException 读取失败
+     */
+    private RunWaitRecord wait(ResultSet result) throws SQLException {
+        return new RunWaitRecord(new RunId(Long.toString(result.getLong("run_id"))),
+                decodeSignalKeys(result.getString("signal_keys")), instant(result, "deadline"),
+                result.getString("checkpoint"), result.getString("reason"), result.getString("status"),
+                instant(result, "created_at"), instant(result, "closed_at"));
+    }
+
+    /**
+     * 对账记录的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String reconciliationColumns() {
+        return "run_id, call_id, tool_name, parameters, idempotency_key, decision, decided_by, decision_reason,"
+                + " scope_ref, decided_at";
+    }
+
+    /**
+     * 从结果集读一条对账记录。
+     *
+     * @param result 结果集，当前行是对账记录
+     * @return 对账记录
+     * @throws SQLException 读取失败
+     */
+    private static ReconciliationRecord reconciliation(ResultSet result) throws SQLException {
+        return new ReconciliationRecord(new RunId(Long.toString(result.getLong("run_id"))),
+                result.getString("call_id"), result.getString("tool_name"), result.getString("parameters"),
+                result.getString("idempotency_key"),
+                ReconciliationDecision.fromCode(result.getString("decision")), result.getString("decided_by"),
+                result.getString("decision_reason"), result.getString("scope_ref"), instant(result, "decided_at"));
+    }
+
+    /**
+     * 从结果集读审批。
+     *
+     * @param result 结果集，当前行是审批
+     * @return 审批记录
+     * @throws SQLException 读取失败
+     */
+    private static ApprovalRecord approval(ResultSet result) throws SQLException {
+        return new ApprovalRecord(new RunId(Long.toString(result.getLong("run_id"))), result.getString("call_id"),
+                result.getString("tool_name"), result.getString("parameters"), result.getString("suggestion"),
+                RiskLevel.valueOf(result.getString("risk_level")), result.getString("status"),
+                result.getString("approver_ref"), instant(result, "decided_at"), result.getString("decision_reason"),
+                instant(result, "deadline"), result.getString("scope_ref"), instant(result, "created_at"));
+    }
+
+    /**
+     * 从结果集读运行尝试。
+     *
+     * @param result 结果集，当前行是尝试
+     * @return 尝试记录
+     * @throws SQLException 读取失败
+     */
+    private static RunAttemptRecord attempt(ResultSet result) throws SQLException {
+        return new RunAttemptRecord(new RunId(Long.toString(result.getLong("run_id"))),
+                result.getInt("attempt_no"), result.getString("model"), result.getString("error_category"),
+                new Usage(result.getInt("token_in"), result.getInt("token_out")), result.getString("config_hash"),
+                result.getString("skill_hash"), instant(result, "started_at"), instant(result, "finished_at"),
+                result.getString("result_ref"), result.getString("output"), result.getBoolean("output_truncated"));
+    }
+
+    /**
+     * 从结果集读配额用量。
+     *
+     * @param result 结果集，当前行是配额用量
+     * @return 配额用量
+     * @throws SQLException 读取失败
+     */
+    private static QuotaUsage quotaUsage(ResultSet result) throws SQLException {
+        return new QuotaUsage(result.getString("scope_ref"), result.getString("caller_ref"),
+                instant(result, "period_start"), result.getInt("runs"), result.getLong("tokens"),
+                instant(result, "updated_at"));
+    }
+
+    /**
+     * 从结果集读大对象。
+     *
+     * @param result 结果集，当前行是大对象
+     * @return 大对象记录
+     * @throws SQLException 读取失败
+     */
+    private static BlobRecord blob(ResultSet result) throws SQLException {
+        return new BlobRecord(result.getString("sha256"), result.getString("content_type"),
+                result.getLong("size_bytes"), result.getString("content"), result.getString("storage_ref"),
+                instant(result, "created_at"));
+    }
+
+    /**
+     * 把信号键编码成 JSON 文本。
+     *
+     * @param keys 信号键
+     * @return JSON 文本
+     */
+    private String encodeSignalKeys(List<String> keys) {
+        return codec.encode(Map.of("keys", keys));
+    }
+
+    /**
+     * 从 JSON 文本还原信号键。
+     *
+     * @param json JSON 文本
+     * @return 信号键列表
+     */
+    private List<String> decodeSignalKeys(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        Map<?, ?> decoded = codec.decode(json, Map.class);
+        Object value = decoded.get("keys");
+        if (!(value instanceof List<?> items)) {
+            throw new IllegalStateException("等待记录里的信号键不是数组");
+        }
+        List<String> keys = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (!(item instanceof String key)) {
+                throw new IllegalStateException("等待记录里的信号键不是字符串");
+            }
+            keys.add(key);
+        }
+        return keys;
+    }
+
+    /**
+     * 任务表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String taskColumns() {
+        return "task_id, session_id, agent_key, caller_ref, scope_ref, goal, acceptance, created_at, closed_at";
+    }
+
+    /**
+     * 等待表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String waitColumns() {
+        return "run_id, signal_keys, deadline, checkpoint, reason, status, created_at, closed_at";
+    }
+
+    /**
+     * 审批表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String approvalColumns() {
+        return "run_id, call_id, tool_name, parameters, suggestion, risk_level, status, approver_ref, decided_at,"
+                + " decision_reason, deadline, scope_ref, created_at";
+    }
+
+    /**
+     * 运行尝试表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String attemptColumns() {
+        return "run_id, attempt_no, model, error_category, token_in, token_out, config_hash, skill_hash,"
+                + " started_at, finished_at, result_ref, output, output_truncated";
+    }
+
+    /**
+     * 配额用量表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String quotaColumns() {
+        return "scope_ref, caller_ref, period_start, runs, tokens, updated_at";
+    }
+
+    /**
+     * 大对象表的列清单。
+     *
+     * @return 逗号分隔的列名
+     */
+    private static String blobColumns() {
+        return "sha256, content_type, size_bytes, content, storage_ref, created_at";
+    }
+
+    /**
+     * 配额用量的原子累加语句。MySQL 与 PostgreSQL 的冲突处理写法不同。
+     *
+     * @return 带占位符的 SQL
+     */
+    private String quotaUpsert() {
+        String insert = "INSERT INTO " + quotaTable
+                + " (scope_ref, caller_ref, period_start, runs, tokens, updated_at) VALUES (?, ?, ?, ?, ?, ?)";
+        if (dialect == SqlDialect.MYSQL) {
+            return insert + " ON DUPLICATE KEY UPDATE runs = runs + VALUES(runs),"
+                    + " tokens = tokens + VALUES(tokens), caller_ref = VALUES(caller_ref),"
+                    + " updated_at = VALUES(updated_at)";
+        }
+        return insert + " ON CONFLICT (scope_ref, period_start) DO UPDATE SET runs = " + quotaTable + ".runs"
+                + " + EXCLUDED.runs, tokens = " + quotaTable + ".tokens + EXCLUDED.tokens,"
+                + " caller_ref = EXCLUDED.caller_ref, updated_at = EXCLUDED.updated_at";
+    }
+
+    /**
      * 释放执行权：清掉会话行上的当前运行、持有者令牌与租约。
      *
      * @param connection 提交用的连接
@@ -1453,6 +3308,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     private static RunRecord run(ResultSet result) throws SQLException {
         String cause = result.getString("finish_cause");
+        long resumeFrom = result.getLong("resume_from_run_id");
+        RunId resumeFromRunId = result.wasNull() ? null : new RunId(Long.toString(resumeFrom));
+        long resumeSeq = result.getLong("resume_seq");
+        if (result.wasNull()) {
+            resumeSeq = 0L;
+        }
         return new RunRecord(new RunId(Long.toString(result.getLong("id"))),
                 new SessionId(Long.toString(result.getLong("session_id"))),
                 RunStatus.valueOf(result.getString("status")), result.getString("caller_ref"),
@@ -1460,7 +3321,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 result.getString("input_text"), cause == null ? null : FinishCause.valueOf(cause),
                 result.getInt("turn_count"), result.getInt("interruptions"),
                 new Usage(result.getInt("token_in"), result.getInt("token_out")),
-                instant(result, "created_at"), instant(result, "finished_at"));
+                instant(result, "created_at"), instant(result, "finished_at"), result.getString("scope_ref"),
+                resumeFromRunId, resumeSeq);
     }
 
     /**
@@ -1475,7 +3337,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         EntryPayload payload = codec.decode(result.getString("payload"), payloadType(type));
         return new Entry(new SessionId(Long.toString(result.getLong("session_id"))),
                 new RunId(Long.toString(result.getLong("run_id"))), result.getLong("seq"), result.getInt("turn_no"),
-                payload);
+                result.getString("node_id"), payload);
     }
 
     /**
@@ -1485,7 +3347,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
      */
     private static String runColumns() {
         return "id, session_id, status, caller_ref, request_id, config_hash, input_text, finish_cause, turn_count,"
-                + " interruptions, token_in, token_out, created_at, finished_at";
+                + " interruptions, token_in, token_out, created_at, finished_at, scope_ref, resume_from_run_id,"
+                + " resume_seq";
     }
 
     /**
@@ -1499,12 +3362,22 @@ public final class JdbcExecutionStore implements ExecutionStore {
             case SESSION_CREATED -> EntryPayload.SessionCreated.class;
             case RUN_STARTED -> EntryPayload.RunStarted.class;
             case RUN_RESUMED -> EntryPayload.RunResumed.class;
+            case ROUTE_DECIDED -> EntryPayload.RouteDecided.class;
+            case SKILL_LOADED -> EntryPayload.SkillLoaded.class;
+            case SKILL_UNLOADED -> EntryPayload.SkillUnloaded.class;
             case MESSAGE_USER -> EntryPayload.UserMessage.class;
             case MESSAGE_ASSISTANT -> EntryPayload.AssistantMessage.class;
             case TOOL_CALL -> EntryPayload.ToolCallRequest.class;
             case TOOL_RESULT -> EntryPayload.ToolResult.class;
             case RUN_FINISHED -> EntryPayload.RunFinished.class;
             case SUMMARY_COMPACTION -> EntryPayload.SummaryCompaction.class;
+            case APPROVAL_REQUESTED -> EntryPayload.ApprovalRequested.class;
+            case APPROVAL_DECIDED -> EntryPayload.ApprovalDecided.class;
+            case RECONCILIATION_DECIDED -> EntryPayload.ReconciliationDecided.class;
+            case STAGE_STARTED -> EntryPayload.StageStarted.class;
+            case STAGE_FINISHED -> EntryPayload.StageFinished.class;
+            case NODE_STARTED -> EntryPayload.NodeStarted.class;
+            case NODE_FINISHED -> EntryPayload.NodeFinished.class;
             default -> throw new IllegalArgumentException("没有这个条目类型：" + type);
         };
     }

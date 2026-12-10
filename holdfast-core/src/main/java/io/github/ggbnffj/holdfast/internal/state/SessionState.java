@@ -96,8 +96,21 @@ public final class SessionState {
      * @return 带拟定顺序号的条目
      */
     public Entry propose(RunId runId, int turnNo, EntryPayload payload) {
+        return propose(runId, turnNo, null, payload);
+    }
+
+    /**
+     * 提出一条属于某个编排阶段或节点的条目：分配下一个顺序号，但还不进内存视图。
+     *
+     * @param runId   产生它的运行
+     * @param turnNo  回合序号，不属于任何回合时传 0
+     * @param nodeId  阶段或节点标识，普通条目为空
+     * @param payload 内容
+     * @return 带拟定顺序号与阶段标识的条目
+     */
+    public Entry propose(RunId runId, int turnNo, String nodeId, EntryPayload payload) {
         proposedSeq += FIRST_SEQ;
-        Entry entry = new Entry(sessionId, runId, proposedSeq, turnNo, payload);
+        Entry entry = new Entry(sessionId, runId, proposedSeq, turnNo, nodeId, payload);
         proposed.add(entry);
         return entry;
     }

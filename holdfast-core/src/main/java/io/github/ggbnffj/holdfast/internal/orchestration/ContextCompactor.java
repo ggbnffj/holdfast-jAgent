@@ -15,6 +15,7 @@ import io.github.ggbnffj.holdfast.port.ToolSpec;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * 上下文压缩：按规划出的摘要段依次调用模型，产出可以落库的摘要条目内容。
@@ -57,15 +58,15 @@ public final class ContextCompactor {
      * @param entries     已落库的条目，按顺序号升序
      * @param tools       模型可见的工具描述
      * @param retentionTokens 压缩后近期条目允许占用的 token 预算
-     * @param observer    取消检查与空闲时刻的观察者
+     * @param observers   每段摘要调用各自的取消检查与空闲时刻观察者
      * @return 压缩结果，含已经生成的摘要与失败或取消的原因
      */
     public static Outcome compact(ModelPort model, ModelInputAssembler assembler, AgentDefinition definition,
             SessionId sessionId, List<Entry> entries, List<ToolSpec> tools, int retentionTokens,
-            ModelStreamObserver observer) {
+            Supplier<ModelStreamObserver> observers) {
         Objects.requireNonNull(model, "模型端口不能为空");
         Objects.requireNonNull(assembler, "装配器不能为空");
-        Objects.requireNonNull(observer, "观察者不能为空");
+        Objects.requireNonNull(observers, "观察者不能为空");
         CompactionPlan plan = assembler.planCompaction(definition, sessionId, entries, tools, retentionTokens);
         if (plan.segments().isEmpty()) {
             return Outcome.nothing();
@@ -80,7 +81,7 @@ public final class ContextCompactor {
             messages.addAll(segment.messages());
             ModelRequest request = new ModelRequest(SUMMARY_INSTRUCTIONS, messages, List.of(), sessionId,
                     List.of());
-            TurnResult result = BlockingModelCall.call(model, request, observer);
+            TurnResult result = BlockingModelCall.call(model, request, observers.get());
             if (result instanceof TurnResult.Cancelled) {
                 return Outcome.cancelled(summaries);
             }

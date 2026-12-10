@@ -22,23 +22,64 @@ class io.github.ggbnffj.holdfast.AgentSession
 class io.github.ggbnffj.holdfast.AgentTool
 class io.github.ggbnffj.holdfast.Budget
 class io.github.ggbnffj.holdfast.BusyPolicy
+class io.github.ggbnffj.holdfast.ChainedDefinition
+class io.github.ggbnffj.holdfast.DagDefinition
+class io.github.ggbnffj.holdfast.DagPredicateInput
 class io.github.ggbnffj.holdfast.Message
 class io.github.ggbnffj.holdfast.OrchestrationMode
+class io.github.ggbnffj.holdfast.OperationsClient
+class io.github.ggbnffj.holdfast.PlanSpec
 class io.github.ggbnffj.holdfast.RunHandle
 class io.github.ggbnffj.holdfast.RunOutcome
+class io.github.ggbnffj.holdfast.RoutedRunSpec
 class io.github.ggbnffj.holdfast.RunSpec
 class io.github.ggbnffj.holdfast.SessionSpec
+class io.github.ggbnffj.holdfast.TaskClient
+class io.github.ggbnffj.holdfast.TaskHandle
+class io.github.ggbnffj.holdfast.TaskReplay
+class io.github.ggbnffj.holdfast.TaskSpec
+class io.github.ggbnffj.holdfast.TaskView
 class io.github.ggbnffj.holdfast.TelemetryEmitter
 class io.github.ggbnffj.holdfast.TelemetryEvent
 class io.github.ggbnffj.holdfast.TelemetryListener
+class io.github.ggbnffj.holdfast.TelemetrySink
 class io.github.ggbnffj.holdfast.ToolContext
+class io.github.ggbnffj.holdfast.ToolExecutionMode
 class io.github.ggbnffj.holdfast.ToolOption
 class io.github.ggbnffj.holdfast.ToolParam
 class io.github.ggbnffj.holdfast.ToolPermissionPolicy
 class io.github.ggbnffj.holdfast.UnknownOutcome
 
+# 审批公开包：宿主实现审批策略与通知渠道所需的扩展点与数据。
+class io.github.ggbnffj.holdfast.approval.ApprovalDecision
+class io.github.ggbnffj.holdfast.approval.ApprovalNotifier
+class io.github.ggbnffj.holdfast.approval.ApprovalPolicy
+class io.github.ggbnffj.holdfast.approval.ApprovalRequest
+
+# 回放公开包：回放模式、回放报告与候选配置对比。回放编排留在 internal/runtime。
+class io.github.ggbnffj.holdfast.replay.CandidateComparison
+class io.github.ggbnffj.holdfast.replay.ReplayMode
+class io.github.ggbnffj.holdfast.replay.ReplayReport
+
+# 请求策略公开包：场景信号、路由决策、配置版本与 A/B 分配。业务规则与自然语言意图分类留在宿主。
+class io.github.ggbnffj.holdfast.routing.ConfigVersion
+class io.github.ggbnffj.holdfast.routing.HashVariantAssigner
+class io.github.ggbnffj.holdfast.routing.RequestRouter
+class io.github.ggbnffj.holdfast.routing.RequestSignal
+class io.github.ggbnffj.holdfast.routing.RouteDecision
+class io.github.ggbnffj.holdfast.routing.VariantAssigner
+
+# 技能公开包：宿主置备来源、技能策略与内置加载工具名。目录与描述文件的内部结构不公开。
+class io.github.ggbnffj.holdfast.skill.SkillPolicy
+class io.github.ggbnffj.holdfast.skill.SkillSource
+class io.github.ggbnffj.holdfast.skill.SkillTools
+
 # 端口契约：适配器实现的契约，以及各层共用的一套词汇。端口契约是最底层的叶子，只依赖 JDK。
 class io.github.ggbnffj.holdfast.port.AdmissionResult
+class io.github.ggbnffj.holdfast.port.ApprovalRecord
+class io.github.ggbnffj.holdfast.port.ApprovalStatus
+class io.github.ggbnffj.holdfast.port.BlobRecord
+class io.github.ggbnffj.holdfast.port.BlobStore
 class io.github.ggbnffj.holdfast.port.CancellationToken
 class io.github.ggbnffj.holdfast.port.ConfigCredentials
 class io.github.ggbnffj.holdfast.port.ConfigSnapshot
@@ -48,12 +89,14 @@ class io.github.ggbnffj.holdfast.port.CredentialProvider
 class io.github.ggbnffj.holdfast.port.Entry
 class io.github.ggbnffj.holdfast.port.EntryPayload
 class io.github.ggbnffj.holdfast.port.EntryType
+class io.github.ggbnffj.holdfast.port.EventBroadcast
 class io.github.ggbnffj.holdfast.port.ExecutionStore
 class io.github.ggbnffj.holdfast.port.FinishCause
 class io.github.ggbnffj.holdfast.port.FinishReason
 class io.github.ggbnffj.holdfast.port.HolderToken
 class io.github.ggbnffj.holdfast.port.IdempotencyKey
 class io.github.ggbnffj.holdfast.port.JsonCodec
+class io.github.ggbnffj.holdfast.port.KeyPoolCredentialProvider
 class io.github.ggbnffj.holdfast.port.ModelChunk
 class io.github.ggbnffj.holdfast.port.ModelErrorCategory
 class io.github.ggbnffj.holdfast.port.ModelException
@@ -61,20 +104,32 @@ class io.github.ggbnffj.holdfast.port.ModelMessage
 class io.github.ggbnffj.holdfast.port.ModelPort
 class io.github.ggbnffj.holdfast.port.ModelPriceTable
 class io.github.ggbnffj.holdfast.port.ModelRequest
+class io.github.ggbnffj.holdfast.port.QuotaPolicy
+class io.github.ggbnffj.holdfast.port.QuotaStore
+class io.github.ggbnffj.holdfast.port.QuotaUsage
+class io.github.ggbnffj.holdfast.port.ReconciliationDecision
+class io.github.ggbnffj.holdfast.port.ReconciliationRecord
 class io.github.ggbnffj.holdfast.port.RiskLevel
+class io.github.ggbnffj.holdfast.port.ResumeCause
+class io.github.ggbnffj.holdfast.port.RunAttemptRecord
 class io.github.ggbnffj.holdfast.port.RunId
 class io.github.ggbnffj.holdfast.port.RunInputRecord
 class io.github.ggbnffj.holdfast.port.RunRecord
 class io.github.ggbnffj.holdfast.port.RunStatus
+class io.github.ggbnffj.holdfast.port.RunWaitRecord
 class io.github.ggbnffj.holdfast.port.SessionId
 class io.github.ggbnffj.holdfast.port.SessionRecord
+class io.github.ggbnffj.holdfast.port.SignalDelivery
 class io.github.ggbnffj.holdfast.port.StorageException
 class io.github.ggbnffj.holdfast.port.ToolCall
 class io.github.ggbnffj.holdfast.port.ToolIdempotencyKey
 class io.github.ggbnffj.holdfast.port.ToolLedgerRecord
 class io.github.ggbnffj.holdfast.port.ToolLedgerStatus
+class io.github.ggbnffj.holdfast.port.TaskRecord
 class io.github.ggbnffj.holdfast.port.ToolSpec
 class io.github.ggbnffj.holdfast.port.ToolStatus
+class io.github.ggbnffj.holdfast.port.TraceContext
+class io.github.ggbnffj.holdfast.port.TraceContextSource
 class io.github.ggbnffj.holdfast.port.Usage
 
 # 模型接入：渠道与智能体按名称配置，至少各配一个。渠道含协议、地址、密钥、模型名、上下文窗口、
@@ -120,13 +175,34 @@ property holdfast.recovery.restart-limit
 # 取消之后等待在途工具退出的宽限时间：默认 5 秒，0 表示不等待。
 property holdfast.cancel.grace
 
-# 工具：单次调用超时默认 30 秒；结果落库内联上限默认 256 KB。
+# 工具：单次调用超时默认 30 秒；结果落库内联上限默认 256 KB；并行只读工具上限默认 4。
 property holdfast.tools.timeout
 property holdfast.tools.result-max-bytes
+property holdfast.tools.parallel-read-only-limit
+
+# 审批与回放：审批超时默认 5 分钟，超时后默认拒绝并继续；回放材料保留期默认 30 天。
+property holdfast.approval.timeout
+property holdfast.approval.default-policy
+property holdfast.replay.retention
+
+# DAG 只读节点并行度默认 4。
+property holdfast.dag.parallelism
+
+# 技能：来源是宿主置备的目录或 classpath，启动时扫描；必载、白名单与只允许显式加载三组技能名。
+property holdfast.skills.sources
+property holdfast.skills.required
+property holdfast.skills.allowed
+property holdfast.skills.explicit-only
 
 # JDBC 存储适配：宿主经装配入口提供数据源与 JSON 编解码器。
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStores
 class io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore
+class io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink
+
+# Redis 事件广播适配：只广播会话标识与顺序号，数据库仍是唯一事实源。
+class io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast
 
 # OpenAI 兼容模型适配：渠道配置、适配器本体与宽容诊断接口。宽容计数以事件形式发出，指标适配在遥测票落地。
 class io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics
@@ -147,6 +223,37 @@ class io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry
 # 遥测开关：默认开启。
 property holdfast.telemetry.enabled
 
+# 配额：默认关闭；受理写库后、调度前原子预占，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
+# 存储故障默认拒绝。两存储同一事务列为 1.0 建议。
+property holdfast.quota.enabled
+property holdfast.quota.period
+property holdfast.quota.default-tokens
+property holdfast.quota.default-runs
+property holdfast.quota.default-concurrency
+property holdfast.quota.estimate-tokens
+property holdfast.quota.retention
+property holdfast.quota.fail-open
+
+# Redis 唤醒：默认关闭；只广播会话标识与顺序号，数据库仍是唯一事实源。
+property holdfast.redis.enabled
+property holdfast.redis.address
+property holdfast.redis.password
+property holdfast.redis.ssl
+property holdfast.redis.timeout
+property holdfast.redis.reconnect-interval
+property holdfast.redis.channel
+
+# 追踪：默认开启；没有 Micrometer Tracing 或 OpenTelemetry 桥接时由内核生成标识。
+property holdfast.tracing.enabled
+
+# 大对象：默认启用；工具结果超过阈值时转存，条目只保留引用与截断摘要。
+property holdfast.blob.enabled
+property holdfast.blob.threshold-bytes
+
+# 遥测 sink：默认关闭；只存元数据，保留期默认七天。
+property holdfast.sink.enabled
+property holdfast.sink.retention
+
 # 内置端点：默认关闭，基础路径可配置，默认 /agent。一期只做 Servlet 栈。
 # 调用者解析扩展点默认取 Servlet 请求主体，宿主可以替换成自己的登录态。
 class io.github.ggbnffj.holdfast.web.CallerResolver
@@ -162,14 +269,31 @@ path POST /agent/runs
 path GET /agent/runs/{runId}
 path POST /agent/runs/{runId}/cancel
 path GET /agent/runs/{runId}/events
+path POST /agent/runs/{runId}/input
+path GET /agent/approvals
+path POST /agent/approvals/decide
+path GET /agent/reconciliations
+path POST /agent/runs/{runId}/reconcile
+path POST /agent/runs/{runId}/replay
+path GET /agent/runs/{runId}/replay-report
 
 # 条目类型：会话条目流里出现的类型，落库后长期可读，一经发布不改含义。
 entry session.created
 entry run.started
 entry run.resumed
+entry route.decided
+entry skill.loaded
+entry skill.unloaded
 entry message.user
 entry message.assistant
 entry tool.call
 entry tool.result
 entry run.finished
 entry summary.compaction
+entry approval.requested
+entry approval.decided
+entry reconciliation.decided
+entry stage.started
+entry stage.finished
+entry node.started
+entry node.finished

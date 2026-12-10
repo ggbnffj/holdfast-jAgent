@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.governance;
 
 import io.github.ggbnffj.holdfast.AgentTool;
 import io.github.ggbnffj.holdfast.ToolContext;
+import io.github.ggbnffj.holdfast.ToolExecutionMode;
 import io.github.ggbnffj.holdfast.ToolOption;
 import io.github.ggbnffj.holdfast.ToolParam;
 import io.github.ggbnffj.holdfast.UnknownOutcome;
@@ -99,11 +100,17 @@ final class RegisteredTool {
     /** 是否需要人工确认，已按风险等级解析默认值。 */
     private final boolean requiresApproval;
 
+    /** 是否显式声明免确认，显式免确认的工具跳过审批策略。 */
+    private final boolean approvalExempt;
+
     /** 不可重放的写调用结果未知时的处理方式。 */
     private final UnknownOutcome onUnknownOutcome;
 
     /** 单次调用超时，毫秒；不大于零表示取全局配置。 */
     private final long timeoutMs;
+
+    /** 执行方式：自动或显式顺序。 */
+    private final ToolExecutionMode executionMode;
 
     /** 参数绑定，按方法参数顺序；不含内核注入的上下文参数。 */
     private final List<ParameterBinding> parameters;
@@ -135,8 +142,10 @@ final class RegisteredTool {
         this.idempotent = effective(annotation.idempotent(), readOnly);
         this.replaySafe = effective(annotation.replaySafe(), readOnly);
         this.requiresApproval = effective(annotation.requiresApproval(), !readOnly);
+        this.approvalExempt = annotation.requiresApproval() == ToolOption.DISABLED;
         this.onUnknownOutcome = annotation.onUnknownOutcome();
         this.timeoutMs = annotation.timeoutMs();
+        this.executionMode = annotation.executionMode();
         if (name.isBlank() || description.isBlank()) {
             throw new IllegalArgumentException(NAME_AND_DESCRIPTION + method);
         }
@@ -224,6 +233,15 @@ final class RegisteredTool {
     }
 
     /**
+     * 是否显式声明免确认。显式免确认的工具跳过审批策略，只走一期的放行路径。
+     *
+     * @return 显式免确认时为 true
+     */
+    boolean approvalExempt() {
+        return approvalExempt;
+    }
+
+    /**
      * 不可重放的写调用结果未知时的处理方式。
      *
      * @return 结果未知处理方式
@@ -239,6 +257,15 @@ final class RegisteredTool {
      */
     long timeoutMs() {
         return timeoutMs;
+    }
+
+    /**
+     * 执行方式。
+     *
+     * @return 自动或显式顺序
+     */
+    ToolExecutionMode executionMode() {
+        return executionMode;
     }
 
     /**

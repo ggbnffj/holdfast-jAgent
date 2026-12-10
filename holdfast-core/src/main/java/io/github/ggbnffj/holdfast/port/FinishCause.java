@@ -42,7 +42,10 @@ public enum FinishCause {
     STORAGE_FAILED,
 
     /** 恢复失败，版本不兼容。 */
-    RECOVERY_FAILED;
+    RECOVERY_FAILED,
+
+    /** 等待用户输入超时，可以补充输入后用新的运行续跑。 */
+    INPUT_TIMEOUT;
 
     /**
      * 这个结束原因对应的终态。

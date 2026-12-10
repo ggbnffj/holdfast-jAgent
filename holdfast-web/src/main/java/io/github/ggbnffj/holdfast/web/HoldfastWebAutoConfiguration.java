@@ -2,8 +2,11 @@ package io.github.ggbnffj.holdfast.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.OperationsClient;
 import io.github.ggbnffj.holdfast.TelemetryEmitter;
+import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.web.internal.AgentEndpoints;
+import io.github.ggbnffj.holdfast.web.internal.OperationsEndpoints;
 import io.github.ggbnffj.holdfast.web.internal.SseStreams;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -55,16 +58,18 @@ public class HoldfastWebAutoConfiguration {
      * @param mappers     JSON 编码器，没有时用默认配置
      * @param environment 环境，用来读轮询间隔
      * @param telemetry   遥测发射器
+     * @param broadcasts  可选的跨实例事件广播
      * @return SSE 连接入口
      */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(SseStreams.class)
     public SseStreams holdfastSseStreams(ObjectProvider<ObjectMapper> mappers, Environment environment,
-            ObjectProvider<TelemetryEmitter> telemetry) {
+            ObjectProvider<TelemetryEmitter> telemetry, ObjectProvider<EventBroadcast> broadcasts) {
         ObjectMapper mapper = mappers.getIfAvailable(ObjectMapper::new);
         Duration pollInterval = environment.getProperty("holdfast.events.poll-interval", Duration.class,
                 Duration.ofSeconds(1));
-        return new SseStreams(mapper, pollInterval, telemetry.getIfAvailable(() -> TelemetryEmitter.NONE));
+        return new SseStreams(mapper, pollInterval, telemetry.getIfAvailable(() -> TelemetryEmitter.NONE),
+                broadcasts.getIfAvailable());
     }
 
     /**
@@ -79,5 +84,21 @@ public class HoldfastWebAutoConfiguration {
     @ConditionalOnMissingBean(AgentEndpoints.class)
     public AgentEndpoints holdfastAgentEndpoints(AgentClient client, CallerResolver callers, SseStreams streams) {
         return new AgentEndpoints(client, callers, streams);
+    }
+
+    /**
+     * 二期内置端点控制器；宿主提供同类型 Bean 时退让。管理类操作门面缺失时端点拒绝服务，
+     * 不影响一期端点的注册。
+     *
+     * @param client     内核门面
+     * @param operations 管理类操作门面，可能缺失
+     * @param callers    调用者解析
+     * @return 二期端点控制器
+     */
+    @Bean
+    @ConditionalOnMissingBean(OperationsEndpoints.class)
+    public OperationsEndpoints holdfastOperationsEndpoints(AgentClient client,
+            ObjectProvider<OperationsClient> operations, CallerResolver callers) {
+        return new OperationsEndpoints(client, operations.getIfAvailable(), callers);
     }
 }

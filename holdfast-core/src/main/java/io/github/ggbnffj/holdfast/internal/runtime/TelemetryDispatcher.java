@@ -7,19 +7,25 @@ import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
+import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
+import io.github.ggbnffj.holdfast.port.TraceContext;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -77,6 +83,9 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
 
     /** 队列满时丢弃的事件数，等待下一次成功入队时汇报。 */
     private final AtomicLong dropped = new AtomicLong();
+
+    /** 运行标识到追踪上下文与尝试序号的映射，用于给后续事件补上追踪标识。 */
+    private final Map<RunId, Trace> traces = new ConcurrentHashMap<>();
 
     /** 后台投递线程。 */
     private final Thread worker;
@@ -212,6 +221,53 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
     }
 
     /**
+     * 登记一次运行尝试的追踪上下文。后续运行、模型、工具、审批与回放事件据此补上追踪标识。
+     *
+     * @param runId     运行标识
+     * @param trace     追踪上下文
+     * @param attemptNo 运行尝试序号，零表示未知
+     */
+    @Override
+    public void runTrace(RunId runId, TraceContext trace, int attemptNo) {
+        if (runId == null) {
+            return;
+        }
+        traces.put(runId, new Trace(trace == null ? TraceContext.NONE : trace, Math.max(0, attemptNo)));
+    }
+
+    /**
+     * 一次受理因为配额被拒绝。接口说明见运行遥测。
+     *
+     * @param reason 拒绝原因
+     */
+    @Override
+    public void quotaRejected(String reason) {
+        emit(new TelemetryEvent.QuotaRejected(reason));
+    }
+
+    /**
+     * 读一个运行的追踪上下文，没有登记时返回空上下文。
+     *
+     * @param runId 运行标识
+     * @return 追踪上下文
+     */
+    private TraceContext traceOf(RunId runId) {
+        Trace trace = runId == null ? null : traces.get(runId);
+        return trace == null ? TraceContext.NONE : trace.context();
+    }
+
+    /**
+     * 读一个运行的尝试序号，没有登记时返回零。
+     *
+     * @param runId 运行标识
+     * @return 尝试序号
+     */
+    private int attemptOf(RunId runId) {
+        Trace trace = runId == null ? null : traces.get(runId);
+        return trace == null ? 0 : trace.attemptNo();
+    }
+
+    /**
      * 运行已受理并排队。接口说明见运行遥测。
      *
      * @param runId      运行标识
@@ -223,6 +279,43 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
     }
 
     /**
+     * 一次回放开始。接口说明见运行遥测。
+     *
+     * @param replayRunId   回放运行标识
+     * @param originalRunId 原运行标识
+     * @param mode          回放模式
+     */
+    @Override
+    public void replayStarted(RunId replayRunId, RunId originalRunId, ReplayMode mode) {
+        emit(new TelemetryEvent.ReplayStarted(replayRunId, originalRunId, mode, traceOf(replayRunId)));
+    }
+
+    /**
+     * 一次回放结束。接口说明见运行遥测。
+     *
+     * @param replayRunId      回放运行标识，材料校验失败时为空
+     * @param originalRunId    原运行标识
+     * @param mode             回放模式
+     * @param status           回放运行终态
+     * @param cause            回放结束原因
+     * @param usage            回放累计用量
+     * @param elapsedMillis    回放耗时毫秒数
+     * @param entriesMatch     执行条目序列是否一致
+     * @param completed        回放是否完整执行完成
+     * @param skillHashMatched 技能哈希是否与配置快照一致
+     */
+    @Override
+    public void replayFinished(RunId replayRunId, RunId originalRunId, ReplayMode mode, RunStatus status,
+            FinishCause cause, Usage usage, long elapsedMillis, boolean entriesMatch, boolean completed,
+            boolean skillHashMatched) {
+        emit(new TelemetryEvent.ReplayFinished(replayRunId, originalRunId, mode, status, cause, usage, elapsedMillis,
+                entriesMatch, completed, skillHashMatched, traceOf(replayRunId)));
+        if (replayRunId != null) {
+            traces.remove(replayRunId);
+        }
+    }
+
+    /**
      * 运行开始执行。接口说明见运行遥测。
      *
      * @param runId           运行标识
@@ -230,7 +323,7 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
      */
     @Override
     public void runStarted(RunId runId, long queueWaitMillis) {
-        emit(new TelemetryEvent.RunStarted(runId, queueWaitMillis));
+        emit(new TelemetryEvent.RunStarted(runId, queueWaitMillis, traceOf(runId)));
     }
 
     /**
@@ -254,7 +347,8 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
      */
     @Override
     public void runFinished(RunId runId, RunStatus status, FinishCause cause, Usage usage, long responseMillis) {
-        emit(new TelemetryEvent.RunFinished(runId, status, cause, usage, responseMillis));
+        emit(new TelemetryEvent.RunFinished(runId, status, cause, usage, responseMillis, traceOf(runId)));
+        traces.remove(runId);
     }
 
     /**
@@ -267,7 +361,7 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
      */
     @Override
     public void toolCall(RunId runId, String toolName, ToolStatus status, long durationMillis) {
-        emit(new TelemetryEvent.ToolCall(runId, toolName, status, durationMillis));
+        emit(new TelemetryEvent.ToolCall(runId, toolName, status, durationMillis, traceOf(runId)));
     }
 
     /**
@@ -279,6 +373,39 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
     @Override
     public void storeCommit(long durationMillis, boolean committed) {
         emit(new TelemetryEvent.StoreCommit(durationMillis, committed));
+    }
+
+    /**
+     * 运行挂起。接口说明见运行遥测。
+     *
+     * @param runId  运行标识
+     * @param reason 等待原因
+     */
+    @Override
+    public void runSuspended(RunId runId, String reason) {
+        emit(new TelemetryEvent.RunSuspended(runId, reason, traceOf(runId)));
+    }
+
+    /**
+     * 运行从挂起中被唤醒。接口说明见运行遥测。
+     *
+     * @param runId      运行标识
+     * @param cause      唤醒来源
+     * @param waitMillis 等待毫秒数
+     */
+    @Override
+    public void runResumed(RunId runId, ResumeCause cause, long waitMillis) {
+        emit(new TelemetryEvent.RunResumed(runId, cause.name(), waitMillis, traceOf(runId)));
+    }
+
+    /**
+     * 等待因截止时间先到而结束。接口说明见运行遥测。
+     *
+     * @param runId 运行标识
+     */
+    @Override
+    public void runWaitTimedOut(RunId runId) {
+        emit(new TelemetryEvent.RunWaitTimedOut(runId));
     }
 
     /**
@@ -403,6 +530,38 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
     public void modelAttempt(RunId runId, String channel, Usage usage, long costMicros, long elapsedMillis,
             long firstTokenMillis, ModelCallStatus status, ModelErrorCategory failure) {
         emit(new TelemetryEvent.ModelAttempt(runId, channel, usage, costMicros, elapsedMillis, firstTokenMillis,
-                status.name(), failure == null ? "" : failure.name()));
+                status.name(), failure == null ? "" : failure.name(), traceOf(runId), attemptOf(runId)));
+    }
+
+    /**
+     * 一次模型尝试的输出被截断。接口说明见运行遥测。
+     *
+     * @param runId         运行标识
+     * @param originalBytes 截断前的字节数
+     */
+    @Override
+    public void runAttemptTruncated(RunId runId, int originalBytes) {
+        emit(new TelemetryEvent.RunAttemptTruncated(runId, originalBytes));
+    }
+
+    /**
+     * 一次人工对账裁决与它的后继运行。接口说明见运行遥测。
+     *
+     * @param originalRunId  原运行标识
+     * @param decision       人工裁决
+     * @param successorRunId 后继运行标识
+     */
+    @Override
+    public void reconciliationDecided(RunId originalRunId, ReconciliationDecision decision, RunId successorRunId) {
+        emit(new TelemetryEvent.ReconciliationDecided(originalRunId, decision.code(), successorRunId));
+    }
+
+    /**
+     * 一次运行的追踪上下文与尝试序号。
+     *
+     * @param context   追踪上下文
+     * @param attemptNo 尝试序号
+     */
+    private record Trace(TraceContext context, int attemptNo) {
     }
 }

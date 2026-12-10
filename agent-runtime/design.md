@@ -1,6 +1,10 @@
 # 通用智能体运行内核技术设计（holdfast）
 
 > 状态：现状设计，2026-12-05 经九轮问答定稿，取代同目录的 `design.v1-draft-20261205.md`。模块名 holdfast；groupId 待定，形式为 io.github.<账号>，定之前不写第一行代码。九项决策见第 20 章，取舍理由见 `adr/`，术语见 `CONTEXT.md`。
+>
+> 二期更新：本文写于一、二期规划期，正文中标注「二期」的能力（挂起/审批、回放、Chained、DAG、请求策略、技能、
+> 并行只读工具、配额、Redis 广播、追踪与 sink、大对象）已按 `.scratch/holdfast-phase-2/spec.md` 落地；
+> 现状以 `CONTEXT.md`、`public-surface.txt` 与 `phase-2-exit-acceptance.md` 为准。
 
 
 ## 0. 阅读指南
@@ -1596,8 +1600,10 @@ web 制品提供一组通用端点，宿主不写 Controller 就能用。默认�
 | POST | /agent/runs/{runId}/cancel | 取消运行，重复调用返回当前状态 |
 | POST | /agent/runs/{runId}/input | 送来信号以唤醒挂起的运行（二期） |
 | GET | /agent/runs/{runId}/events | SSE 事件流 |
-| GET | /agent/approvals | 待确认列表（二期） |
-| POST | /agent/approvals/{id}/decide | 批准或拒绝（二期） |
+| GET | /agent/approvals | 待确认列表（二期），强制 scopeRef，游标分页 |
+| POST | /agent/approvals/decide | 批准或拒绝（二期），runId 与 callId 作查询参数 |
+| GET | /agent/reconciliations | 待对账列表（二期），强制 scopeRef，游标分页 |
+| POST | /agent/runs/{runId}/reconcile | 提交对账裁决（二期） |
 
 ### 13.4 SSE 与断线续传
 

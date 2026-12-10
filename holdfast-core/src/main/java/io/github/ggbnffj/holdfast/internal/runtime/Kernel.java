@@ -7,25 +7,52 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.AgentSession;
 import io.github.ggbnffj.holdfast.BusyPolicy;
+import io.github.ggbnffj.holdfast.ChainedDefinition;
+import io.github.ggbnffj.holdfast.DagDefinition;
+import io.github.ggbnffj.holdfast.DagPredicateInput;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
+import io.github.ggbnffj.holdfast.PlanSpec;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.RoutedRunSpec;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.SessionSpec;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.approval.ApprovalNotifier;
+import io.github.ggbnffj.holdfast.approval.ApprovalPolicy;
+import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
+import io.github.ggbnffj.holdfast.internal.governance.ApprovalService;
+import io.github.ggbnffj.holdfast.internal.governance.CommitObserver;
+import io.github.ggbnffj.holdfast.internal.governance.DefaultApprovalPolicy;
+import io.github.ggbnffj.holdfast.internal.governance.LoggingApprovalNotifier;
+import io.github.ggbnffj.holdfast.internal.governance.ReconciliationService;
 import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
+import io.github.ggbnffj.holdfast.internal.orchestration.ChainedPlan;
+import io.github.ggbnffj.holdfast.internal.orchestration.DagPlan;
+import io.github.ggbnffj.holdfast.internal.orchestration.DefinitionReferences;
+import io.github.ggbnffj.holdfast.internal.orchestration.ExecutionPlanCompiler;
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallLimits;
 import io.github.ggbnffj.holdfast.internal.orchestration.RunStrategy;
 import io.github.ggbnffj.holdfast.internal.orchestration.ReActStrategy;
 import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
+import io.github.ggbnffj.holdfast.internal.skill.SkillCatalog;
+import io.github.ggbnffj.holdfast.internal.skill.SkillLoadTool;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
+import io.github.ggbnffj.holdfast.routing.ConfigVersion;
+import io.github.ggbnffj.holdfast.routing.RequestRouter;
+import io.github.ggbnffj.holdfast.routing.RouteDecision;
+import io.github.ggbnffj.holdfast.skill.SkillPolicy;
+import io.github.ggbnffj.holdfast.skill.SkillSource;
+import io.github.ggbnffj.holdfast.skill.SkillTools;
 import io.github.ggbnffj.holdfast.port.AdmissionResult;
+import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
@@ -33,13 +60,20 @@ import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
+import io.github.ggbnffj.holdfast.port.QuotaPolicy;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
+import io.github.ggbnffj.holdfast.port.QuotaUsage;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
+import io.github.ggbnffj.holdfast.port.TraceContextSource;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.RunWaitRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.StorageException;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
+import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,16 +87,22 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * 运行内核：门面的实现，把受理、调度与接力串起来。
@@ -103,8 +143,23 @@ public final class Kernel implements AgentClient {
     /** 工具调用的默认超时。 */
     private static final Duration DEFAULT_TOOL_TIMEOUT = Duration.ofSeconds(30);
 
+    /** 审批的默认超时：五分钟。 */
+    private static final Duration DEFAULT_APPROVAL_TIMEOUT = Duration.ofMinutes(5);
+
     /** 取消之后等待在途工具退出的默认宽限时间。 */
     private static final Duration DEFAULT_CANCEL_GRACE = Duration.ofSeconds(5);
+
+    /** 同一批只读工具的默认并行上限。 */
+    static final int DEFAULT_TOOL_PARALLELISM = 4;
+
+    /** DAG 只读节点默认并行上限。 */
+    static final int DEFAULT_DAG_PARALLELISM = 4;
+
+    /** 工具批次线程空闲保留时长，秒。 */
+    private static final long TOOL_BATCH_KEEP_ALIVE_SECONDS = 60L;
+
+    /** 工具批次线程名的前缀。 */
+    private static final String TOOL_BATCH_THREAD_PREFIX = "holdfast-tool-batch-";
 
     /** 模型调用首字超时的默认值。 */
     private static final Duration DEFAULT_MODEL_FIRST_TOKEN_TIMEOUT = ModelCallLimits.DEFAULT_FIRST_TOKEN;
@@ -147,9 +202,13 @@ public final class Kernel implements AgentClient {
     /** 内存映射的初始容量，避免按默认值反复扩容。 */
     private static final int INITIAL_CAPACITY = 16;
 
-    /** 内置的编排策略，按编排模式取用。 */
+    /** 内置的单回合编排策略，按编排模式取用。链式在阶段内复用它，整段推进由运行层调度。 */
     private static final Map<OrchestrationMode, RunStrategy> STRATEGIES =
             Map.of(OrchestrationMode.REACT, new ReActStrategy());
+
+    /** 已经可以受理并执行的编排模式。 */
+    private static final Set<OrchestrationMode> IMPLEMENTED_MODES =
+            Set.of(OrchestrationMode.REACT, OrchestrationMode.CHAINED, OrchestrationMode.DAG);
 
     /** 构造内核时缺少执行存储。 */
     private static final String STORE_REQUIRED = "必须提供执行存储";
@@ -244,8 +303,14 @@ public final class Kernel implements AgentClient {
     /** 排队巡检出错时记录的说明。 */
     private static final String SWEEP_FAILED = "排队巡检出错，下一轮重试";
 
+    /** 回放材料清理出错时记录的说明。 */
+    private static final String SWEEP_REPLAY_FAILED = "回放材料清理出错，下一次再试：{}";
+
     /** 接管尝试出错时记录的说明。 */
     private static final String TAKEOVER_FAILED = "接管尝试出错，下一轮重试";
+
+    /** 唤醒尝试出错时记录的说明。 */
+    private static final String WAKE_FAILED = "唤醒挂起运输出错，下一轮重试";
 
     /** 运行尝试开始之前遇到存储错误时记录的说明。 */
     private static final String ATTEMPT_STORAGE_FAILED = "运行尝试之前遇到存储错误，运行留在排队中，下一轮巡检重试";
@@ -262,8 +327,56 @@ public final class Kernel implements AgentClient {
     /** 让出执行权之后接力出错时记录的说明。 */
     private static final String RELAY_FAILED = "让出执行权之后查找或调度下一个排队中的运行时出错";
 
-    /** 没有这种编排模式的策略。 */
-    private static final String STRATEGY_ABSENT = "没有这种编排模式的策略：";
+    /** 编排模式已经有定义与校验，但执行策略还没落地。 */
+    private static final String MODE_NOT_IMPLEMENTED = "编排模式尚未实现：";
+
+    /** 链式编排模式缺少链式定义。 */
+    private static final String CHAINED_DEFINITION_REQUIRED = "链式编排模式缺少链式定义：";
+
+    /** DAG 编排模式缺少 DAG 定义。 */
+    private static final String DAG_DEFINITION_REQUIRED = "DAG 编排模式缺少 DAG 定义：";
+
+    /** DAG 工具节点需要 JSON 编解码器来构造调用参数。 */
+    private static final String DAG_CODEC_REQUIRED = "DAG 工具节点需要 JSON 编解码器：";
+
+    /** 请求级执行计划与智能体的编排模式不一致。 */
+    private static final String PLAN_MODE_MISMATCH = "请求级执行计划的编排模式与智能体不一致：";
+
+    /** 规则谓词重复注册。 */
+    private static final String PREDICATE_DUPLICATED = "规则谓词重复注册：";
+
+    /** 没有注册请求路由器却收到了场景信号。 */
+    private static final String ROUTER_ABSENT = "没有注册请求路由器，不能按场景信号选择智能体";
+
+    /** 路由器没有给出智能体。 */
+    private static final String ROUTE_AGENT_MISSING = "路由器没有给出智能体键，拒绝猜测";
+
+    /** 路由决策引用了没有注册的配置版本。 */
+    private static final String CONFIG_VERSION_ABSENT = "路由决策引用了没有注册的配置版本：";
+
+    /** 配置版本与选中的智能体不一致。 */
+    private static final String CONFIG_VERSION_AGENT_MISMATCH = "配置版本的智能体与路由决策不一致：";
+
+    /** 配置版本名重复注册。 */
+    private static final String CONFIG_VERSION_DUPLICATED = "配置版本重复注册：";
+
+    /** 技能策略引用了没有扫描到的技能。 */
+    private static final String SKILL_ABSENT = "技能策略引用了没有扫描到的技能：";
+
+    /** 阶段门槛没有 JSON 编解码器。 */
+    private static final String GATE_CODEC_REQUIRED = "阶段门槛需要 JSON 编解码器：";
+
+    /** 配额并发数超过上限的说明。 */
+    private static final String QUOTA_RATE_LIMITED = "配额并发数超过上限，拒绝受理";
+
+    /** 配额运行次数或 token 耗尽的说明。 */
+    private static final String QUOTA_BUDGET_EXHAUSTED = "配额运行次数或 token 已耗尽，拒绝受理";
+
+    /** 配额存储不可用时按失败关闭拒绝的说明。 */
+    private static final String QUOTA_UNAVAILABLE = "配额存储不可用，按失败关闭拒绝受理";
+
+    /** 结算配额用量失败时记录的说明。 */
+    private static final String QUOTA_SETTLE_FAILED = "结算配额用量失败，已记录的运行不受影响";
 
     /** 执行存储。 */
     private final ExecutionStore store;
@@ -292,6 +405,21 @@ public final class Kernel implements AgentClient {
     /** 运行遥测。 */
     private final RunTelemetry telemetry;
 
+    /** 配额策略，没有启用时为空。 */
+    private final QuotaPolicy quotaPolicy;
+
+    /** 配额存储，没有启用时为空。 */
+    private final QuotaStore quotaStore;
+
+    /** 大对象存储，没有启用时为空。 */
+    private final BlobStore blobStore;
+
+    /** 跨实例唤醒广播，没有启用时为空。 */
+    private final EventBroadcast eventBroadcast;
+
+    /** 追踪上下文来源。 */
+    private final TraceContextSource traceSource;
+
     /** 受理权限策略。 */
     private final AdmissionPermissionPolicy admissionPolicy;
 
@@ -307,6 +435,9 @@ public final class Kernel implements AgentClient {
     /** 是否已经进入优雅停机。 */
     private final AtomicBoolean shuttingDown = new AtomicBoolean();
 
+    /** 上次清理旧配额数据的单调时钟读数，零表示还没清理过。 */
+    private final AtomicLong lastQuotaSweep = new AtomicLong();
+
     /** 是否自动接管租约过期的运行。 */
     private final boolean recoveryEnabled;
 
@@ -316,6 +447,33 @@ public final class Kernel implements AgentClient {
     /** 工具注册表与执行入口。 */
     private final ToolCatalog tools;
 
+    /** JSON 编解码端口，阶段门槛解析与工具参数共用；没有登记工具或门槛时可以为空。 */
+    private final JsonCodec jsonCodec;
+
+    /** 同一批只读工具的并行上限。 */
+    private final int toolParallelism;
+
+    /** DAG 只读节点的并行上限。 */
+    private final int dagParallelism;
+
+    /** 工具批次等待线程的执行器。 */
+    private final Executor toolBatchExecutor;
+
+    /** 内核自己创建的工具批次池，宿主注入执行器时为空。 */
+    private final ExecutorService ownedToolBatchPool;
+
+    /** 审批域服务。 */
+    private final ApprovalService approvals;
+
+    /** 对账域服务。 */
+    private final ReconciliationService reconciliations;
+
+    /** 审批等待的默认超时。 */
+    private final Duration approvalTimeout;
+
+    /** 回放材料保留期清理。 */
+    private final ReplayRetention replayRetention;
+
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
 
@@ -324,6 +482,30 @@ public final class Kernel implements AgentClient {
 
     /** 智能体键到定义的映射。 */
     private final Map<String, AgentDefinition> agents;
+
+    /** 宿主登记的命名规则谓词，按名称索引。 */
+    private final Map<String, Predicate<DagPredicateInput>> predicates;
+
+    /** 请求路由器，没有登记时为空。 */
+    private final RequestRouter requestRouter;
+
+    /** 配置版本名到版本的映射。 */
+    private final Map<String, ConfigVersion> configVersions;
+
+    /** 配置版本名到配置快照哈希的映射。 */
+    private final Map<String, ConfigSnapshotHash> versionHashes;
+
+    /** 启动时扫描到的技能目录。 */
+    private final SkillCatalog skillCatalog;
+
+    /** 技能策略。 */
+    private final SkillPolicy skillPolicy;
+
+    /** 策略引用到的技能哈希，按名称排序。 */
+    private final Map<String, String> skillHashes;
+
+    /** 技能哈希的单一摘要，供运行尝试记录与回放清单使用；没有技能时为空。 */
+    private final String skillHash;
 
     /** 智能体键到配置快照哈希的映射，构造时算好。 */
     private final Map<String, ConfigSnapshotHash> hashes;
@@ -354,16 +536,43 @@ public final class Kernel implements AgentClient {
      * @param recoveryEnabled 是否自动接管租约过期的运行
      * @param restartLimit 被打断次数上限
      * @param tools 工具注册表
+     * @param toolParallelism 同一批只读工具的并行上限
+     * @param dagParallelism DAG 只读节点的并行上限
+     * @param toolBatchExecutor 工具批次等待线程的执行器，为空时由内核创建
+     * @param jsonCodec JSON 编解码端口，阶段门槛解析与工具参数共用
+     * @param maxConcurrentRuns 并发运行上限，用来给工具批次池定上界
+     * @param approvals 审批域服务
+     * @param approvalPolicy 审批与对账共用的授权策略
+     * @param approvalTimeout 审批等待的默认超时
+     * @param replayRetention 回放材料保留期
      * @param channels 模型渠道到模型端口的映射
      * @param contextWindows 模型渠道到上下文窗口的映射
      * @param agents   智能体键到定义的映射
+     * @param predicates 宿主登记的命名规则谓词
+     * @param requestRouter 请求路由器，没有时为空
+     * @param configVersions 配置版本名到版本的映射
+     * @param skillCatalog 启动时扫描到的技能目录
+     * @param skillPolicy 技能策略
+     * @param skillHashes 策略引用到的技能哈希
+     * @param quotaPolicy 配额策略，没有启用时为空
+     * @param quotaStore 配额存储，没有启用时为空
+     * @param blobStore 大对象存储，没有启用时为空
+     * @param eventBroadcast 跨实例唤醒广播，没有启用时为空
+     * @param traceSource 追踪上下文来源
      */
     private Kernel(ExecutionStore store, Clock clock, RunExecutor runs, Duration lease,
             Duration leaseRenewInterval, Duration progressPersistInterval, Duration cancelGrace,
             ModelCallLimits modelCallLimits, ModelPriceTable modelPriceTable, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
-            int restartLimit, ToolCatalog tools, Map<String, ModelPort> channels, Map<String, Integer> contextWindows,
-            Map<String, AgentDefinition> agents) {
+            int restartLimit, ToolCatalog tools, int toolParallelism, int dagParallelism,
+            Executor toolBatchExecutor,
+            JsonCodec jsonCodec, int maxConcurrentRuns, ApprovalService approvals, ApprovalPolicy approvalPolicy,
+            Duration approvalTimeout, Duration replayRetention, Map<String, ModelPort> channels,
+            Map<String, Integer> contextWindows, Map<String, AgentDefinition> agents,
+            Map<String, Predicate<DagPredicateInput>> predicates, RequestRouter requestRouter,
+            Map<String, ConfigVersion> configVersions, SkillCatalog skillCatalog, SkillPolicy skillPolicy,
+            Map<String, String> skillHashes, QuotaPolicy quotaPolicy, QuotaStore quotaStore, BlobStore blobStore,
+            EventBroadcast eventBroadcast, TraceContextSource traceSource) {
         this.store = store;
         this.clock = clock;
         this.runs = runs;
@@ -378,16 +587,56 @@ public final class Kernel implements AgentClient {
         this.recoveryEnabled = recoveryEnabled;
         this.restartLimit = restartLimit;
         this.tools = tools;
+        this.jsonCodec = jsonCodec;
+        this.toolParallelism = toolParallelism;
+        this.dagParallelism = dagParallelism;
+        if (toolBatchExecutor == null) {
+            long capacity = (long) maxConcurrentRuns * toolParallelism;
+            int bound = (int) Math.min(Integer.MAX_VALUE, Math.max(toolParallelism, capacity));
+            this.ownedToolBatchPool = new ThreadPoolExecutor(0, bound, TOOL_BATCH_KEEP_ALIVE_SECONDS,
+                    TimeUnit.SECONDS, new SynchronousQueue<>(), toolBatchThreads());
+            this.toolBatchExecutor = ownedToolBatchPool;
+        } else {
+            this.ownedToolBatchPool = null;
+            this.toolBatchExecutor = toolBatchExecutor;
+        }
+        this.approvals = approvals;
+        this.reconciliations = new ReconciliationService(store, approvalPolicy, clock, this::startSuccessor);
+        this.approvalTimeout = approvalTimeout;
+        this.replayRetention = new ReplayRetention(store, clock, replayRetention);
         this.channels = channels;
         this.contextWindows = contextWindows;
         this.agents = agents;
+        this.predicates = predicates;
+        this.requestRouter = requestRouter;
+        this.configVersions = configVersions;
+        this.skillCatalog = skillCatalog;
+        this.skillPolicy = skillPolicy;
+        this.skillHashes = Map.copyOf(skillHashes);
+        this.quotaPolicy = quotaPolicy == null ? QuotaPolicy.disabled() : quotaPolicy;
+        this.quotaStore = quotaStore;
+        this.blobStore = blobStore;
+        this.eventBroadcast = eventBroadcast;
+        this.traceSource = traceSource == null ? TraceContextSource.NONE : traceSource;
+        this.skillHash = skillHashes.isEmpty() ? null : ConfigSnapshots.hashSkills(skillHashes).value();
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
         for (AgentDefinition definition : agents.values()) {
-            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()));
+            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()),
+                    this.skillHashes);
             computed.put(definition.key(), snapshot.hash());
             storeSnapshot(snapshot);
             snapshots.put(snapshot.hash(), definition);
         }
+        Map<String, ConfigSnapshotHash> versions = new HashMap<>(configVersions.size());
+        for (Map.Entry<String, ConfigVersion> entry : configVersions.entrySet()) {
+            AgentDefinition versionDefinition = entry.getValue().definition();
+            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(versionDefinition,
+                    tools.specs(versionDefinition.tools()), this.skillHashes);
+            versions.put(entry.getKey(), snapshot.hash());
+            storeSnapshot(snapshot);
+            snapshots.put(snapshot.hash(), versionDefinition);
+        }
+        this.versionHashes = Map.copyOf(versions);
         this.hashes = Map.copyOf(computed);
         this.sweeper = scanInterval.isZero() ? null : startSweeper(scanInterval);
         this.heartbeat = new LeaseHeartbeat(store, clock, lease, leaseRenewInterval, telemetry);
@@ -464,11 +713,14 @@ public final class Kernel implements AgentClient {
         String callerRef = requireCaller(spec.callerRef());
         AgentDefinition definition = definition(spec.agentKey());
         requirePermitted(callerRef, definition.key(), null);
+        ConfigSnapshotHash pinned = pinRequestPlan(definition, spec.plan());
+        AgentDefinition effective = pinned == null ? definition : definition(pinned);
+        ConfigSnapshotHash expected = pinned == null ? hashes.get(definition.key()) : pinned;
         if (spec.requestId() != null) {
             Optional<RunRecord> existing = store.findRun(IdempotencyKey.of(callerRef, spec.requestId()));
             if (existing.isPresent()) {
                 RunRecord record = existing.get();
-                if (!record.input().equals(spec.input())) {
+                if (!record.input().equals(spec.input()) || !expected.equals(record.configHash())) {
                     throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
                             ADMISSION_CONFLICT + "已对应运行 " + record.runId().value());
                 }
@@ -478,7 +730,67 @@ public final class Kernel implements AgentClient {
         }
         SessionRecord session = store.createSession(definition.key(), callerRef, clock.now());
         // 一次性运行的私有会话总是空闲的，繁忙策略对它不适用；显式用跟进，避免智能体的默认策略影响它。
-        return admit(session, spec.input(), spec.requestId(), BusyPolicy.FOLLOW_UP);
+        return admitInternal(session, spec.input(), spec.requestId(), BusyPolicy.FOLLOW_UP, spec.scopeRef(),
+                effective, pinned, null);
+    }
+
+    /**
+     * 按场景信号路由后发起一次性运行：场景信号交给宿主路由器，路由器给出智能体与配置版本；
+     * 没有路由器或没有给出智能体时拒绝受理，不猜。
+     *
+     * @param spec 带场景信号的运行请求
+     * @return 运行句柄
+     * @throws IllegalArgumentException 没有路由器、路由结果缺失、配置版本不存在或请求不合法
+     */
+    @Override
+    public RunHandle start(RoutedRunSpec spec) {
+        requireAccepting();
+        Objects.requireNonNull(spec, "运行规格不能为空");
+        String callerRef = requireCaller(spec.callerRef());
+        if (requestRouter == null) {
+            throw new IllegalArgumentException(ROUTER_ABSENT);
+        }
+        RouteDecision decision = requestRouter.route(spec.signal(), callerRef, spec.scopeRef());
+        if (decision == null || decision.agentKey() == null || decision.agentKey().isBlank()) {
+            throw new IllegalArgumentException(ROUTE_AGENT_MISSING);
+        }
+        AgentDefinition base = definition(decision.agentKey());
+        AgentDefinition effective = base;
+        ConfigSnapshotHash selected = hashes.get(base.key());
+        if (decision.configVersion() != null) {
+            ConfigVersion version = configVersions.get(decision.configVersion());
+            if (version == null) {
+                throw new IllegalArgumentException(CONFIG_VERSION_ABSENT + decision.configVersion());
+            }
+            if (!version.definition().key().equals(base.key())) {
+                throw new IllegalArgumentException(CONFIG_VERSION_AGENT_MISMATCH + decision.configVersion()
+                        + " 是 " + version.definition().key() + "，路由是 " + base.key());
+            }
+            effective = version.definition();
+            selected = versionHashes.get(decision.configVersion());
+        }
+        requirePermitted(callerRef, effective.key(), null);
+        ConfigSnapshotHash pinned = pinRequestPlan(effective, spec.plan());
+        AgentDefinition runDefinition = pinned == null ? effective : definition(pinned);
+        if (pinned == null) {
+            requireImplementedMode(runDefinition);
+        }
+        ConfigSnapshotHash expected = pinned == null ? selected : pinned;
+        if (spec.requestId() != null) {
+            Optional<RunRecord> existing = store.findRun(IdempotencyKey.of(callerRef, spec.requestId()));
+            if (existing.isPresent()) {
+                RunRecord record = existing.get();
+                if (!record.input().equals(spec.input()) || !expected.equals(record.configHash())) {
+                    throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
+                            ADMISSION_CONFLICT + "已对应运行 " + record.runId().value());
+                }
+                requirePermitted(callerRef, runDefinition.key(), record.sessionId());
+                return duplicateHandle(record);
+            }
+        }
+        SessionRecord session = store.createSession(runDefinition.key(), callerRef, clock.now());
+        return admitInternal(session, spec.input(), spec.requestId(), BusyPolicy.FOLLOW_UP, spec.scopeRef(),
+                runDefinition, pinned == null ? expected : pinned, decision);
     }
 
     /**
@@ -510,6 +822,18 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 回放一次已经结束的运行：生成隔离的临时会话并按模式重放。回放器同步执行，不经过排队巡检，
+     * 回放运行的作用域带标记，普通运行路径看到它时直接跳过。
+     *
+     * @param runId 原运行标识
+     * @param mode  回放模式
+     * @return 回放报告
+     */
+    ReplayReport replay(RunId runId, ReplayMode mode) {
+        return new ReplayEngine(this).replay(runId, mode);
+    }
+
+    /**
      * 订阅一个运行的事件流。本实例还在跟踪这个运行时返回实时事件流，否则返回立即结束的空流。
      *
      * @param runId 运行标识
@@ -531,17 +855,52 @@ public final class Kernel implements AgentClient {
      * @param input     用户输入
      * @param requestId 请求标识，不去重时为空
      * @param whenBusy  繁忙策略，为空时取智能体的默认值
+     * @param scopeRef  宿主传入的作用域引用，可空
      * @return 运行句柄，在运行开始之前就返回；插话与仅忙时接受返回当前运行的句柄
      * @throws IllegalArgumentException 会话的智能体没有注册
      * @throws AdmissionRejectedException 调用者无效、权限拒绝、幂等冲突、队列已满、会话忙或空闲
      */
+    RunHandle admit(SessionRecord session, String input, String requestId, BusyPolicy whenBusy, String scopeRef) {
+        return admitInternal(session, input, requestId, whenBusy, scopeRef, null, null, null);
+    }
+
+    /**
+     * 不带作用域的一次受理，供会话发消息路径使用；作用域由 Task 或一次性运行显式传入时走带作用域的重载。
+     *
+     * @param session   会话记录
+     * @param input     用户输入
+     * @param requestId 请求标识
+     * @param whenBusy  繁忙策略
+     * @return 运行句柄
+     */
     RunHandle admit(SessionRecord session, String input, String requestId, BusyPolicy whenBusy) {
+        return admit(session, input, requestId, whenBusy, null);
+    }
+
+    /**
+     * 受理的实现：校验之后按幂等、繁忙与队列裁定。
+     *
+     * @param session   会话记录
+     * @param input     用户输入
+     * @param requestId 请求标识
+     * @param whenBusy  繁忙策略
+     * @param scopeRef   作用域引用
+     * @param effective  本次受理使用的定义，请求级计划已经钉住时是派生定义
+     * @param pinned     钉住的配置快照哈希，没有请求级计划时为空
+     * @param route      路由决策，没有场景信号时为空
+     * @return 运行句柄
+     */
+    private RunHandle admitInternal(SessionRecord session, String input, String requestId, BusyPolicy whenBusy,
+            String scopeRef, AgentDefinition effective, ConfigSnapshotHash pinned, RouteDecision route) {
         requireAccepting();
         Objects.requireNonNull(session, "会话记录不能为空");
         String callerRef = requireCaller(session.ownerRef());
-        AgentDefinition definition = definition(session.agentKey());
+        AgentDefinition definition = effective == null ? definition(session.agentKey()) : effective;
         requirePermitted(callerRef, definition.key(), session.sessionId());
-        RunHandle existing = existingRunHandle(callerRef, definition, input, requestId);
+        if (effective == null) {
+            requireImplementedMode(definition);
+        }
+        RunHandle existing = existingRunHandle(callerRef, definition, input, requestId, pinned);
         if (existing != null) {
             return existing;
         }
@@ -566,8 +925,9 @@ public final class Kernel implements AgentClient {
             throw new AdmissionRejectedException(AdmissionRejectedException.Reason.SESSION_IDLE,
                     SESSION_IDLE + session.sessionId().value());
         }
+        ConfigSnapshotHash configHash = pinned == null ? hashes.get(definition.key()) : pinned;
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
-                hashes.get(definition.key()), input, clock.now());
+                configHash, input, clock.now(), scopeRef);
         AdmissionResult result = store.admitRun(session.sessionId(), draft, queueLimit);
         if (result.status() == AdmissionResult.Status.QUEUE_FULL) {
             throw new AdmissionRejectedException(AdmissionRejectedException.Reason.QUEUE_FULL,
@@ -578,10 +938,19 @@ public final class Kernel implements AgentClient {
                     ADMISSION_CONFLICT + "已对应运行 " + result.run().runId().value());
         }
         RunRecord record = result.run();
-        RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
         boolean duplicate = result.status() == AdmissionResult.Status.EXISTING;
         if (!duplicate) {
+            reserveQuota(record);
+        }
+        RunSignals signals = pending.computeIfAbsent(record.runId(), ignored -> new RunSignals());
+        if (route != null) {
+            signals.routeDecision(route);
+        }
+        if (!duplicate) {
             telemetry.runQueued(record.runId(), record.configHash());
+            if (route != null) {
+                telemetry.requestRouted(record.runId(), route.agentKey(), route.configVersion(), route.variant());
+            }
         }
         if (duplicate) {
             completeIfTerminal(signals, record);
@@ -590,6 +959,8 @@ public final class Kernel implements AgentClient {
                 schedule(record.runId());
             } catch (RuntimeException exception) {
                 pending.remove(record.runId(), signals);
+                discardOrCancel(record);
+                releaseQuota(record);
                 throw exception;
             }
         }
@@ -604,10 +975,12 @@ public final class Kernel implements AgentClient {
      * @param definition 会话对应的智能体定义
      * @param input      本次的输入
      * @param requestId  请求标识，不去重时为空
+     * @param pinned     本次钉住的配置快照哈希，没有请求级计划时为空
      * @return 已有的运行句柄，没有命中的幂等键时为空
      * @throws AdmissionRejectedException 键相同但内容不同，或调用者无权访问已有运行的会话
      */
-    private RunHandle existingRunHandle(String callerRef, AgentDefinition definition, String input, String requestId) {
+    private RunHandle existingRunHandle(String callerRef, AgentDefinition definition, String input, String requestId,
+            ConfigSnapshotHash pinned) {
         if (requestId == null) {
             return null;
         }
@@ -616,7 +989,7 @@ public final class Kernel implements AgentClient {
             return null;
         }
         RunRecord record = existing.get();
-        if (!record.input().equals(input)) {
+        if (!record.input().equals(input) || pinned != null && !pinned.equals(record.configHash())) {
             throw new AdmissionRejectedException(AdmissionRejectedException.Reason.IDEMPOTENCY_CONFLICT,
                     ADMISSION_CONFLICT + "已对应运行 " + record.runId().value());
         }
@@ -729,8 +1102,205 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 巡检：取一批排队中的运行交给执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占。
-     * 取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。释放方的接力是主路径，这里是兜底。
+     * 受理写库后、调度前原子预占配额。超限时丢弃或取消刚写入的排队运行并释放预占；存储故障按策略放行或拒绝。
+     *
+     * @param record 刚受理的运行记录
+     * @throws AdmissionRejectedException 配额超限或存储不可用且不允许放行
+     */
+    private void reserveQuota(RunRecord record) {
+        if (!quotaPolicy.enabled() || ReplayEngine.isReplayMarked(record.scopeRef())) {
+            return;
+        }
+        if (quotaStore == null) {
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+        }
+        QuotaStore.Request request = new QuotaStore.Request(record.runId().value(), quotaKey(record),
+                record.callerRef(), quotaPolicy.periodStart(record.createdAt()), quotaPolicy.estimatedTokens(),
+                quotaPolicy.maxRuns(), quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency());
+        QuotaStore.Decision decision;
+        try {
+            decision = quotaStore.reserve(request);
+        } catch (RuntimeException exception) {
+            if (quotaPolicy.failOpen()) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，按放行继续：" + exception.getMessage());
+                return;
+            }
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            return;
+        }
+        if (!decision.granted()) {
+            AdmissionRejectedException.Reason reason = decision.rejection() == QuotaStore.Rejection.RATE_LIMITED
+                    ? AdmissionRejectedException.Reason.RATE_LIMITED
+                    : AdmissionRejectedException.Reason.BUDGET_EXHAUSTED;
+            String message = reason == AdmissionRejectedException.Reason.RATE_LIMITED
+                    ? QUOTA_RATE_LIMITED : QUOTA_BUDGET_EXHAUSTED;
+            rejectQuota(record, reason, message);
+        }
+    }
+
+    /**
+     * 取消刚受理但配额不足的运行，并抛出受理拒绝。优先丢弃这条还没有调度、也没有条目的排队运行，
+     * 让同一个 requestId 的重试重新走受理与配额判定；丢弃不可行时退回取消排队运行，保证不留下可被巡检调度的运行。
+     *
+     * @param record  运行记录
+     * @param reason  拒绝原因
+     * @param message 说明
+     */
+    private void rejectQuota(RunRecord record, AdmissionRejectedException.Reason reason, String message) {
+        discardOrCancel(record);
+        pending.remove(record.runId());
+        telemetry.quotaRejected(reason.name());
+        throw new AdmissionRejectedException(reason, message + "：" + record.runId().value());
+    }
+
+    /**
+     * 丢弃一次刚受理、还没有真正开始的运行。丢弃返回 false 或抛出异常时退回取消：先登记取消请求，再取消排队运行，
+     * 保证不留下可被巡检调度的运行。不抛异常，只记日志。
+     *
+     * @param record 运行记录
+     */
+    private void discardOrCancel(RunRecord record) {
+        try {
+            if (store.discardQueued(record.runId())) {
+                return;
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，丢弃刚受理的排队运行时出错，退回取消："
+                    + exception.getMessage());
+        }
+        try {
+            Instant now = clock.now();
+            store.requestCancel(record.runId(), now);
+            store.cancelQueued(record.runId(), now);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，取消排队运行时出错：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 释放一次已经预占、但运行没有真正开始的配额：归还运行次数、估算 token 与并发名额。
+     * 释放失败只记日志，不改变已经写下的运行事实。
+     *
+     * @param record 运行记录
+     */
+    private void releaseQuota(RunRecord record) {
+        if (!quotaPolicy.enabled() || quotaStore == null || ReplayEngine.isReplayMarked(record.scopeRef())) {
+            return;
+        }
+        try {
+            quotaStore.release(record.runId().value(), quotaKey(record),
+                    quotaPolicy.periodStart(record.createdAt()));
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "，释放预占失败：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 运行进入终态后按实际用量结算配额。结算失败只记日志，不改变已经写下的运行事实。
+     *
+     * @param runId 运行标识
+     */
+    void settleQuota(RunId runId) {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return;
+        }
+        RunRecord record;
+        try {
+            record = store.run(runId).orElse(null);
+        } catch (RuntimeException exception) {
+            return;
+        }
+        if (record == null || !record.status().terminal() || ReplayEngine.isReplayMarked(record.scopeRef())) {
+            return;
+        }
+        long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
+        try {
+            quotaStore.settle(runId.value(), quotaKey(record), quotaPolicy.periodStart(record.createdAt()),
+                    actualTokens);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 配额键：优先使用宿主传入的作用域引用，没有时退回调用者标识。
+     *
+     * @param record 运行记录
+     * @return 配额键
+     */
+    private static String quotaKey(RunRecord record) {
+        String scope = record.scopeRef();
+        return scope == null || scope.isBlank() ? record.callerRef() : scope;
+    }
+
+    /**
+     * 提交观察者：记录提交耗时，并在提交成功后广播条目顺序号。广播失败只影响实时性。
+     *
+     * @return 提交观察者
+     */
+    CommitObserver commitObserver() {
+        RunTelemetry sink = telemetry;
+        EventBroadcast broadcast = eventBroadcast;
+        return new CommitObserver() {
+
+            /**
+             * 记录一次提交耗时。
+             *
+             * @param durationMillis 耗时毫秒数
+             * @param committed      是否过闸成功
+             */
+            @Override
+            public void observe(long durationMillis, boolean committed) {
+                sink.storeCommit(durationMillis, committed);
+            }
+
+            /**
+             * 广播一个已经提交的条目顺序号。
+             *
+             * @param sessionId 会话标识
+             * @param seq       条目顺序号
+             */
+            @Override
+            public void appended(SessionId sessionId, long seq) {
+                if (broadcast == null) {
+                    return;
+                }
+                try {
+                    broadcast.publish(sessionId.value(), seq);
+                } catch (RuntimeException exception) {
+                    // 唤醒只是加速器，失败由轮询兜底。
+                }
+            }
+        };
+    }
+
+    /**
+     * 按保留期清理旧配额数据，最多每小时一次。
+     */
+    private void sweepQuotaUsage() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        long last = lastQuotaSweep.get();
+        long interval = Duration.ofHours(1).toNanos();
+        if (last != 0L && now - last < interval) {
+            return;
+        }
+        if (!lastQuotaSweep.compareAndSet(last, now)) {
+            return;
+        }
+        try {
+            quotaStore.deleteUsageBefore(clock.now().minus(quotaPolicy.retention()));
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "，清理旧配额数据出错：" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 巡检：取一批排队中的运行交给执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占；
+     * 最后扫描到期的等待，唤醒挂起中的运行。取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。
+     * 释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
         if (shuttingDown.get()) {
@@ -745,8 +1315,24 @@ public final class Kernel implements AgentClient {
                     runs.execute(expired.runId(), () -> takeover(expired.runId()));
                 }
             }
+            for (RunWaitRecord due : store.dueRunWaits(clock.now(), runs.capacity())) {
+                runs.execute(due.runId(), () -> wake(due.runId()));
+            }
         } catch (RuntimeException exception) {
             LOGGER.error(SWEEP_FAILED, exception);
+        }
+        sweepReplayMaterials();
+        sweepQuotaUsage();
+    }
+
+    /**
+     * 按保留期清理回放材料：最多每小时一次，失败只记日志，不影响排队推进与接管。
+     */
+    private void sweepReplayMaterials() {
+        try {
+            replayRetention.sweep();
+        } catch (RuntimeException exception) {
+            LOGGER.warn(SWEEP_REPLAY_FAILED, exception.getMessage());
         }
     }
 
@@ -769,6 +1355,7 @@ public final class Kernel implements AgentClient {
         RunRecord record = store.run(runId)
                 .orElseThrow(() -> new NoSuchElementException(RUN_ABSENT + runId.value()));
         if (record.status().terminal()) {
+            settleQuota(runId);
             return record.status();
         }
         Instant now = clock.now();
@@ -792,12 +1379,42 @@ public final class Kernel implements AgentClient {
                 }
             }
             relay(current.sessionId());
+            settleQuota(runId);
             return RunStatus.CANCELLED;
+        }
+        if (current.status() == RunStatus.WAITING) {
+            HolderToken token = HolderToken.issue();
+            if (store.acquire(current.sessionId(), runId, token, lease)) {
+                RunSignals signals = signalsFor(runId);
+                new RunAttempt(this, current, signals).cancelWaiting(token);
+                settleQuota(runId);
+                if (signals.terminal()) {
+                    pending.remove(runId, signals);
+                }
+                return store.run(runId).map(RunRecord::status).orElse(RunStatus.CANCELLED);
+            }
+            if (store.cancelWaiting(runId, now)) {
+                telemetry.runFinished(runId, RunStatus.CANCELLED, FinishCause.CANCELLED, current.usage(), 0L);
+                RunOutcome outcome = new RunOutcome(runId, current.sessionId(), RunStatus.CANCELLED,
+                        FinishCause.CANCELLED, "", current.usage());
+                RunSignals signals = pending.remove(runId);
+                if (signals != null) {
+                    signals.cancellation().cancel(reason, now);
+                    if (!signals.terminal()) {
+                        signals.publish(new AgentEvent.RunCancelled(current.sessionId(), runId, outcome));
+                        signals.complete(outcome);
+                    }
+                }
+                relay(current.sessionId());
+                settleQuota(runId);
+                return RunStatus.CANCELLED;
+            }
         }
         RunSignals signals = pending.get(runId);
         if (signals != null) {
             signals.cancellation().cancel(reason, now);
         }
+        settleQuota(runId);
         return store.run(runId).map(RunRecord::status).orElse(current.status());
     }
 
@@ -830,6 +1447,9 @@ public final class Kernel implements AgentClient {
         }
         if (sweeper != null) {
             sweeper.shutdownNow();
+        }
+        if (ownedToolBatchPool != null) {
+            ownedToolBatchPool.shutdownNow();
         }
         heartbeat.stop();
         runs.shutdown();
@@ -868,6 +1488,9 @@ public final class Kernel implements AgentClient {
             if (record == null || record.status() != RunStatus.QUEUED) {
                 return;
             }
+            if (ReplayEngine.isReplayMarked(record.scopeRef())) {
+                return;
+            }
             RunSignals signals = pending.computeIfAbsent(runId, ignored -> new RunSignals());
             attempt = new RunAttempt(this, record, signals);
             attempt.execute();
@@ -880,6 +1503,7 @@ public final class Kernel implements AgentClient {
             signals.fail(exception);
             pending.remove(runId, signals);
         } finally {
+            settleQuota(runId);
             // 收尾在运行尝试内同步完成，许可一直占到那时；遗留工具超过宽限时，许可交给它退出时再归还。
             if (attempt == null || !attempt.permitDeferred()) {
                 runs.release(runId);
@@ -903,6 +1527,9 @@ public final class Kernel implements AgentClient {
             if (record == null || record.status().terminal()) {
                 return;
             }
+            if (ReplayEngine.isReplayMarked(record.scopeRef())) {
+                return;
+            }
             HolderToken token = HolderToken.issue();
             if (!store.acquire(record.sessionId(), runId, token, lease)) {
                 return;
@@ -912,6 +1539,47 @@ public final class Kernel implements AgentClient {
         } catch (RuntimeException exception) {
             LOGGER.error(TAKEOVER_FAILED, exception);
         } finally {
+            settleQuota(runId);
+            if (attempt == null || !attempt.permitDeferred()) {
+                runs.release(runId);
+            }
+        }
+    }
+
+    /**
+     * 尝试唤醒一个到期的挂起运行：用与正常获取相同的一条条件更新抢占执行权，抢到之后交给运行尝试
+     * 从检查点与条目重建。影响行数为 0 说明别的实例已经唤醒它，直接放弃；
+     * 无论结果如何都归还本次任务占用的并发许可。
+     *
+     * @param runId 挂起中的运行
+     */
+    private void wake(RunId runId) {
+        RunAttempt attempt = null;
+        try {
+            if (shuttingDown.get()) {
+                return;
+            }
+            RunRecord record = store.run(runId).orElse(null);
+            if (record == null || record.status() != RunStatus.WAITING) {
+                return;
+            }
+            if (ReplayEngine.isReplayMarked(record.scopeRef())) {
+                return;
+            }
+            HolderToken token = HolderToken.issue();
+            if (!store.acquire(record.sessionId(), runId, token, lease)) {
+                return;
+            }
+            RunSignals signals = signalsFor(runId);
+            attempt = new RunAttempt(this, record, signals);
+            attempt.wake(token);
+            if (signals.terminal()) {
+                pending.remove(runId, signals);
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.error(WAKE_FAILED, exception);
+        } finally {
+            settleQuota(runId);
             if (attempt == null || !attempt.permitDeferred()) {
                 runs.release(runId);
             }
@@ -941,6 +1609,20 @@ public final class Kernel implements AgentClient {
             runs.release(runId);
             relay(sessionId);
         });
+    }
+
+    /**
+     * 调度一个刚受理的后继运行：建好句柄持有的信号后交给执行器。取不到并发许可时留在排队中，
+     * 由巡检或上一个运行的接力推进。
+     *
+     * @param runId 后继运行标识
+     */
+    void startSuccessor(RunId runId) {
+        if (shuttingDown.get()) {
+            return;
+        }
+        pending.computeIfAbsent(runId, ignored -> new RunSignals());
+        schedule(runId);
     }
 
     /**
@@ -993,6 +1675,25 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 按配置快照哈希取运行钉住的快照。存储里没有时，若本实例登记过这个哈希就按定义重算一份，
+     * 供接管与唤醒重建使用。
+     *
+     * @param hash 运行记录上的配置快照哈希
+     * @return 配置快照，取不回时为 null
+     */
+    ConfigSnapshot configSnapshot(ConfigSnapshotHash hash) {
+        ConfigSnapshot stored = store.configSnapshot(hash).orElse(null);
+        if (stored != null) {
+            return stored;
+        }
+        AgentDefinition known = snapshots.get(hash);
+        if (known == null) {
+            return null;
+        }
+        return ConfigSnapshots.snapshot(known, tools.specs(known.tools()), skillHashes);
+    }
+
+    /**
      * 按配置快照哈希取运行钉住的定义。本实例登记过就直接用；否则按哈希从存储取回快照并重建，供接管与回放使用。
      *
      * @param hash 运行记录上的配置快照哈希
@@ -1037,10 +1738,129 @@ public final class Kernel implements AgentClient {
      *
      * @param mode 编排模式
      * @return 编排策略
+     * @throws IllegalArgumentException 该编排模式的执行策略还没实现
      */
     RunStrategy strategy(OrchestrationMode mode) {
         RunStrategy strategy = STRATEGIES.get(mode);
-        return Objects.requireNonNull(strategy, STRATEGY_ABSENT + mode);
+        if (strategy == null) {
+            throw new IllegalArgumentException(MODE_NOT_IMPLEMENTED + mode);
+        }
+        return strategy;
+    }
+
+    /**
+     * 受理前确认编排模式已经有执行策略，并校验链式定义可以编译成执行计划。
+     *
+     * @param definition 智能体定义
+     * @throws IllegalArgumentException 编排模式尚未实现，或链式定义引用了不存在的模型渠道、工具，或门槛缺少编解码器
+     */
+    private void requireImplementedMode(AgentDefinition definition) {
+        if (!IMPLEMENTED_MODES.contains(definition.mode())) {
+            throw new IllegalArgumentException(MODE_NOT_IMPLEMENTED + definition.mode());
+        }
+        if (definition.mode() == OrchestrationMode.CHAINED) {
+            if (definition.chained() == null) {
+                throw new IllegalArgumentException(CHAINED_DEFINITION_REQUIRED + definition.key());
+            }
+            if (jsonCodec == null && definition.chained().stages().stream()
+                    .anyMatch(stage -> stage.gate() != null)) {
+                throw new IllegalArgumentException(GATE_CODEC_REQUIRED + definition.key());
+            }
+            chainedPlan(definition);
+            return;
+        }
+        if (definition.mode() == OrchestrationMode.DAG) {
+            if (definition.dag() == null) {
+                throw new IllegalArgumentException(DAG_DEFINITION_REQUIRED + definition.key());
+            }
+            if (jsonCodec == null && definition.dag().nodes().stream()
+                    .anyMatch(node -> node.type() == DagDefinition.NodeType.TOOL)) {
+                throw new IllegalArgumentException(DAG_CODEC_REQUIRED + definition.key());
+            }
+            dagPlan(definition);
+        }
+    }
+
+    /**
+     * 把智能体定义里的 DAG 定义编译成内部执行计划，并校验节点引用的模型渠道、工具与谓词存在。
+     *
+     * @param definition 智能体定义
+     * @return DAG 计划
+     * @throws IllegalArgumentException 缺少 DAG 定义，或节点引用不合法
+     */
+    DagPlan dagPlan(AgentDefinition definition) {
+        if (definition.dag() == null) {
+            throw new IllegalArgumentException(DAG_DEFINITION_REQUIRED + definition.key());
+        }
+        DefinitionReferences references = new DefinitionReferences(channels.keySet(), definition.tools(),
+                predicates.keySet(), tools.writeRiskNames());
+        return DagPlan.compile(definition.dag(), references);
+    }
+
+    /**
+     * 校验并钉住宿主显式提供的请求级执行计划：模式必须与智能体一致，引用必须存在；
+     * 通过后把派生定义登记成配置快照，运行钉住它的哈希，之后配置变化不影响这次运行。
+     *
+     * @param definition 智能体定义
+     * @param plan       请求级执行计划，没有时为空
+     * @return 钉住的配置快照哈希，没有请求级计划时为空
+     * @throws IllegalArgumentException 计划模式不一致，或计划引用不合法
+     */
+    private ConfigSnapshotHash pinRequestPlan(AgentDefinition definition, PlanSpec plan) {
+        if (plan == null) {
+            requireImplementedMode(definition);
+            return null;
+        }
+        if (plan.mode() != definition.mode()) {
+            throw new IllegalArgumentException(PLAN_MODE_MISMATCH + "智能体是 " + definition.mode()
+                    + "，计划是 " + plan.mode());
+        }
+        AgentDefinition planned = plan.mode() == OrchestrationMode.CHAINED
+                ? new AgentDefinition(definition.key(), definition.systemPrompt(), definition.modelChannel(),
+                        definition.tools(), definition.mode(), definition.budget(), definition.defaultBusyPolicy(),
+                        definition.noProgressTurns(), (ChainedDefinition) plan, null, definition.parallelism())
+                : new AgentDefinition(definition.key(), definition.systemPrompt(), definition.modelChannel(),
+                        definition.tools(), definition.mode(), definition.budget(), definition.defaultBusyPolicy(),
+                        definition.noProgressTurns(), null, (DagDefinition) plan, definition.parallelism());
+        requireImplementedMode(planned);
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(planned, tools.specs(planned.tools()), skillHashes);
+        storeSnapshot(snapshot);
+        snapshots.put(snapshot.hash(), planned);
+        return snapshot.hash();
+    }
+
+    /**
+     * 宿主登记的命名规则谓词。
+     *
+     * @param name 谓词名
+     * @return 谓词，没有登记时为空
+     */
+    Predicate<DagPredicateInput> predicate(String name) {
+        return predicates.get(name);
+    }
+
+    /**
+     * 把智能体定义里的链式定义编译成内部执行计划，并校验阶段引用的模型渠道与工具存在。
+     *
+     * @param definition 智能体定义
+     * @return 链式计划
+     * @throws IllegalArgumentException 缺少链式定义，或阶段引用不合法
+     */
+    ChainedPlan chainedPlan(AgentDefinition definition) {
+        if (definition.chained() == null) {
+            throw new IllegalArgumentException(CHAINED_DEFINITION_REQUIRED + definition.key());
+        }
+        DefinitionReferences references = new DefinitionReferences(channels.keySet(), definition.tools(), Set.of());
+        return ChainedPlan.compile(definition.chained(), references);
+    }
+
+    /**
+     * JSON 编解码端口。
+     *
+     * @return 编解码端口，没有登记时为 null
+     */
+    JsonCodec jsonCodec() {
+        return jsonCodec;
     }
 
     /**
@@ -1116,6 +1936,24 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 追踪上下文来源。
+     *
+     * @return 追踪上下文来源
+     */
+    TraceContextSource traceSource() {
+        return traceSource;
+    }
+
+    /**
+     * 大对象存储，没有启用时为空。
+     *
+     * @return 大对象存储
+     */
+    BlobStore blobStore() {
+        return blobStore;
+    }
+
+    /**
      * 模型调用的三种超时。
      *
      * @return 超时配置
@@ -1152,13 +1990,175 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 一个智能体可见的工具描述。
+     * 同一批只读工具的并行上限。
+     *
+     * @return 并行上限
+     */
+    int toolParallelism() {
+        return toolParallelism;
+    }
+
+    /**
+     * DAG 只读节点的并行上限。
+     *
+     * @return 并行上限
+     */
+    int dagParallelism() {
+        return dagParallelism;
+    }
+
+    /**
+     * 工具批次等待线程的执行器。
+     *
+     * @return 执行器
+     */
+    Executor toolBatchExecutor() {
+        return toolBatchExecutor;
+    }
+
+    /**
+     * 创建工具批次线程的工厂：守护线程，名字带前缀，出错时好回溯。
+     *
+     * @return 线程工厂
+     */
+    private static ThreadFactory toolBatchThreads() {
+        ThreadFactory base = java.util.concurrent.Executors.defaultThreadFactory();
+        java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger();
+        return runnable -> {
+            Thread thread = base.newThread(runnable);
+            thread.setName(TOOL_BATCH_THREAD_PREFIX + counter.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
+
+    /**
+     * 审批域服务。
+     *
+     * @return 审批域服务
+     */
+    ApprovalService approvals() {
+        return approvals;
+    }
+
+    /**
+     * 对账域服务。
+     *
+     * @return 对账域服务
+     */
+    ReconciliationService reconciliations() {
+        return reconciliations;
+    }
+
+    /**
+     * 审批等待的默认超时。
+     *
+     * @return 审批超时
+     */
+    Duration approvalTimeout() {
+        return approvalTimeout;
+    }
+
+    /**
+     * 一个智能体可见的工具描述。技能加载工具是内核内置的，不写进智能体的工具白名单，但对所有智能体可见。
      *
      * @param definition 智能体定义
      * @return 工具描述，按工具名排序
      */
     List<ToolSpec> toolSpecs(AgentDefinition definition) {
-        return tools.specs(definition.tools());
+        return tools.specs(effectiveToolNames(definition));
+    }
+
+    /**
+     * 智能体的实际工具白名单：配置里的工具加上内置技能加载工具（配置了技能时）。
+     *
+     * @param definition 智能体定义
+     * @return 工具名集合
+     */
+    Set<String> effectiveToolNames(AgentDefinition definition) {
+        return withBuiltInTools(definition.tools());
+    }
+
+    /**
+     * 在给定工具集合中加入内置技能加载工具（配置了技能时）。
+     *
+     * @param allowed 原工具集合
+     * @return 加入内置工具后的集合
+     */
+    Set<String> withBuiltInTools(Set<String> allowed) {
+        if (skillCatalog.isEmpty()) {
+            return allowed;
+        }
+        Set<String> names = new java.util.LinkedHashSet<>(allowed);
+        names.add(SkillTools.LOAD);
+        return Set.copyOf(names);
+    }
+
+    /**
+     * 为一次运行创建模型输入装配器：带上按策略向模型暴露的技能目录。
+     *
+     * @param definition 智能体定义
+     * @return 装配器
+     */
+    ModelInputAssembler newAssembler(AgentDefinition definition) {
+        int contextWindow = contextWindow(definition.modelChannel());
+        return new ModelInputAssembler(ModelInputAssembler.charBudget(contextWindow),
+                skillCatalog.advertised(skillPolicy));
+    }
+
+    /**
+     * 按配置算一份当前快照，供接管与回放比较工具结构与技能哈希。
+     *
+     * @param definition 智能体定义
+     * @return 配置快照
+     */
+    ConfigSnapshot snapshot(AgentDefinition definition) {
+        return ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()), skillHashes);
+    }
+
+    /**
+     * 策略引用到的技能哈希。
+     *
+     * @return 技能名到哈希
+     */
+    Map<String, String> skillHashes() {
+        return skillHashes;
+    }
+
+    /**
+     * 技能哈希的单一摘要，没有技能时为空。
+     *
+     * @return 摘要
+     */
+    String skillHash() {
+        return skillHash;
+    }
+
+    /**
+     * 启动时扫描到的技能目录。
+     *
+     * @return 技能目录
+     */
+    SkillCatalog skillCatalog() {
+        return skillCatalog;
+    }
+
+    /**
+     * 技能策略。
+     *
+     * @return 技能策略
+     */
+    SkillPolicy skillPolicy() {
+        return skillPolicy;
+    }
+
+    /**
+     * 必载技能，按名称排序。
+     *
+     * @return 必载技能
+     */
+    List<SkillCatalog.Skill> requiredSkills() {
+        return skillCatalog.required(skillPolicy);
     }
 
     /**
@@ -1175,6 +2175,21 @@ public final class Kernel implements AgentClient {
         /** 智能体键到定义的映射，按登记顺序。 */
         private final Map<String, AgentDefinition> agents = new LinkedHashMap<>(INITIAL_CAPACITY);
 
+        /** 宿主登记的命名规则谓词，按登记顺序。 */
+        private final Map<String, Predicate<DagPredicateInput>> predicates = new LinkedHashMap<>(INITIAL_CAPACITY);
+
+        /** 技能来源，按登记顺序。 */
+        private final List<SkillSource> skillSources = new ArrayList<>();
+
+        /** 技能策略，为空时把扫描到的技能全部作为白名单。 */
+        private SkillPolicy skillPolicy;
+
+        /** 请求路由器，为空时不接受场景信号路由。 */
+        private RequestRouter requestRouter;
+
+        /** 配置版本名到版本的映射，按登记顺序。 */
+        private final Map<String, ConfigVersion> configVersions = new LinkedHashMap<>(INITIAL_CAPACITY);
+
         /** 执行存储。 */
         private ExecutionStore executionStore;
 
@@ -1189,6 +2204,15 @@ public final class Kernel implements AgentClient {
 
         /** 每实例并发运行上限，默认 500。 */
         private int maxConcurrentRuns = RunExecutor.DEFAULT_CAPACITY;
+
+        /** 同一批只读工具的并行上限，默认 4。 */
+        private int toolParallelism = DEFAULT_TOOL_PARALLELISM;
+
+        /** DAG 只读节点的并行上限，默认 4。 */
+        private int dagParallelism = DEFAULT_DAG_PARALLELISM;
+
+        /** 工具批次等待线程的执行器，为空时由内核按并行上限创建。 */
+        private Executor toolBatchExecutor;
 
         /** 租约时长。 */
         private Duration leaseTtl = DEFAULT_LEASE;
@@ -1216,6 +2240,24 @@ public final class Kernel implements AgentClient {
 
         /** 运行遥测，默认写日志。 */
         private RunTelemetry telemetry = new LoggingRunTelemetry();
+
+        /** 配额策略，默认禁用。 */
+        private QuotaPolicy quotaPolicy = QuotaPolicy.disabled();
+
+        /** 配额存储，默认没有。 */
+        private QuotaStore quotaStore;
+
+        /** 大对象存储，默认没有。 */
+        private BlobStore blobStore;
+
+        /** 大对象转存阈值，零表示沿用工具结果内联上限。 */
+        private int blobThresholdBytes;
+
+        /** 跨实例唤醒广播，默认没有。 */
+        private EventBroadcast eventBroadcast;
+
+        /** 追踪上下文来源，默认没有桥接。 */
+        private TraceContextSource traceSource = TraceContextSource.NONE;
 
         /** 受理权限策略，默认允许全部。 */
         private AdmissionPermissionPolicy admissionPolicy = AdmissionPermissionPolicy.allowAll();
@@ -1246,6 +2288,21 @@ public final class Kernel implements AgentClient {
 
         /** 宿主权限策略，默认白名单内允许。 */
         private ToolPermissionPolicy toolPermissionPolicy = ToolPermissionPolicy.allowAll();
+
+        /** 审批策略，为空时用默认策略。 */
+        private ApprovalPolicy approvalPolicy;
+
+        /** 审批通知，默认写日志。 */
+        private ApprovalNotifier approvalNotifier = new LoggingApprovalNotifier();
+
+        /** 审批等待的默认超时。 */
+        private Duration approvalTimeout = DEFAULT_APPROVAL_TIMEOUT;
+
+        /** 回放材料保留期。 */
+        private Duration replayRetention = ReplayRetention.DEFAULT_RETENTION;
+
+        /** 默认审批策略的超时收口方式。 */
+        private ApprovalPolicy.TimeoutAction approvalTimeoutAction = ApprovalPolicy.TimeoutAction.REJECT_AND_CONTINUE;
 
         /**
          * 由内核创建构建器。
@@ -1309,6 +2366,45 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定同一批只读工具的并行上限，不指定就用 4。不是正数时在构建时拒绝。
+         *
+         * @param parallelism 并行上限
+         * @return 自身，便于链式调用
+         */
+        public Builder toolParallelism(int parallelism) {
+            if (parallelism < 1) {
+                throw new IllegalArgumentException("只读工具并行上限必须是正数，实际是 " + parallelism);
+            }
+            this.toolParallelism = parallelism;
+            return this;
+        }
+
+        /**
+         * 指定 DAG 只读节点的并行上限，不指定就用 4。不是正数时拒绝。
+         *
+         * @param parallelism 并行上限
+         * @return 自身，便于链式调用
+         */
+        public Builder dagParallelism(int parallelism) {
+            if (parallelism < 1) {
+                throw new IllegalArgumentException("DAG 节点并行上限必须是正数，实际是 " + parallelism);
+            }
+            this.dagParallelism = parallelism;
+            return this;
+        }
+
+        /**
+         * 指定工具批次等待线程的执行器，不指定就由内核创建有界线程池。测试可注入直接执行器。
+         *
+         * @param executor 执行器
+         * @return 自身，便于链式调用
+         */
+        public Builder toolBatchExecutor(Executor executor) {
+            this.toolBatchExecutor = Objects.requireNonNull(executor, "工具批次执行器不能为空");
+            return this;
+        }
+
+        /**
          * 登记一个模型渠道。
          *
          * @param channel 渠道名
@@ -1353,6 +2449,76 @@ public final class Kernel implements AgentClient {
             Objects.requireNonNull(definition, "智能体定义不能为空");
             if (agents.putIfAbsent(definition.key(), definition) != null) {
                 throw new IllegalArgumentException(AGENT_DUPLICATED + definition.key());
+            }
+            return this;
+        }
+
+        /**
+         * 登记一个命名规则谓词，供 DAG 规则节点按名称引用。
+         *
+         * @param name      谓词名
+         * @param predicate 纯函数式判断
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 谓词名重复
+         */
+        public Builder dagPredicate(String name, Predicate<DagPredicateInput> predicate) {
+            Objects.requireNonNull(name, "谓词名不能为空");
+            Objects.requireNonNull(predicate, "规则谓词不能为空");
+            if (name.isBlank()) {
+                throw new IllegalArgumentException("谓词名不能为空");
+            }
+            if (predicates.putIfAbsent(name, predicate) != null) {
+                throw new IllegalArgumentException(PREDICATE_DUPLICATED + name);
+            }
+            return this;
+        }
+
+        /**
+         * 登记技能来源，构建时扫描；不支持运行时安装。
+         *
+         * @param sources 技能来源
+         * @return 自身，便于链式调用
+         */
+        public Builder skillSources(SkillSource... sources) {
+            for (SkillSource source : sources) {
+                skillSources.add(Objects.requireNonNull(source, "技能来源不能为空"));
+            }
+            return this;
+        }
+
+        /**
+         * 指定技能策略。不指定时把扫描到的技能全部作为白名单。
+         *
+         * @param policy 技能策略
+         * @return 自身，便于链式调用
+         */
+        public Builder skillPolicy(SkillPolicy policy) {
+            this.skillPolicy = Objects.requireNonNull(policy, "技能策略不能为空");
+            return this;
+        }
+
+        /**
+         * 登记请求路由器，宿主用它按场景信号选择智能体与配置版本。
+         *
+         * @param router 请求路由器
+         * @return 自身，便于链式调用
+         */
+        public Builder requestRouter(RequestRouter router) {
+            this.requestRouter = Objects.requireNonNull(router, "请求路由器不能为空");
+            return this;
+        }
+
+        /**
+         * 登记一个配置版本，供路由决策按名引用。
+         *
+         * @param version 配置版本
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 版本名重复
+         */
+        public Builder configVersion(ConfigVersion version) {
+            Objects.requireNonNull(version, "配置版本不能为空");
+            if (configVersions.putIfAbsent(version.version(), version) != null) {
+                throw new IllegalArgumentException(CONFIG_VERSION_DUPLICATED + version.version());
             }
             return this;
         }
@@ -1495,6 +2661,57 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定配额策略与存储。策略启用却没有存储时按失败关闭处理。
+         *
+         * @param policy 配额策略
+         * @param store  配额存储
+         * @return 自身，便于链式调用
+         */
+        public Builder quota(QuotaPolicy policy, QuotaStore store) {
+            this.quotaPolicy = policy == null ? QuotaPolicy.disabled() : policy;
+            this.quotaStore = store;
+            return this;
+        }
+
+        /**
+         * 指定大对象存储与转存阈值。阈值不是正数时沿用工具结果内联上限。
+         *
+         * @param store        大对象存储
+         * @param thresholdBytes 转存阈值
+         * @return 自身，便于链式调用
+         */
+        public Builder blobStore(BlobStore store, int thresholdBytes) {
+            if (thresholdBytes < 0) {
+                throw new IllegalArgumentException("大对象转存阈值不能为负数");
+            }
+            this.blobStore = store;
+            this.blobThresholdBytes = thresholdBytes;
+            return this;
+        }
+
+        /**
+         * 指定跨实例唤醒广播。
+         *
+         * @param broadcast 广播端口
+         * @return 自身，便于链式调用
+         */
+        public Builder eventBroadcast(EventBroadcast broadcast) {
+            this.eventBroadcast = broadcast;
+            return this;
+        }
+
+        /**
+         * 指定追踪上下文来源，不指定时没有桥接。
+         *
+         * @param source 追踪上下文来源
+         * @return 自身，便于链式调用
+         */
+        public Builder traceSource(TraceContextSource source) {
+            this.traceSource = source == null ? TraceContextSource.NONE : source;
+            return this;
+        }
+
+        /**
          * 指定受理权限策略，不指定就允许全部受理。
          *
          * @param policy 受理权限策略
@@ -1629,6 +2846,71 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 指定审批策略，不指定就用写与敏感需确认、原调用者可批、超时拒绝并继续的默认策略。
+         *
+         * @param policy 审批策略
+         * @return 自身，便于链式调用
+         */
+        public Builder approvalPolicy(ApprovalPolicy policy) {
+            this.approvalPolicy = Objects.requireNonNull(policy, "审批策略不能为空");
+            return this;
+        }
+
+        /**
+         * 指定审批通知，不指定就把待确认与决定写进日志。
+         *
+         * @param notifier 审批通知
+         * @return 自身，便于链式调用
+         */
+        public Builder approvalNotifier(ApprovalNotifier notifier) {
+            this.approvalNotifier = Objects.requireNonNull(notifier, "审批通知不能为空");
+            return this;
+        }
+
+        /**
+         * 指定审批等待的默认超时，不指定就用五分钟。
+         *
+         * @param timeout 审批超时
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 超时不是正数
+         */
+        public Builder approvalTimeout(Duration timeout) {
+            Objects.requireNonNull(timeout, "审批超时不能为空");
+            if (timeout.isZero() || timeout.isNegative()) {
+                throw new IllegalArgumentException("审批超时必须为正数");
+            }
+            this.approvalTimeout = timeout;
+            return this;
+        }
+
+        /**
+         * 指定回放材料保留期，不指定就用 30 天。
+         *
+         * @param retention 保留期
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 保留期不是正数
+         */
+        public Builder replayRetention(Duration retention) {
+            Objects.requireNonNull(retention, "回放材料保留期不能为空");
+            if (retention.isZero() || retention.isNegative()) {
+                throw new IllegalArgumentException("回放材料保留期必须是正数");
+            }
+            this.replayRetention = retention;
+            return this;
+        }
+
+        /**
+         * 指定默认审批策略的超时收口方式，不指定就拒绝并继续。
+         *
+         * @param action 超时收口方式
+         * @return 自身，便于链式调用
+         */
+        public Builder approvalTimeoutAction(ApprovalPolicy.TimeoutAction action) {
+            this.approvalTimeoutAction = Objects.requireNonNull(action, "超时收口方式不能为空");
+            return this;
+        }
+
+        /**
          * 构建内核：校验必须的部件都在，每个智能体引用的模型渠道都登记过。
          *
          * @return 内核
@@ -1647,16 +2929,43 @@ public final class Kernel implements AgentClient {
                             + definition.modelChannel());
                 }
             }
+            for (ConfigVersion version : configVersions.values()) {
+                if (!channels.containsKey(version.definition().modelChannel())) {
+                    throw new IllegalStateException(CHANNEL_UNBOUND + version.version() + " 引用了 "
+                            + version.definition().modelChannel());
+                }
+                if (!agents.containsKey(version.definition().key())) {
+                    throw new IllegalStateException("配置版本引用了没有注册的智能体："
+                            + version.definition().key());
+                }
+            }
             for (String channel : contextWindows.keySet()) {
                 if (!channels.containsKey(channel)) {
                     throw new IllegalStateException(CHANNEL_WINDOW_UNKNOWN + channel);
                 }
             }
+            SkillCatalog scanned = SkillCatalog.scan(skillSources);
+            SkillPolicy effectivePolicy = skillPolicy == null
+                    ? (scanned.isEmpty() ? SkillPolicy.none()
+                    : SkillPolicy.allAllowed(scanned.all().stream().map(SkillCatalog.Skill::name).toList()))
+                    : skillPolicy;
+            for (String name : effectivePolicy.names()) {
+                if (scanned.find(name).isEmpty()) {
+                    throw new IllegalStateException(SKILL_ABSENT + name);
+                }
+            }
+            Map<String, String> effectiveSkillHashes = scanned.hashes(effectivePolicy);
             RunExecutor runs = new RunExecutor(executorMode, maxConcurrentRuns, executor);
-            ToolCatalog tools = new ToolCatalog(jsonCodec, new ToolExecutor(maxConcurrentRuns), toolTimeout,
-                    toolResultMaxBytes, toolPermissionPolicy);
+            long toolCapacity = (long) maxConcurrentRuns * toolParallelism;
+            int toolPoolCapacity = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, toolCapacity));
+            int threshold = blobThresholdBytes > 0 ? blobThresholdBytes : toolResultMaxBytes;
+            ToolCatalog tools = new ToolCatalog(jsonCodec, new ToolExecutor(toolPoolCapacity), toolTimeout,
+                    toolResultMaxBytes, toolPermissionPolicy, blobStore, blobStore == null ? 0 : threshold);
             for (Object bean : toolBeans) {
                 tools.register(bean);
+            }
+            if (!scanned.isEmpty()) {
+                tools.register(new SkillLoadTool());
             }
             if (!tools.isEmpty() && jsonCodec == null) {
                 throw new IllegalStateException(CODEC_REQUIRED);
@@ -1664,12 +2973,43 @@ public final class Kernel implements AgentClient {
             for (AgentDefinition definition : agents.values()) {
                 tools.specs(definition.tools());
             }
+            for (ConfigVersion version : configVersions.values()) {
+                tools.specs(version.definition().tools());
+            }
             ModelCallLimits callLimits = new ModelCallLimits(modelFirstTokenTimeout, modelIdleTimeout,
                     modelTotalTimeout);
-            return new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval, progressPersistInterval,
-                    cancelGrace, callLimits, modelPriceTable, telemetry, admissionPolicy, sessionQueueLimit,
-                    scanInterval, recoveryEnabled, restartLimit, tools, Map.copyOf(channels),
-                    Map.copyOf(contextWindows), Map.copyOf(agents));
+            ApprovalPolicy effectiveApprovalPolicy = approvalPolicy == null
+                    ? new DefaultApprovalPolicy(executionStore, approvalTimeoutAction) : approvalPolicy;
+            ApprovalService approvals = new ApprovalService(executionStore, effectiveApprovalPolicy,
+                    approvalNotifier, clock);
+            Kernel kernel = new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval,
+                    progressPersistInterval, cancelGrace, callLimits, modelPriceTable, telemetry, admissionPolicy,
+                    sessionQueueLimit, scanInterval, recoveryEnabled, restartLimit, tools, toolParallelism,
+                    dagParallelism, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
+                    effectiveApprovalPolicy,
+                    approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(contextWindows),
+                    Map.copyOf(agents), Map.copyOf(predicates), requestRouter, Map.copyOf(configVersions), scanned,
+                    effectivePolicy, effectiveSkillHashes, quotaPolicy, quotaStore, blobStore, eventBroadcast,
+                    traceSource);
+            kernel.validateOrchestrationDefinitions();
+            return kernel;
+        }
+    }
+
+    /**
+     * 启动时校验已经登记的链式与 DAG 定义：引用缺失、写节点声明不实或缺少编解码器在这里就失败，不等到受理。
+     */
+    private void validateOrchestrationDefinitions() {
+        for (AgentDefinition definition : agents.values()) {
+            if (definition.mode() != OrchestrationMode.CHAINED && definition.mode() != OrchestrationMode.DAG) {
+                continue;
+            }
+            try {
+                requireImplementedMode(definition);
+            } catch (IllegalArgumentException exception) {
+                throw new IllegalStateException("编排定义不合法：" + definition.key() + "，"
+                        + exception.getMessage(), exception);
+            }
         }
     }
 }

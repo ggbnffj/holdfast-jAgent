@@ -16,8 +16,11 @@ import io.github.ggbnffj.holdfast.internal.port.Clock;
 import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
+import io.github.ggbnffj.holdfast.port.ApprovalRecord;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.EntryType;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
@@ -178,7 +181,7 @@ public abstract class AbstractToolLoopContract {
         assertThat(call.payload()).isEqualTo(new EntryPayload.ToolCallRequest("c1", "echo", ARGUMENTS,
                 RiskLevel.READ_ONLY));
         assertThat(result.payload()).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.SUCCEEDED,
-                "echo:你好", false));
+                "echo:你好", false, 0));
         assertThat(entries.get(6).payload()).isEqualTo(new EntryPayload.AssistantMessage(ANSWER, SECOND_USAGE));
         assertThat(fakeTools.calls()).isEqualTo(1);
         assertThat(recording.commits()).hasSize(ONE_CALL_COMMITS);
@@ -365,28 +368,43 @@ public abstract class AbstractToolLoopContract {
     }
 
     @Test
-    void shouldRejectWriteToolsByDefault() {
+    void shouldSuspendAWriteToolUntilApprovedAndThenExecuteItOnce() {
         model.willCallTools(List.of(call("c1", "write", ARGUMENTS)), FIRST_USAGE);
         model.willReply(ANSWER, SECOND_USAGE);
         AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
         RunHandle handle = session.send(Message.of(QUESTION));
 
-        RunOutcome outcome = finished(handle);
+        executor.runAll();
+        assertThat(store.run(handle.runId()).orElseThrow().status()).isEqualTo(RunStatus.WAITING);
+        assertThat(approvals(handle)).singleElement().satisfies(approval -> {
+            assertThat(approval.status()).isEqualTo(ApprovalStatus.PENDING.code());
+            assertThat(approval.callId()).isEqualTo("c1");
+        });
+        assertThat(store.toolCalls(handle.runId())).singleElement().satisfies(ledger ->
+                assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.PENDING));
+        assertThat(fakeTools.calls()).as("等待审批期间不执行工具").isZero();
 
-        assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
-        assertThat(outcome.cause()).isEqualTo(FinishCause.REJECTED);
+        approve(handle, ApprovalStatus.APPROVED);
+        RunOutcome outcome = handle.outcome().toCompletableFuture().join();
+
+        assertThat(outcome.status()).withFailMessage("cause=%s entries=%s ledger=%s approval=%s",
+                outcome.cause(), session.entries(FROM_START).stream().map(Entry::type).toList(),
+                store.toolCalls(handle.runId()), approvals(handle)).isEqualTo(RunStatus.COMPLETED);
+        assertThat(outcome.cause()).isEqualTo(FinishCause.GOAL_REACHED);
         EntryPayload.ToolResult result = toolResult(session, 0);
-        assertThat(result.status()).isEqualTo(ToolStatus.FAILED);
-        assertThat(result.content()).contains("需要人工确认");
-        assertThat(fakeTools.calls()).isZero();
+        assertThat(result.status()).isEqualTo(ToolStatus.SUCCEEDED);
+        assertThat(fakeTools.calls()).isEqualTo(1);
+        assertThat(approvals(handle)).singleElement().satisfies(approval ->
+                assertThat(approval.status()).isEqualTo(ApprovalStatus.APPROVED.code()));
         assertThat(store.toolCalls(handle.runId())).singleElement().satisfies(ledger -> {
             assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.FINISHED);
             assertThat(ledger.riskLevel()).isEqualTo(RiskLevel.WRITE);
             assertThat(ledger.replaySafe()).isFalse();
             assertThat(ledger.idempotencyKey().value()).isEqualTo(handle.runId().value() + ":c1");
-            assertThat(ledger.durationMillis()).isZero();
         });
-        assertThat(recording.commits()).hasSize(ONE_CALL_COMMITS);
+        assertThat(session.entries(FROM_START)).filteredOn(entry ->
+                        entry.type() == EntryType.APPROVAL_REQUESTED || entry.type() == EntryType.APPROVAL_DECIDED)
+                .hasSize(2);
     }
 
     @Test
@@ -419,11 +437,14 @@ public abstract class AbstractToolLoopContract {
         AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
         RunHandle handle = session.send(Message.of(QUESTION));
 
-        RunOutcome outcome = finished(handle);
+        executor.runAll();
+        approve(handle, ApprovalStatus.REJECTED);
+        RunOutcome outcome = handle.outcome().toCompletableFuture().join();
 
         assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(outcome.cause()).isEqualTo(FinishCause.GOAL_REACHED);
-        assertThat(fakeTools.calls()).isEqualTo(1);
+        assertThat(toolResult(session, 0).status()).isEqualTo(ToolStatus.REJECTED);
+        assertThat(fakeTools.calls()).as("拒绝的写工具不执行，后续只读工具照常执行").isEqualTo(1);
     }
 
     @Test
@@ -444,9 +465,9 @@ public abstract class AbstractToolLoopContract {
         assertThat(entries.get(5).payload()).isEqualTo(new EntryPayload.ToolCallRequest("c2", "echo", ARGUMENTS,
                 RiskLevel.READ_ONLY));
         assertThat(entries.get(6).payload()).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.SUCCEEDED,
-                "echo:你好", false));
+                "echo:你好", false, 0));
         assertThat(entries.get(7).payload()).isEqualTo(new EntryPayload.ToolResult("c2", ToolStatus.SUCCEEDED,
-                "echo:你好", false));
+                "echo:你好", false, 1));
         assertThat(fakeTools.calls()).isEqualTo(2);
         assertThat(recording.commits()).hasSize(TWO_CALL_COMMITS);
         assertThat(model.requests().get(1).messages()).containsExactly(
@@ -477,9 +498,9 @@ public abstract class AbstractToolLoopContract {
         assertThat(entries.get(7).payload()).isEqualTo(new EntryPayload.ToolCallRequest("c2", "echo", SECOND_ARGUMENTS,
                 RiskLevel.READ_ONLY));
         assertThat(entries.get(5).payload()).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.SUCCEEDED,
-                "echo:你好", false));
+                "echo:你好", false, 0));
         assertThat(entries.get(8).payload()).isEqualTo(new EntryPayload.ToolResult("c2", ToolStatus.SUCCEEDED,
-                "echo:再见", false));
+                "echo:再见", false, 0));
         assertThat(fakeTools.calls()).isEqualTo(2);
         assertThat(model.requests()).hasSize(3);
         assertThat(model.requests().get(2).messages()).containsExactly(
@@ -614,7 +635,7 @@ public abstract class AbstractToolLoopContract {
         EntrySequences.assertSequence(entries, SESSION_CREATED, RUN_STARTED, MESSAGE_USER, MESSAGE_ASSISTANT,
                 TOOL_CALL, TOOL_RESULT, RUN_FINISHED);
         assertThat(toolResult(session, 0)).isEqualTo(new EntryPayload.ToolResult("c1", ToolStatus.CANCELLED,
-                CANCELLED_CONTENT, false));
+                CANCELLED_CONTENT, false, 0));
         assertThat(fakeTools.calls()).isEqualTo(1);
         assertThat(model.requests()).as("取消后不再调用模型").hasSize(1);
         assertThat(store.run(handle.runId()).orElseThrow().status()).isEqualTo(RunStatus.CANCELLED);
@@ -663,6 +684,27 @@ public abstract class AbstractToolLoopContract {
         return handle.outcome().toCompletableFuture().join();
     }
 
+    private List<ApprovalRecord> approvals(RunHandle handle) {
+        return store().approvals(handle.runId());
+    }
+
+    /**
+     * 裁决当前待确认的审批，再手动巡检一次把挂起运行唤醒。
+     *
+     * @param handle   运行句柄
+     * @param decision 批准或拒绝
+     */
+    private void approve(RunHandle handle, ApprovalStatus decision) {
+        ApprovalRecord approval = approvals(handle).stream()
+                .filter(row -> ApprovalStatus.PENDING.code().equals(row.status()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(kernel.approvals().decide(handle.runId(), approval.callId(), CALLER, decision, "测试决定")
+                .applied()).isTrue();
+        kernel.sweepQueuedRuns();
+        executor.runAll();
+    }
+
     private Kernel kernel(Duration toolTimeout, int resultBytes) {
         return kernel(toolTimeout, resultBytes, ToolPermissionPolicy.allowAll());
     }
@@ -675,6 +717,7 @@ public abstract class AbstractToolLoopContract {
                 .scanInterval(Duration.ZERO)
                 .jsonCodec(new SimpleJsonCodec())
                 .tools(fakeTools)
+                .toolParallelism(1)
                 .toolTimeout(toolTimeout)
                 .toolResultMaxBytes(resultBytes)
                 .toolPermissionPolicy(policy)

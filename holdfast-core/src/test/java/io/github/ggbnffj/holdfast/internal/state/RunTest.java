@@ -105,6 +105,35 @@ class RunTest {
     }
 
     @Test
+    void shouldSuspendAndWakeWithoutCountingAnInterruption() {
+        Run waiting = Run.acquire(recordWithStatus(RunStatus.QUEUED)).suspend();
+
+        assertThat(waiting.record().status()).isEqualTo(RunStatus.WAITING);
+        assertThat(Run.restore(waiting.record()).resume().record().status()).isEqualTo(RunStatus.RUNNING);
+        assertThat(waiting.record().interruptions()).isZero();
+    }
+
+    @Test
+    void shouldSettleAWaitingRunDirectlyOnCancellationOrFailure() {
+        Run waiting = Run.acquire(recordWithStatus(RunStatus.QUEUED)).suspend();
+
+        assertThat(waiting.settleWaiting(FinishCause.CANCELLED, T0).record().status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(waiting.settleWaiting(FinishCause.INPUT_TIMEOUT, T0).record().status()).isEqualTo(RunStatus.FAILED);
+        assertThat(waiting.settleWaiting(FinishCause.INPUT_TIMEOUT, T0).record().finishCause())
+                .isEqualTo(FinishCause.INPUT_TIMEOUT);
+    }
+
+    @Test
+    void shouldRefuseIllegalTransitionsIntoAndOutOfWaiting() {
+        assertThatThrownBy(() -> Run.acquire(recordWithStatus(RunStatus.QUEUED)).settleWaiting(
+                FinishCause.CANCELLED, T0)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> Run.restore(recordWithStatus(RunStatus.WAITING)).suspend())
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> Run.acquire(recordWithStatus(RunStatus.QUEUED)).beginFinishing().resume())
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void shouldRefuseFurtherWorkOnceTheResultIsSettled() {
         Run completed = Run.acquire(recordWithStatus(RunStatus.QUEUED)).beginFinishing()
                 .settle(FinishCause.GOAL_REACHED, T0);

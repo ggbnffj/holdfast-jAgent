@@ -3,6 +3,8 @@ package io.github.ggbnffj.holdfast.internal.state;
 import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.Budget;
 import io.github.ggbnffj.holdfast.BusyPolicy;
+import io.github.ggbnffj.holdfast.ChainedDefinition;
+import io.github.ggbnffj.holdfast.DagDefinition;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
@@ -11,6 +13,8 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -76,6 +80,7 @@ class ConfigSnapshotsTest {
         assertThat(ConfigSnapshots.hash(definition().budget(new Budget(OTHER_MAX_TURNS, MAX_TOOL_CALLS, MAX_TOKENS,
                 WALL_CLOCK)).build())).isNotEqualTo(baseline);
         assertThat(ConfigSnapshots.hash(definition().noProgressTurns(2).build())).isNotEqualTo(baseline);
+        assertThat(ConfigSnapshots.hash(definition().parallelism(1).build())).isNotEqualTo(baseline);
     }
 
     @Test
@@ -92,8 +97,80 @@ class ConfigSnapshotsTest {
         AgentDefinition implicit = definition().build();
 
         assertThat(ConfigSnapshots.hash(react)).isEqualTo(ConfigSnapshots.hash(implicit));
-        assertThat(OrchestrationMode.values()).as("一期只有一种编排模式，模式之间的差别等第二种模式出现再验证")
-                .hasSize(1);
+        assertThat(OrchestrationMode.values()).containsExactly(OrchestrationMode.REACT,
+                OrchestrationMode.CHAINED, OrchestrationMode.DAG);
+    }
+
+    @Test
+    void shouldDigestTheContentOfAChainedDefinition() {
+        AgentDefinition first = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.STAY, false)).build();
+        AgentDefinition same = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.STAY, false)).build();
+        AgentDefinition otherPolicy = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.FAIL, false)).build();
+        AgentDefinition otherSkippable = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.STAY, true)).build();
+        AgentDefinition otherGate = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("换一个判断", ChainedDefinition.InvalidGatePolicy.STAY, false)).build();
+
+        assertThat(ConfigSnapshots.hash(first)).isEqualTo(ConfigSnapshots.hash(same));
+        assertThat(ConfigSnapshots.hash(first)).isNotEqualTo(ConfigSnapshots.hash(otherPolicy));
+        assertThat(ConfigSnapshots.hash(first)).isNotEqualTo(ConfigSnapshots.hash(otherSkippable));
+        assertThat(ConfigSnapshots.hash(first)).isNotEqualTo(ConfigSnapshots.hash(otherGate));
+    }
+
+    @Test
+    void shouldDigestTheContentOfADagDefinition() {
+        AgentDefinition first = definition().mode(OrchestrationMode.DAG).dag(dag("draft", 0)).build();
+        AgentDefinition same = definition().mode(OrchestrationMode.DAG).dag(dag("draft", 0)).build();
+        AgentDefinition otherOutput = definition().mode(OrchestrationMode.DAG).dag(dag("summary", 0)).build();
+        AgentDefinition otherRetries = definition().mode(OrchestrationMode.DAG).dag(dag("draft", 2)).build();
+
+        assertThat(ConfigSnapshots.hash(first)).isEqualTo(ConfigSnapshots.hash(same));
+        assertThat(ConfigSnapshots.hash(first)).isNotEqualTo(ConfigSnapshots.hash(otherOutput));
+        assertThat(ConfigSnapshots.hash(first)).isNotEqualTo(ConfigSnapshots.hash(otherRetries));
+    }
+
+    @Test
+    void shouldTellAChainedDefinitionAndADagDefinitionApart() {
+        AgentDefinition chained = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.STAY, false)).build();
+        AgentDefinition dag = definition().mode(OrchestrationMode.DAG).dag(dag("draft", 0)).build();
+        AgentDefinition react = definition().build();
+
+        assertThat(ConfigSnapshots.hash(chained)).isNotEqualTo(ConfigSnapshots.hash(dag));
+        assertThat(ConfigSnapshots.hash(chained)).isNotEqualTo(ConfigSnapshots.hash(react));
+        assertThat(ConfigSnapshots.hash(dag)).isNotEqualTo(ConfigSnapshots.hash(react));
+    }
+
+    /**
+     * 造一份两阶段的链式定义，门槛指向第二个阶段。
+     *
+     * @param gateInstruction 门槛指令
+     * @param policy          无效输出策略
+     * @param skippable       第二个阶段是否可跳过
+     * @return 链式定义
+     */
+    private static ChainedDefinition chained(String gateInstruction, ChainedDefinition.InvalidGatePolicy policy,
+            boolean skippable) {
+        ChainedDefinition.Gate gate = new ChainedDefinition.Gate(gateInstruction, Set.of("collect"), policy);
+        return new ChainedDefinition(List.of(
+                new ChainedDefinition.Stage("understand", CHANNEL, "理解需求", Set.of(), gate, false),
+                new ChainedDefinition.Stage("collect", CHANNEL, "收集信息", Set.of(TOOL_SEARCH), null, skippable)));
+    }
+
+    /**
+     * 造一份只有一个模型节点的 DAG 定义。
+     *
+     * @param outputKey  节点输出键
+     * @param maxRetries 重试次数
+     * @return DAG 定义
+     */
+    private static DagDefinition dag(String outputKey, int maxRetries) {
+        DagDefinition.Node node = new DagDefinition.Node("draft", DagDefinition.NodeType.MODEL, CHANNEL,
+                Map.of("$goal", "goal"), outputKey, false, null, maxRetries, null);
+        return new DagDefinition(List.of(node), List.of());
     }
 
     @Test
@@ -118,11 +195,74 @@ class ConfigSnapshotsTest {
         assertThat(snapshot.maxWallClock()).isEqualTo(WALL_CLOCK);
         assertThat(snapshot.defaultBusyPolicy()).isEqualTo(BusyPolicy.REJECT.name());
         assertThat(snapshot.noProgressTurns()).isEqualTo(2);
+        assertThat(snapshot.parallelism()).isEqualTo(AgentDefinition.DEFAULT_PARALLELISM);
         assertThat(snapshot.toolSchemaHashes()).containsOnlyKeys(TOOL_SEARCH, TOOL_FETCH);
         assertThat(snapshot.toolSchemaHashes().get(TOOL_SEARCH)).hasSize(HEX_LENGTH).matches("[0-9a-f]+");
         assertThat(snapshot.toolSchemaHashes().get(TOOL_SEARCH))
                 .isNotEqualTo(snapshot.toolSchemaHashes().get(TOOL_FETCH));
+        assertThat(snapshot.chainedPlan()).isEmpty();
+        assertThat(snapshot.dagPlan()).isEmpty();
         assertThat(ConfigSnapshots.definition(snapshot)).isEqualTo(definition);
+    }
+
+    @Test
+    void shouldCarryAChainedDefinitionInTheSnapshot() {
+        AgentDefinition definition = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(chained("判断能否继续", ChainedDefinition.InvalidGatePolicy.STAY, true)).build();
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition,
+                List.of(new ToolSpec(TOOL_SEARCH, "搜索", "{\"type\":\"object\"}")));
+
+        assertThat(snapshot.chainedPlan()).isNotBlank();
+        assertThat(snapshot.dagPlan()).isEmpty();
+
+        AgentDefinition restored = ConfigSnapshots.definition(snapshot);
+
+        assertThat(restored).isEqualTo(definition);
+        assertThat(restored.chained().stages()).extracting(ChainedDefinition.Stage::name)
+                .containsExactly("understand", "collect");
+        assertThat(restored.chained().stages().get(0).gate().onInvalid())
+                .isEqualTo(ChainedDefinition.InvalidGatePolicy.STAY);
+        assertThat(ConfigSnapshots.hash(restored)).isEqualTo(snapshot.hash());
+    }
+
+    @Test
+    void shouldCarryADagDefinitionInTheSnapshot() {
+        DagDefinition.Node model = new DagDefinition.Node("draft", DagDefinition.NodeType.MODEL, CHANNEL,
+                Map.of("$goal", "goal"), "draft", false, Duration.ofSeconds(30), 1,
+                new Budget(2, 3, 400L, Duration.ofSeconds(10)));
+        DagDefinition.Node tool = new DagDefinition.Node("fetch", DagDefinition.NodeType.TOOL, TOOL_SEARCH,
+                Map.of("draft", "draft"), "docs", true, null, 0, null);
+        DagDefinition dag = new DagDefinition(List.of(model, tool), List.of(new DagDefinition.Edge("draft", "fetch")));
+        AgentDefinition definition = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.DAG).dag(dag).build();
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition,
+                List.of(new ToolSpec(TOOL_SEARCH, "搜索", "{\"type\":\"object\"}")));
+
+        assertThat(snapshot.dagPlan()).isNotBlank();
+        assertThat(snapshot.chainedPlan()).isEmpty();
+
+        AgentDefinition restored = ConfigSnapshots.definition(snapshot);
+
+        assertThat(restored).isEqualTo(definition);
+        assertThat(restored.dag().nodes()).extracting(DagDefinition.Node::id).containsExactly("draft", "fetch");
+        assertThat(restored.dag().edges()).containsExactly(new DagDefinition.Edge("draft", "fetch"));
+        assertThat(restored.dag().nodes().get(0).timeout()).isEqualTo(Duration.ofSeconds(30));
+        assertThat(restored.dag().nodes().get(0).budget()).isEqualTo(new Budget(2, 3, 400L, Duration.ofSeconds(10)));
+        assertThat(ConfigSnapshots.hash(restored)).isEqualTo(snapshot.hash());
+    }
+
+    @Test
+    void shouldKeepTheParallelismAcrossTheSnapshotRoundTrip() {
+        AgentDefinition definition = definition().mode(OrchestrationMode.DAG).dag(dag("draft", 0)).parallelism(1)
+                .build();
+        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, List.of());
+
+        assertThat(snapshot.parallelism()).isEqualTo(1);
+
+        AgentDefinition restored = ConfigSnapshots.definition(snapshot);
+
+        assertThat(restored.parallelism()).isEqualTo(1);
+        assertThat(restored).isEqualTo(definition);
+        assertThat(ConfigSnapshots.hash(restored)).isEqualTo(snapshot.hash());
     }
 
     @Test

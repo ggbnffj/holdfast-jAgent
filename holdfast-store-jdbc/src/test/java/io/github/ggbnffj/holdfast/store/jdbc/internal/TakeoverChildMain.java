@@ -67,6 +67,9 @@ public final class TakeoverChildMain {
     /** 模型发起一次写调用的模式。 */
     static final String MODE_WRITE = "write";
 
+    /** 模型发起一次需要审批的写调用的模式。 */
+    static final String MODE_APPROVAL = "approval";
+
     /** 写模式的工具名。 */
     static final String TRANSFER_TOOL = "transfer";
 
@@ -121,6 +124,11 @@ public final class TakeoverChildMain {
             client = KernelFixture.client(store, new WriteThenBlockModel(ready), definition,
                     Duration.ofMillis(leaseMillis), Duration.ZERO, new SimpleJsonCodec(),
                     new ChildWriteTool(marker));
+        } else if (MODE_APPROVAL.equals(mode)) {
+            definition = approvalDefinition();
+            client = KernelFixture.client(store, new WriteThenBlockModel(ready), definition,
+                    Duration.ofMillis(leaseMillis), Duration.ZERO, new SimpleJsonCodec(),
+                    new ChildApprovalTool(marker));
         } else {
             definition = definition();
             client = KernelFixture.client(store, new BlockingModel(ready), definition,
@@ -131,6 +139,21 @@ public final class TakeoverChildMain {
         append(ready, "SESSION=" + session.sessionId().value());
         append(ready, "RUN=" + handle.runId().value());
         Thread.sleep(Long.MAX_VALUE);
+    }
+
+    /**
+     * 审批模式共用的智能体定义：写工具需要人工确认，父进程必须用同一份，配置快照才可能一致。
+     *
+     * @return 带需要审批写工具的智能体定义
+     */
+    static AgentDefinition approvalDefinition() {
+        return AgentDefinition.builder()
+                .key(AGENT_KEY)
+                .systemPrompt("你是助理。")
+                .modelChannel(CHANNEL)
+                .tools(TRANSFER_TOOL)
+                .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
+                .build();
     }
 
     /**
@@ -207,6 +230,36 @@ public final class TakeoverChildMain {
                 throws InterruptedException {
             append(marker, CALLED);
             Thread.sleep(Long.MAX_VALUE);
+            return "transferred:" + amount;
+        }
+    }
+
+    /**
+     * 审批模式的写工具：默认需要人工确认，审批期间不会进入方法体。
+     */
+    static final class ChildApprovalTool {
+
+        /** 标记文件。 */
+        private final Path marker;
+
+        /**
+         * 用标记文件构造。
+         *
+         * @param marker 标记文件
+         */
+        ChildApprovalTool(Path marker) {
+            this.marker = marker;
+        }
+
+        /**
+         * 被真正执行时留下痕迹。
+         *
+         * @param amount 金额
+         * @return 转账结果
+         */
+        @AgentTool(name = TRANSFER_TOOL, description = "转账", riskLevel = RiskLevel.WRITE)
+        public String transfer(@ToolParam(value = "金额", name = "amount") String amount) {
+            append(marker, CALLED);
             return "transferred:" + amount;
         }
     }

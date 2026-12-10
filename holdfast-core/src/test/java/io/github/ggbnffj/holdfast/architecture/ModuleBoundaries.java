@@ -35,11 +35,12 @@ final class ModuleBoundaries {
     static final String LOGGING_FACADE = "org.slf4j:slf4j-api";
     static final String TEST_JAR_CLASSIFIER = "tests";
 
-    /** 除 bom 自身外，由 bom 管理版本的六个制品。 */
+    /** 除 bom 自身外，由 bom 管理版本的七个制品。 */
     static final List<String> CODE_MODULES = List.of(
             "holdfast-core",
             "holdfast-spring-boot-starter",
             "holdfast-store-jdbc",
+            "holdfast-store-redis",
             "holdfast-model-openai",
             "holdfast-web",
             "holdfast-metrics");
@@ -50,7 +51,7 @@ final class ModuleBoundaries {
     private static final String SOURCE_DIRECTORY = "src";
     private static final String MAIN_SOURCES = "src/main/java";
     private static final char DOT = '.';
-    private static final int EXPECTED_MODULE_COUNT = 7;
+    private static final int EXPECTED_MODULE_COUNT = 8;
     private static final Pattern TYPE_NAME = Pattern
             .compile("[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+");
     private static final Pattern PROPERTY_KEY = Pattern
@@ -99,7 +100,7 @@ final class ModuleBoundaries {
         List<String> modules = aggregator.modules();
         expect(violations, modules.size() == EXPECTED_MODULE_COUNT
                 && new HashSet<>(modules).equals(new HashSet<>(RepoLayout.ALL_MODULES)),
-                "根 POM 聚合的模块必须恰好是一期七个制品 " + RepoLayout.ALL_MODULES + "，实际是 " + modules);
+                "根 POM 聚合的模块必须恰好是当前反应堆的八个制品 " + RepoLayout.ALL_MODULES + "，实际是 " + modules);
         Path normalizedRootPom = rootPom.toAbsolutePath().normalize();
         for (String module : RepoLayout.ALL_MODULES) {
             Path modulePom = root.resolve(module).resolve(POM_FILE);
@@ -147,10 +148,10 @@ final class ModuleBoundaries {
             }
         }
         expect(violations, foreign.isEmpty(),
-                "holdfast-bom 只能管理 holdfast 自己的六个制品，否则会把第三方版本强加给宿主，发现：" + foreign);
+                "holdfast-bom 只能管理 holdfast 自己的七个制品，否则会把第三方版本强加给宿主，发现：" + foreign);
         expect(violations, wrongVersion.isEmpty(), "holdfast-bom 管理的版本必须与自身一致，发现：" + wrongVersion);
         expect(violations, managed.equals(new HashSet<>(CODE_MODULES)),
-                "holdfast-bom 必须管理除自身外的六个制品 " + CODE_MODULES + "，实际是 " + managed);
+                "holdfast-bom 必须管理除自身外的七个制品 " + CODE_MODULES + "，实际是 " + managed);
         return violations;
     }
 

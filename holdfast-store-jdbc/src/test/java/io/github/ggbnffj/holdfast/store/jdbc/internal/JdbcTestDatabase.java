@@ -125,7 +125,17 @@ final class JdbcTestDatabase {
     void reset() {
         store();
         execute("DELETE FROM " + prefix + "_entry");
+        execute("DELETE FROM " + prefix + "_run_wait");
+        execute("DELETE FROM " + prefix + "_run_signal");
+        execute("DELETE FROM " + prefix + "_approval");
+        execute("DELETE FROM " + prefix + "_reconciliation");
+        execute("DELETE FROM " + prefix + "_run_attempt");
         execute("DELETE FROM " + prefix + "_run");
+        execute("DELETE FROM " + prefix + "_task");
+        execute("DELETE FROM " + prefix + "_quota_usage");
+        execute("DELETE FROM " + prefix + "_quota_lease");
+        execute("DELETE FROM " + prefix + "_telemetry");
+        execute("DELETE FROM " + prefix + "_blob");
         execute("DELETE FROM " + prefix + "_session");
         execute("DELETE FROM " + prefix + "_config_version");
     }
@@ -138,6 +148,16 @@ final class JdbcTestDatabase {
     void drop(String tablePrefix) {
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_run_input");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_tool_call");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_run_wait");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_run_signal");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_approval");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_reconciliation");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_run_attempt");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_task");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_quota_usage");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_quota_lease");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_telemetry");
+        execute("DROP TABLE IF EXISTS " + tablePrefix + "_blob");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_entry");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_run");
         execute("DROP TABLE IF EXISTS " + tablePrefix + "_config_version");

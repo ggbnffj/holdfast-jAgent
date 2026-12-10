@@ -29,11 +29,10 @@ import java.util.Optional;
  * @author liushuo
  * @date 2026/12/05
  */
-public final class FenceRejectingStore implements ExecutionStore {
+public final class FenceRejectingStore extends AbstractForwardingExecutionStore {
 
     private static final int NEVER = 0;
 
-    private final ExecutionStore delegate;
     private int rejectedCommit = NEVER;
     private int commits;
 
@@ -43,7 +42,7 @@ public final class FenceRejectingStore implements ExecutionStore {
      * @param delegate 被包装的存储
      */
     public FenceRejectingStore(ExecutionStore delegate) {
-        this.delegate = delegate;
+        super(delegate);
     }
 
     /**

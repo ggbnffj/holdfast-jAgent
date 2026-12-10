@@ -14,9 +14,10 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 它采用端口与适配器结构：一个纯 Java 内核，每类外部依赖单独成一个适配器制品。宿主引入 BOM、写配置、
 在业务方法上加工具注解、注入 `AgentClient`，三步即可使用；不需要自己拼装内核部件。
 
-- 当前版本：`0.1.0-SNAPSHOT`，一期「可恢复的最小闭环」已完成。
+- 当前版本：`0.1.0-SNAPSHOT`，一期「可恢复的最小闭环」与二期「编排层与生产闭环」已完成，二期 30 张票全部交付。
 - 整体设计见 [`agent-runtime/design.md`](agent-runtime/design.md)，术语见 [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md)。
-- 接入步骤与三条出口标准的复跑命令见 [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md)。
+- 接入步骤、一期三条与二期四条出口标准的复跑命令见 [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md)；
+  二期四条出口标准、证据与已知限制见 [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md)。
 
 ## 目录
 
@@ -32,7 +33,7 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - [文档](#文档)
 - [贡献](#贡献)
 - [开发规范](#开发规范)
-- [一期范围与边界](#一期范围与边界)
+- [范围与边界](#范围与边界)
 - [许可证](#许可证)
 
 ## 特性
@@ -44,6 +45,16 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - **可观测**：运行事件流与 SSE；遥测只记元数据；Micrometer 指标；断线续传。
 - **可测试**：脚本化假模型、可编排假工具与虚拟时钟；端口契约在内存、MySQL 与 PostgreSQL 上跑同一套；
   故障注入、随机交错与真实网关端到端测试。
+- **写路径安全**：运行可进入 `WAITING`，写与敏感工具经人工确认后只执行一次；拒绝、超时、重复审批、取消与接管都不会重复副作用；
+  结果未知的写调用可人工对账，并由后继运行收口。
+- **失败可回放**：运行尝试与工具结果可录制；支持全量、半量、只读实跑三种回放，一键回放入口、报告与候选配置对比（SDK）；
+  回放使用隔离临时会话，写工具永不真实执行。
+- **可编排**：Chained 阶段状态机与结构化门槛；DAG 薄调度层、只读分支并行、写节点串行与审批、节点检查点；
+  已完成阶段或节点在恢复后不重复执行。
+- **可路由与扩展**：`RequestRouter` 场景路由、`ConfigVersion` 与 A/B 稳定哈希；技能按宿主置备渐进披露、按需加载与 LRU 卸载；
+  ReAct 回合内只读工具同批并行。
+- **可运营**：配额按作用域预占、结算与释放（存储故障默认拒绝）；Redis 只做跨实例 SSE 唤醒；
+  链路追踪、可选遥测 sink 与大对象转存。
 - **可嵌入**：Spring Boot 3.2+ starter、BOM 与公开面清单；内置端点默认关闭，基础路径可配，调用者解析可替换。
 
 ## 工程化稳定
@@ -53,11 +64,11 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 
 - **上下文与状态**：条目是事实，模型输入只是投影。实际发生的事都追加成条目，只追加、不修改，顺序号连续，能当续传游标。每个回合，装配器从最近摘要的保留边界起，把条目投影成模型输入：系统指令和人设放系统提示词，业务快照、摘要、近期条目放对话消息，工具调用与结果按调用标识配对，绝不拆开。快满了就压缩，切点只落在用户或助手消息上，生成摘要条目，原文不删。接管时，新持有者不读旧进程的聊天记录，而是读条目、台账和配置快照，把半截回答补成中止条目，再决定哪些工具调用可以重来。生成中文本、配置快照、运行尝试记录各管一件事，谁也不替代条目。
 
-- **高并发**：靠三道闸把“等多久”和“占多少”分开。受理层先做幂等、再看繁忙策略和每会话 8 个的排队上限，收不下就直接回 429 或 409。收下的运行写进数据库排队，实例层只有一个 500 许可的信号量，取不到许可就老实待在库里，由上一个运行结束时接力、或者每秒巡检兜底。外部依赖再各有一道闸：模型渠道有并发上限和 64 个位置的有界等待，工具 30 秒超时，遥测和 SSE 都是有界队列，满了丢增量、保留持久事件。所以过载时系统会明确变慢或明确拒绝，而不是无限堆线程和内存。、
+- **高并发**：靠三道闸把“等多久”和“占多少”分开。受理层先做幂等、再看繁忙策略和每会话 8 个的排队上限，收不下就直接回 429 或 409。收下的运行写进数据库排队，实例层只有一个 500 许可的信号量，取不到许可就老实待在库里，由上一个运行结束时接力、或者每秒巡检兜底。外部依赖再各有一道闸：模型渠道有并发上限和 64 个位置的有界等待，工具 30 秒超时，遥测和 SSE 都是有界队列，满了丢增量、保留持久事件。所以过载时系统会明确变慢或明确拒绝，而不是无限堆线程和内存。
 
 - **生产稳定性**：holdfast 把证据分成几层：事件流告诉我客户端当时看到了什么，条目告诉我会话事实是什么，台账告诉我写调用有没有副作用风险，运行尝试记录和配置快照告诉我那一次模型调用为什么失败、当时是哪一版配置。要复现，就用回放：全量回放验证内核逻辑有没有变，半回放验证换模型或改提示词，只读实跑验证端到端效果，写工具在回放里永远不执行。修完之后，靠场景表、不变量表、故障注入、随机交错和基准门禁证明没有退化。遥测只记低基数元数据，不进模型输入；工程问题用证据链修，模型回答好不好进入评测和训练，不混在一起。
 
-- **复杂编排**：
+- **复杂编排**：ReAct、Chained、DAG 三种模式都已可执行。Chained 用阶段状态机固定阶段顺序，阶段门槛用结构化 JSON 决定停留、前进、跳过或退出；DAG 用依赖图调度 `TOOL`、`MODEL`、`RULE` 节点，只读分支并行、写节点串行且等待审批。阶段与节点进度都写条目，检查点可从条目重建；取消、接管、挂起恢复和写节点最多一次由同一套治理原语保证。请求级执行计划在受理时编译、钉住并持久化。
 
 
 ## 架构
@@ -66,8 +77,8 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 flowchart LR
     HOST["宿主业务<br/>目标 · 工具 · 权限 · 验收"] --> FACADE["门面<br/>AgentClient / AgentSession / RunHandle"]
     FACADE --> KERNEL["内核<br/>编排 · 上下文 · 状态 · 治理"]
-    KERNEL --> PORTS["端口<br/>模型 · 执行存储 · 遥测 · 密钥 · JSON"]
-    PORTS --> ADAPTERS["适配器<br/>OpenAI 兼容 · JDBC · Micrometer · Jackson"]
+    KERNEL --> PORTS["端口<br/>模型 · 执行存储 · 事件广播 · 遥测 · 密钥 · JSON"]
+    PORTS --> ADAPTERS["适配器<br/>OpenAI 兼容 · JDBC · Redis · Micrometer · Jackson"]
     STARTER["spring-boot-starter<br/>自动装配"] --> KERNEL
     HOST --> STARTER
 ```
@@ -81,13 +92,15 @@ core 不依赖任何适配器。
 | --- | --- | --- |
 | `holdfast-core` | 运行循环、编排、上下文装配、条目与状态、执行治理、全部端口接口、内存适配器 | 依赖 JDK 与日志门面以外的任何库；出现 Spring、JSON 库、JDBC、HTTP 客户端等具体技术 |
 | `holdfast-spring-boot-starter` | 自动装配、配置绑定、工具 Bean 扫描、生命周期、执行器装配、JSON 端口适配 | 执行逻辑与治理规则 |
-| `holdfast-store-jdbc` | 执行存储的 JDBC 适配：会话、运行、条目、收件箱、台账、配置快照与执行权 | 把过闸与同一次提交里的写入拆进两个事务；依赖数据库的 JSON 类型 |
+| `holdfast-store-jdbc` | 执行存储的 JDBC 适配：会话、运行、条目、收件箱、台账、配置快照与执行权；同时提供配额存储、大对象存储与遥测 sink 的 JDBC 实现 | 把过闸与同一次提交里的写入拆进两个事务；依赖数据库的 JSON 类型 |
+| `holdfast-store-redis` | 事件广播的 Redis 适配：只广播会话标识与顺序号，订阅方唤醒本实例的 SSE 连接 | 保存条目或消息；把 Redis 当事实源；引用内核内部类型 |
 | `holdfast-model-openai` | OpenAI 兼容协议的流式适配，含渠道限流、重试与端点切换 | 引入第三方 HTTP 或 JSON 库；把供应商错误原样透传而不归入错误类别 |
 | `holdfast-web` | 内置 REST 与 SSE 端点，默认关闭；只做 Servlet 栈 | 执行逻辑；跳过门面另开一条进入内核的路径 |
 | `holdfast-metrics` | 把遥测接到 Micrometer | 记录条目正文等非元数据 |
 | `holdfast-bom` | 统一版本号 | 任何代码 |
 
 没有引入存储适配器时内核拒绝启动，并说明该引哪个依赖、配哪一项。内存适配器只在测试类路径上使用。
+`holdfast-store-redis` 只实现事件广播端口，数据库仍是唯一事实源；不引它时 SSE 退回轮询兜底。
 
 ### 内核内部
 
@@ -96,7 +109,7 @@ core 内部按包分层，依赖只能自上而下：
 ```
 门面（AgentClient、AgentSession、RunHandle）
    └── runtime（运行句柄、事件发布、线程与生命周期）
-         └── orchestration（编排策略：一期为 ReAct）
+         └── orchestration（编排策略：ReAct、Chained、DAG）
                 ├── context（分区装配、预算、压缩）
                 └── governance（取消协议、执行权、检查点、审批门）
                        └── state（条目、运行状态、进度重建）
@@ -112,7 +125,7 @@ core 内部按包分层，依赖只能自上而下：
 - 公开面是一张清单：门面接口、扩展点接口、配置属性、端点路径、条目类型。清单之外的类一律放进内部包，用边界测试守住。
 - 清单在 `holdfast-core/src/test/resources/holdfast/public-surface.txt`；门面三个接口是 `AgentClient`、`AgentSession`、`RunHandle`。
 - 宿主只依赖门面，不接触内部部件；替换行为靠实现扩展点，不靠拼装内核部件。
-- 所有外部依赖经端口注入：模型、执行存储、时钟、遥测、密钥、JSON；事件分发一期在进程内，不单独公开端口。
+- 所有外部依赖经端口注入：模型、执行存储、时钟、遥测、密钥、JSON；事件分发在进程内，跨实例唤醒可选 `EventBroadcast` 端口（Redis 适配器）。
 - 每个端口至少有两个适配器，其中一个是内存或假实现，所以内核行为可以不连外部系统做单测。
 - 执行权没有独立端口。过闸必须和条目写入在同一个事务里，所以执行权随执行存储一起实现。
 - 调用者身份随运行显式携带，不从线程上下文取；权限由宿主经权限策略扩展点裁定。
@@ -123,7 +136,7 @@ core 内部按包分层，依赖只能自上而下：
 
 - JDK 17 或 21，Maven 3.9+。
 - MySQL 8（承诺支持）或 PostgreSQL（实验性）；内置端点只做 Servlet 栈。
-- 可选：Nacos 2.x（MUSE 样板使用）、Micrometer 后端、Spring Cloud Gateway。
+- 可选：Nacos 2.x（MUSE 样板使用）、Redis 2.x（跨实例 SSE 唤醒）、Micrometer 后端、Spring Cloud Gateway。
 
 ### 依赖
 
@@ -166,6 +179,11 @@ mvn -DskipTests install
         <groupId>io.github.ggbnffj</groupId>
         <artifactId>holdfast-web</artifactId>
     </dependency>
+    <!-- 可选：Redis 跨实例 SSE 唤醒 -->
+    <dependency>
+        <groupId>io.github.ggbnffj</groupId>
+        <artifactId>holdfast-store-redis</artifactId>
+    </dependency>
 </dependencies>
 ```
 
@@ -207,12 +225,12 @@ holdfast:
         max-wall-clock: 5m
 ```
 
-密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供。一期全部配置键见公开面清单，默认值与绑定行为由 starter 的配置测试守住。
+密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供。全部配置键（一期与二期）见公开面清单，默认值与绑定行为由 starter 的配置测试守住。
 
 ### 定义工具
 
 在业务方法上加 `@AgentTool`，参数用 `@ToolParam` 描述。只读工具默认免确认、可重放；写工具默认需要人工确认，
-一期没有确认机制，需要显式声明免确认才会执行。
+运行会进入 `WAITING`，审批通过后只执行一次；显式声明免确认的写工具按台账规则直接执行。
 
 ```java
 @Component
@@ -260,7 +278,7 @@ RunHandle handle = client.start(RunSpec.builder()
 | 前缀 | 作用 |
 | --- | --- |
 | `holdfast.models` | 模型渠道：协议、地址、密钥、模型名、上下文窗口、并发与端点 |
-| `holdfast.agents` | 智能体：提示词、模型、工具白名单、编排、预算、繁忙策略 |
+| `holdfast.agents` | 智能体：提示词、模型、工具白名单、编排（ReAct/Chained/DAG）、预算、繁忙策略 |
 | `holdfast.executor.*` | 线程模式与每实例并发运行上限 |
 | `holdfast.session.*` | 每会话排队上限与默认繁忙策略 |
 | `holdfast.lease.*` | 执行权租约与续租周期 |
@@ -268,7 +286,16 @@ RunHandle handle = client.start(RunSpec.builder()
 | `holdfast.cancel.*` | 取消后等待在途工具退出的宽限时间 |
 | `holdfast.progress.*` | 生成中文本的落库间隔 |
 | `holdfast.model.*` | 模型首字、空闲与总超时 |
-| `holdfast.tools.*` | 工具超时与结果落库上限 |
+| `holdfast.tools.*` | 工具超时、结果落库上限与并行只读工具上限（默认 4） |
+| `holdfast.approval.*` | 审批超时（默认 5 分钟）与超时后的默认策略（默认拒绝并继续） |
+| `holdfast.replay.*` | 回放材料保留期（默认 30 天） |
+| `holdfast.dag.*` | DAG 只读节点并行度（默认 4） |
+| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期与 fail-open；默认关闭，存储故障默认拒绝；受理写库后、调度前预占 |
+| `holdfast.redis.*` | Redis 唤醒地址、密钥、超时、重连与频道；默认关闭，频道默认 `holdfast:entries` |
+| `holdfast.tracing.*` | 链路追踪开关，默认开启 |
+| `holdfast.sink.*` | 遥测 sink 开关与保留期；默认关闭，保留 7 天 |
+| `holdfast.blob.*` | 大对象转存开关与阈值；默认启用，阈值缺省沿用工具结果内联上限 |
+| `holdfast.skills.*` | 技能来源（`classpath:`/`file:`/裸路径）、必载、白名单与只允许显式加载 |
 | `holdfast.store.*` | 连接池大小与表结构自动升级 |
 | `holdfast.events.*` | SSE 轮询兜底间隔 |
 | `holdfast.web.*` | 内置端点开关与基础路径 |
@@ -280,7 +307,7 @@ RunHandle handle = client.start(RunSpec.builder()
 
 ## 内置端点
 
-默认关闭；`holdfast.web.enabled=true` 后按 `holdfast.web.base-path`（默认 `/agent`）注册：
+默认关闭；`holdfast.web.enabled=true` 后按 `holdfast.web.base-path`（默认 `/agent`）注册。共 15 条：一期 8 条，二期新增输入、审批、对账与回放 7 条。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
@@ -292,8 +319,17 @@ RunHandle handle = client.start(RunSpec.builder()
 | `GET` | `/agent/runs/{runId}` | 查看运行 |
 | `POST` | `/agent/runs/{runId}/cancel` | 取消运行 |
 | `GET` | `/agent/runs/{runId}/events` | SSE 事件流，支持 `Last-Event-ID` 续传 |
+| `POST` | `/agent/runs/{runId}/input` | 向挂起的运行投递输入 |
+| `GET` | `/agent/approvals` | 按 `scopeRef` 分页查询待确认审批 |
+| `POST` | `/agent/approvals/decide` | 裁决审批 |
+| `GET` | `/agent/reconciliations` | 按 `scopeRef` 分页查询待对账调用 |
+| `POST` | `/agent/runs/{runId}/reconcile` | 对账并生成后继运行 |
+| `POST` | `/agent/runs/{runId}/replay` | 一键回放 |
+| `GET` | `/agent/runs/{runId}/replay-report` | 下载回放报告 |
 
 调用者由 `CallerResolver` 扩展点解析；默认取 Servlet 请求主体，宿主可替换为 Sa-Token 等登录态。
+管理类列表（审批、对账）必须带 `scopeRef`，审批人权限由审批策略或宿主安全框架裁定；宿主也可以像 MUSE 样板那样
+在自己的审批入口校验登录态与角色，再委托 `OperationsClient`。候选配置对比不占 HTTP 路径，走 `OperationsClient.compareRuns`（SDK）。
 网关前置时让 SSE 路由关闭缓冲，网关超时大于内核模型超时，并按 `StripPrefix=1` 剥离一级路径。
 
 ## 构建与测试
@@ -327,22 +363,29 @@ mvn -B -f samples/muse-host/pom.xml verify \
 
 | 层 | 内容 |
 | --- | --- |
-| 内核单测 | ReAct 循环、装配、预算、压缩、工具治理；脚本化假模型、假工具与虚拟时钟 |
-| 适配器契约 | 同一套存储契约跑在内存、MySQL 与 PostgreSQL 上；模型、JSON 与遥测适配器 |
+| 内核单测 | ReAct、Chained 与 DAG 编排、装配、预算、压缩、工具治理、审批、回放、路由、技能与配额；脚本化假模型、假工具与虚拟时钟 |
+| 适配器契约 | 同一套存储契约跑在内存、MySQL 与 PostgreSQL 上；模型、JSON、Redis 广播与遥测适配器 |
 | 故障注入 | 提交前/后断连、广播丢失、时钟跳变、连接池耗尽、旧持有者晚到、双实例抢占、杀进程 |
 | 随机交错 | 随机受理、取消、时延与故障；断言条目等于提交重放、序号连续、工具调用成对、单持有者 |
 | 端到端 | 真实 Web 层与真实 Spring Cloud Gateway；SSE 逐段到达、断线续传、身份透传 |
+| 二期回归 | 审批、回放、Chained/DAG、路由、技能、配额与 Redis 唤醒；回归慢套件 11 个用例 |
 | 基准 | 内核开销、500 并发容量、存储提交耗时；只拦数量级退化，结果归档为 JSON |
 
-截至一期出口验收：常规套件 684 个测试、慢测试 3 个、MUSE 样板 5 个，双 JDK 与双数据库全部通过。
-基准结果写入 `holdfast-core/target/benchmark-*.json`。
+当前最终验证：JDK 21 双库与 JDK 17 全量均 `BUILD SUCCESS`；core 670、store-jdbc 267、model-openai 47、
+metrics 6、starter 39、store-redis 10、web 70，全部 0 失败；core 慢测试 13、store-jdbc 接管慢测试 4；
+MUSE 样板 14 个用例。日志在 `.scratch/final-review-verify-jdk21.log`、`final-review-verify-jdk17.log`、
+`final-review-slow-jdk21.log`、`final-review-muse.log`。
+慢测试与二期回归套件用 `-Pslow` 单独运行。基准结果写入 `holdfast-core/target/benchmark-*.json`。
 
 ## 示例
 
 [`samples/muse-host`](samples/muse-host) 是一个独立的 Maven 工程，复刻试行宿主 MUSE 的技术栈：
 Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Token 与 Spring Cloud Gateway。
-它经本地仓库依赖 holdfast，验证外部配置、表前缀、受理提交时机、调用者解析与经网关的流式输出，
-并汇总接入阻力到 [`接入记录.md`](samples/muse-host/接入记录.md)。样板只用于测试，不进入发布制品。
+它经本地仓库依赖 holdfast，验证外部配置、表前缀、受理提交时机、调用者解析与经网关的流式输出。
+样板当前有 14 个集成用例，覆盖 Nacos 配置、Druid/MyBatis-Plus 表前缀、宿主事务隔离、网关 SSE 不缓冲、
+内核先于网关超时、读 → 审批 → 写一次 → 审计 → 回放、DAG 写节点审批与恢复不重跑、宿主审批入口
+`/approval/decide`（匿名 401、无审批角色 403）、拒绝与超时、等待审批时取消、失败回放，以及 `tenant-b` 负向用例。
+接入阻力汇总在 [`接入记录.md`](samples/muse-host/接入记录.md)。样板只用于测试，不进入发布制品。
 
 ## 兼容性
 
@@ -351,7 +394,8 @@ Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Tok
 | JDK | 17 与 21；虚拟线程模式只在 21 上可用，且必须显式开启 |
 | Spring Boot | 3.2.5 到当前最新 3.x；Spring Boot 4 不在承诺范围内 |
 | 存储 | MySQL 8 承诺支持；PostgreSQL 按实验性跑同一套契约测试 |
-| Web | 一期只做 Servlet 栈；网关按独立服务部署 |
+| 事件广播 | Redis 可选，只做跨实例 SSE 唤醒；不引适配器时退回轮询兜底 |
+| Web | 内置端点只做 Servlet 栈；网关按独立服务部署 |
 | API 稳定性 | 0.x 不承诺兼容；1.0 起语义化版本，废弃的公开接口至少保留两个次版本 |
 
 ## 项目结构
@@ -360,7 +404,8 @@ Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Tok
 holdfast-bom/                 版本清单
 holdfast-core/                门面、运行循环、上下文、状态、治理与端口
 holdfast-spring-boot-starter/ 自动装配与配置绑定
-holdfast-store-jdbc/          JDBC 执行存储与建表脚本
+holdfast-store-jdbc/          JDBC 执行存储、配额/大对象/sink 适配与建表脚本
+holdfast-store-redis/         Redis 事件广播（只做 SSE 唤醒）
 holdfast-model-openai/        OpenAI 兼容模型适配
 holdfast-web/                 REST 与 SSE 端点
 holdfast-metrics/             Micrometer 指标适配
@@ -377,10 +422,12 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
 | [`agent-runtime/spec.md`](agent-runtime/spec.md) | 一期范围、用户故事与票面 |
 | [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md) | 领域术语 |
 | [`agent-runtime/adr/`](agent-runtime/adr) | 15 篇决策记录 |
-| [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md) | 三步接入、公开面与三条出口标准的复跑步骤 |
-| [`agent-runtime/scenario-coverage.md`](agent-runtime/scenario-coverage.md) | 25 个回归场景与测试的对应关系 |
-| [`agent-runtime/invariant-coverage.md`](agent-runtime/invariant-coverage.md) | 十条不变量与错误影响范围三条规则 |
+| [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md) | 三步接入、公开面、路由与技能配置及出口标准的复跑步骤 |
+| [`agent-runtime/scenario-coverage.md`](agent-runtime/scenario-coverage.md) | 一期 25 个回归场景、二期审批与回归场景到测试的映射 |
+| [`agent-runtime/invariant-coverage.md`](agent-runtime/invariant-coverage.md) | 一期十条不变量、二期新增不变量与错误影响范围三条规则 |
 | [`agent-runtime/phase-1-delivery-summary.md`](agent-runtime/phase-1-delivery-summary.md) | 一期交付总结 |
+| [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md) | 二期四条出口标准、可重复命令与已知限制 |
+| [`agent-runtime/phase-2-delivery-summary.md`](agent-runtime/phase-2-delivery-summary.md) | 二期交付总结 |
 | [`samples/muse-host/接入记录.md`](samples/muse-host/接入记录.md) | MUSE 技术栈的接入阻力与处理 |
 
 ## 贡献
@@ -421,16 +468,35 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
 - Java 代码必须符合阿里巴巴 Java 开发手册（嵩山版）强制条款：命名、常量、集合容量、事务与并发规约等。
 - 借鉴外部参考工程时只吸收结构与模式；产物中不得出现参考工程的路径、包名、标识、作者署名与原文表述。
 
-## 一期范围与边界
+## 范围与边界
+
+### 一期（已交付）
 
 一期只做 ReAct 与「可恢复的最小闭环」，刻意把取消、执行权、工具配对收口与接管做对。
 
 - 已交付：条目落库、执行权与过闸、取消协议与收尾、自动接管与重试上限、工具台账与放行、受理幂等与四种繁忙策略、
   渠道限流与端点切换、阻塞与溢出两档压缩、内置 REST/SSE、遥测与指标、Spring Boot starter 与 MUSE 样板。
-- 不在范围：人工确认与挂起、Chained、DAG、技能、Redis 事件总线、回放与回归、配额与令牌限速、并行工具与提前派发。
-- 写工具默认在派发时拒绝；显式声明免确认的写工具按台账规则执行。
+- 一期范围外、已于二期补上：人工确认与挂起、Chained、DAG、技能、Redis 事件总线、回放与回归、配额与令牌限速、
+  并行只读工具；「提前派发」仍不在当前范围。
+- 一期写工具默认在派发时拒绝；二期改为进入审批等待，批准后只执行一次。显式声明免确认的写工具按台账规则执行。
 - 基准是门禁而不是生产容量规划：存储基准跑内存适配器，容量与开销用假模型，只拦数量级退化。
 - 真实 MUSE 宿主的接入由宿主团队按接入说明实施；`samples/muse-host` 只是可重复的参照实现。
+
+### 二期（已交付）
+
+二期已完成，30 张票全部交付：把「写操作安全发生、失败可回放、复杂任务可编排、多租户可运营」做成闭环，
+分 M1 可上线闭环与 M2 编排层。
+
+- M1：运行挂起（`WAITING`）、人工确认、对账与后继运行、Task 门面与 `TaskView`、运行尝试记录、
+  全量/半量/只读实跑回放、一键回放入口与候选配置对比、回归套件、MUSE 真实写场景。
+- M2：Chained（阶段状态机、结构化门槛、检查点与恢复）、DAG（薄调度层、只读分支并行、写节点串行与审批、
+  节点检查点）、请求策略与 A/B、技能（宿主置备、按需加载、独立分区、哈希进快照）、并行只读工具。
+- 运维：配额与限速、Redis 事件广播（只唤醒 SSE）、链路追踪与可选遥测 sink、大对象端口、密钥池 P2 骨架。
+- 写工具经人工确认后只执行一次；回放使用隔离临时会话，写工具永不真实执行；已完成阶段/节点在恢复后不重复执行。
+- 出口验收与可重复命令见 `agent-runtime/phase-2-exit-acceptance.md`；交付总结见
+  `agent-runtime/phase-2-delivery-summary.md`；术语见 `agent-runtime/CONTEXT.md`。
+- 二期明确不做（仍是当前边界）：Dynamic Workflow、ReAct 内通用并行与 Eager 预取、Sandbox、A2A、长期记忆、
+  代码节点、跨会话 Task、内核内置租户模型或审批 UI、多模型协议、多模态与 WebFlux 端点。
 
 ## 许可证
 

@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.metrics;
 
 import io.github.ggbnffj.holdfast.TelemetryEvent;
 import io.github.ggbnffj.holdfast.TelemetryListener;
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -18,7 +19,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * 职责说明：
  * 运行数用计数器维护成三个瞬时值；排队等待、首字、完整响应、取消清理、模型尝试、工具调用、存储提交与渠道等待
- * 各自成直方图或计时器；续租失败、接管、重试超限、遗留调用、丢弃事件与流式宽容成计数。
+ * 各自成直方图或计时器；待对账数、裁决结果与后继运行数成瞬时值或计数；续租失败、接管、重试超限、遗留调用、
+ * 丢弃事件与流式宽容成计数。
  *
  * 约束说明：
  * 指标属性只用状态、结束原因、渠道、工具名、宽容种类等低基数维度；运行标识、调用标识、配置快照哈希、
@@ -53,6 +55,9 @@ public final class MicrometerTelemetry implements TelemetryListener {
     /** 收尾中运行数。 */
     private final AtomicInteger finishingRuns = new AtomicInteger();
 
+    /** 本实例观察到的待对账运行数，处理裁决后回落。 */
+    private final AtomicInteger pendingReconciliations = new AtomicInteger();
+
     /** 每个渠道的在途模型调用数。 */
     private final Map<String, AtomicInteger> activeCalls = new ConcurrentHashMap<>();
 
@@ -69,6 +74,8 @@ public final class MicrometerTelemetry implements TelemetryListener {
         Gauge.builder("holdfast.runs.active", activeRuns, AtomicInteger::get).register(registry);
         Gauge.builder("holdfast.runs.queued", queuedRuns, AtomicInteger::get).register(registry);
         Gauge.builder("holdfast.runs.finishing", finishingRuns, AtomicInteger::get).register(registry);
+        Gauge.builder("holdfast.reconciliations.pending", pendingReconciliations, AtomicInteger::get)
+                .register(registry);
     }
 
     /**
@@ -81,6 +88,13 @@ public final class MicrometerTelemetry implements TelemetryListener {
         Objects.requireNonNull(event, "遥测事件不能为空");
         if (event instanceof TelemetryEvent.RunQueued) {
             queuedRuns.incrementAndGet();
+        } else if (event instanceof TelemetryEvent.RunSuspended suspended) {
+            registry.counter("holdfast.runs.suspended", "reason", waitReason(suspended.reason())).increment();
+        } else if (event instanceof TelemetryEvent.RunResumed resumed) {
+            timer("holdfast.run.wait.duration", "cause", resumed.cause())
+                    .record(Duration.ofMillis(resumed.waitMillis()));
+        } else if (event instanceof TelemetryEvent.RunWaitTimedOut) {
+            registry.counter("holdfast.runs.wait.timeouts").increment();
         } else if (event instanceof TelemetryEvent.RunStarted started) {
             decrement(queuedRuns);
             activeRuns.incrementAndGet();
@@ -90,14 +104,24 @@ public final class MicrometerTelemetry implements TelemetryListener {
             finishingRuns.incrementAndGet();
         } else if (event instanceof TelemetryEvent.RunFinished finished) {
             finishRun();
+            if (finished.cause() == FinishCause.RECONCILIATION_REQUIRED) {
+                pendingReconciliations.incrementAndGet();
+                registry.counter("holdfast.reconciliations.required").increment();
+            }
             registry.counter("holdfast.runs.finished", "status", finished.status().name(),
                     "cause", finished.cause().name()).increment();
             timer("holdfast.run.response", "status", finished.status().name(),
                     "cause", finished.cause().name()).record(Duration.ofMillis(finished.responseMillis()));
+        } else if (event instanceof TelemetryEvent.ReconciliationDecided decided) {
+            decrement(pendingReconciliations);
+            registry.counter("holdfast.reconciliations.decided", "decision", decided.decision()).increment();
+            registry.counter("holdfast.reconciliations.successors", "decision", decided.decision()).increment();
         } else if (event instanceof TelemetryEvent.CleanupCompleted completed) {
             timer("holdfast.run.cancel.cleanup").record(Duration.ofMillis(completed.cleanupMillis()));
         } else if (event instanceof TelemetryEvent.ModelAttempt attempt) {
             modelAttempt(attempt);
+        } else if (event instanceof TelemetryEvent.RunAttemptTruncated) {
+            registry.counter("holdfast.model.attempts.truncated").increment();
         } else if (event instanceof TelemetryEvent.ModelCallStarted started) {
             activeCalls(started.channel()).set(started.activeCalls());
         } else if (event instanceof TelemetryEvent.ModelCallFinished finished) {
@@ -148,6 +172,8 @@ public final class MicrometerTelemetry implements TelemetryListener {
                     .increment();
         } else if (event instanceof TelemetryEvent.CircuitOpened circuit) {
             registry.counter("holdfast.model.circuit.opened", "channel", circuit.channel()).increment();
+        } else if (event instanceof TelemetryEvent.QuotaRejected rejected) {
+            registry.counter("holdfast.quota.rejected", "reason", rejected.reason()).increment();
         }
     }
 
@@ -232,6 +258,19 @@ public final class MicrometerTelemetry implements TelemetryListener {
      */
     private static int decrement(AtomicInteger counter) {
         return counter.getAndUpdate(current -> current > 0 ? current - 1 : 0);
+    }
+
+    /**
+     * 把等待原因收敛成低基数取值。
+     *
+     * @param reason 原始等待原因
+     * @return APPROVAL、USER_INPUT、EXTERNAL_EVENT 或 other
+     */
+    private static String waitReason(String reason) {
+        if ("APPROVAL".equals(reason) || "USER_INPUT".equals(reason) || "EXTERNAL_EVENT".equals(reason)) {
+            return reason;
+        }
+        return OTHER;
     }
 
     /**

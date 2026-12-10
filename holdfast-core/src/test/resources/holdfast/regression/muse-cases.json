@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "muse-write-approval-rejected",
+      "source": "脱敏自 MUSE 试行环境 2026-12-07 的读、审批、写尝试：审批人拒绝了笔记写入。",
+      "input": "把这条笔记写入 MUSE：订单 1024 已核对",
+      "tools": ["echo", "write"],
+      "steps": [
+        {
+          "type": "tool_calls",
+          "calls": [
+            {"callId": "r1", "toolName": "echo", "arguments": "{\"text\":\"订单 1024 已核对\"}"}
+          ],
+          "inputTokens": 5,
+          "outputTokens": 2
+        },
+        {
+          "type": "tool_calls",
+          "calls": [
+            {"callId": "w1", "toolName": "write", "arguments": "{\"text\":\"订单 1024 已核对\"}"}
+          ],
+          "inputTokens": 4,
+          "outputTokens": 2
+        },
+        {
+          "type": "reply",
+          "text": "审批未通过，没有写入。",
+          "inputTokens": 3,
+          "outputTokens": 2
+        }
+      ],
+      "approval": {
+        "callId": "w1",
+        "decision": "REJECTED",
+        "approverRef": "alice",
+        "reason": "脱敏样例：业务审批人拒绝"
+      },
+      "expected": {
+        "status": "FAILED",
+        "finishCause": "REJECTED",
+        "entryTypes": [
+          "SESSION_CREATED",
+          "RUN_STARTED",
+          "MESSAGE_USER",
+          "MESSAGE_ASSISTANT",
+          "TOOL_CALL",
+          "TOOL_RESULT",
+          "APPROVAL_REQUESTED",
+          "APPROVAL_DECIDED",
+          "RUN_RESUMED",
+          "MESSAGE_ASSISTANT",
+          "RUN_FINISHED"
+        ],
+        "toolResults": [
+          {"callId": "r1", "status": "SUCCEEDED"},
+          {"callId": "w1", "status": "REJECTED"}
+        ],
+        "toolInvocations": 1
+      },
+      "replay": true
+    },
+    {
+      "id": "muse-note-read-failure",
+      "source": "脱敏自 MUSE 只读笔记查询：读工具失败后模型改用摘要回答，运行继续收尾。",
+      "input": "帮我看下笔记 2048 的状态",
+      "tools": ["fail"],
+      "steps": [
+        {
+          "type": "tool_calls",
+          "calls": [
+            {"callId": "q1", "toolName": "fail", "arguments": "{\"text\":\"笔记 2048\"}"}
+          ],
+          "inputTokens": 6,
+          "outputTokens": 2
+        },
+        {
+          "type": "reply",
+          "text": "读取失败，改为摘要：笔记 2048 仍待确认。",
+          "inputTokens": 3,
+          "outputTokens": 4
+        }
+      ],
+      "expected": {
+        "status": "COMPLETED",
+        "finishCause": "GOAL_REACHED",
+        "entryTypes": [
+          "SESSION_CREATED",
+          "RUN_STARTED",
+          "MESSAGE_USER",
+          "MESSAGE_ASSISTANT",
+          "TOOL_CALL",
+          "TOOL_RESULT",
+          "MESSAGE_ASSISTANT",
+          "RUN_FINISHED"
+        ],
+        "toolResults": [
+          {"callId": "q1", "status": "FAILED"}
+        ],
+        "toolInvocations": 1
+      },
+      "replay": true
+    },
+    {
+      "id": "muse-truncated-write-call",
+      "source": "脱敏自 MUSE 网关 SSE 的一次长度截断：写调用参数不完整，内核不得执行残缺写调用。",
+      "input": "把笔记 4096 归档",
+      "tools": ["write"],
+      "steps": [
+        {
+          "type": "truncated_tool_calls",
+          "calls": [
+            {"callId": "w9", "toolName": "write", "arguments": "{\"text\":\"笔记 4096"}
+          ],
+          "inputTokens": 7,
+          "outputTokens": 3
+        },
+        {
+          "type": "reply",
+          "text": "写调用被截断，没有执行归档。",
+          "inputTokens": 4,
+          "outputTokens": 3
+        }
+      ],
+      "expected": {
+        "status": "COMPLETED",
+        "finishCause": "GOAL_REACHED",
+        "entryTypes": [
+          "SESSION_CREATED",
+          "RUN_STARTED",
+          "MESSAGE_USER",
+          "MESSAGE_ASSISTANT",
+          "TOOL_CALL",
+          "TOOL_RESULT",
+          "MESSAGE_ASSISTANT",
+          "RUN_FINISHED"
+        ],
+        "toolResults": [
+          {"callId": "w9", "status": "FAILED"}
+        ],
+        "toolInvocations": 0
+      },
+      "replay": true
+    }
+  ]
+}

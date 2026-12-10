@@ -21,11 +21,16 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PublicSurfaceAlignmentTest {
 
-    /** 门面三个接口。 */
+    /** 门面接口。 */
     private static final Set<String> FACADE = Set.of(
             "io.github.ggbnffj.holdfast.AgentClient",
             "io.github.ggbnffj.holdfast.AgentSession",
-            "io.github.ggbnffj.holdfast.RunHandle");
+            "io.github.ggbnffj.holdfast.OperationsClient",
+            "io.github.ggbnffj.holdfast.RunHandle",
+            "io.github.ggbnffj.holdfast.TaskClient",
+            "io.github.ggbnffj.holdfast.TaskHandle",
+            "io.github.ggbnffj.holdfast.TaskSpec",
+            "io.github.ggbnffj.holdfast.TaskView");
 
     /** 宿主可实现的扩展点接口。 */
     private static final Set<String> EXTENSIONS = Set.of(
@@ -36,37 +41,14 @@ class PublicSurfaceAlignmentTest {
             "io.github.ggbnffj.holdfast.TelemetryListener",
             "io.github.ggbnffj.holdfast.ToolPermissionPolicy",
             "io.github.ggbnffj.holdfast.AdmissionPermissionPolicy",
+            "io.github.ggbnffj.holdfast.approval.ApprovalPolicy",
+            "io.github.ggbnffj.holdfast.approval.ApprovalNotifier",
             "io.github.ggbnffj.holdfast.web.CallerResolver");
 
-    /** 设计第 17 章的一期配置项。 */
-    private static final Set<String> PROPERTIES = Set.of(
-            "holdfast.models",
-            "holdfast.agents",
-            "holdfast.executor.mode",
-            "holdfast.executor.max-concurrent-runs",
-            "holdfast.session.queue-limit",
-            "holdfast.session.when-busy",
-            "holdfast.lease.ttl",
-            "holdfast.lease.heartbeat",
-            "holdfast.recovery.enabled",
-            "holdfast.recovery.scan-interval",
-            "holdfast.recovery.restart-limit",
-            "holdfast.cancel.grace",
-            "holdfast.progress.persist-interval",
-            "holdfast.model.first-token-timeout",
-            "holdfast.model.idle-timeout",
-            "holdfast.model.total-timeout",
-            "holdfast.tools.timeout",
-            "holdfast.tools.result-max-bytes",
-            "holdfast.store.connection-pool-size",
-            "holdfast.store.auto-upgrade",
-            "holdfast.events.poll-interval",
-            "holdfast.web.enabled",
-            "holdfast.web.base-path",
-            "holdfast.tables-prefix",
-            "holdfast.telemetry.enabled");
+    /** 设计第 17 章承诺的一期与二期配置项，与 starter 的绑定测试共用同一份常量。 */
+    private static final Set<String> PROPERTIES = PublicSurfaceList.DESIGN_PROPERTY_KEYS;
 
-    /** 内置端点的一期路径，基础路径取默认的 /agent。 */
+    /** 设计承诺的全部内置端点路径，基础路径取默认的 /agent。 */
     private static final Set<String> PATHS = Set.of(
             "POST /agent/sessions",
             "GET /agent/sessions/{id}",
@@ -75,7 +57,14 @@ class PublicSurfaceAlignmentTest {
             "POST /agent/runs",
             "GET /agent/runs/{runId}",
             "POST /agent/runs/{runId}/cancel",
-            "GET /agent/runs/{runId}/events");
+            "GET /agent/runs/{runId}/events",
+            "POST /agent/runs/{runId}/input",
+            "GET /agent/approvals",
+            "POST /agent/approvals/decide",
+            "GET /agent/reconciliations",
+            "POST /agent/runs/{runId}/reconcile",
+            "POST /agent/runs/{runId}/replay",
+            "GET /agent/runs/{runId}/replay-report");
 
     @Test
     void shouldListTheFacadeAndEveryExtensionPoint() {
@@ -86,12 +75,12 @@ class PublicSurfaceAlignmentTest {
     }
 
     @Test
-    void shouldListEveryPhaseOneConfigProperty() {
+    void shouldListEveryDesignConfigProperty() {
         assertThat(values(PublicSurfaceList.Kind.PROPERTY)).isEqualTo(PROPERTIES);
     }
 
     @Test
-    void shouldListEveryPhaseOneEndpoint() {
+    void shouldListEveryDesignEndpoint() {
         assertThat(values(PublicSurfaceList.Kind.PATH)).isEqualTo(PATHS);
     }
 

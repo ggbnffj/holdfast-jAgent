@@ -23,12 +23,13 @@ public final class RepoLayout {
     /** 内核制品的目录名，用来辨认反应堆根目录。 */
     public static final String CORE_MODULE = "holdfast-core";
 
-    /** 一期七个制品的标识，与制品目录名相同，顺序与根 POM 的模块顺序一致。 */
+    /** 一期七个制品与二期新增的 Redis 适配器，共八个制品，顺序与根 POM 的模块顺序一致。 */
     public static final List<String> ALL_MODULES = List.of(
             "holdfast-bom",
             "holdfast-core",
             "holdfast-spring-boot-starter",
             "holdfast-store-jdbc",
+            "holdfast-store-redis",
             "holdfast-model-openai",
             "holdfast-web",
             "holdfast-metrics");

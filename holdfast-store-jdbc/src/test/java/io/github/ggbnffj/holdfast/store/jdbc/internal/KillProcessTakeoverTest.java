@@ -4,18 +4,27 @@ import io.github.ggbnffj.holdfast.AgentClient;
 import io.github.ggbnffj.holdfast.AgentTool;
 import io.github.ggbnffj.holdfast.ToolOption;
 import io.github.ggbnffj.holdfast.ToolParam;
+import io.github.ggbnffj.holdfast.internal.governance.ApprovalService;
+import io.github.ggbnffj.holdfast.internal.governance.DefaultApprovalPolicy;
+import io.github.ggbnffj.holdfast.internal.governance.ReconciliationService;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
+import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.runtime.KernelFixture;
+import io.github.ggbnffj.holdfast.port.ApprovalRecord;
+import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SignalDelivery;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
+import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.AfterEach;
@@ -30,10 +39,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import static io.github.ggbnffj.holdfast.port.EntryType.APPROVAL_DECIDED;
+import static io.github.ggbnffj.holdfast.port.EntryType.APPROVAL_REQUESTED;
 import static io.github.ggbnffj.holdfast.port.EntryType.MESSAGE_ASSISTANT;
+import static io.github.ggbnffj.holdfast.port.EntryType.RECONCILIATION_DECIDED;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_FINISHED;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_RESUMED;
 import static io.github.ggbnffj.holdfast.port.EntryType.RUN_STARTED;
@@ -157,6 +170,115 @@ class KillProcessTakeoverTest {
         assertThat(entries).filteredOn(entry -> entry.type() == RUN_FINISHED).hasSize(1);
     }
 
+    @Test
+    void shouldResumeAnApprovalWaitAfterTheHolderIsKilled() throws Exception {
+        ExecutionStore store = database.store(TABLE_PREFIX, true);
+        child = launch(TakeoverChildMain.MODE_APPROVAL, marker);
+        String content = awaitReady();
+        String sessionId = valueOf(content, SESSION_PREFIX);
+        String runId = valueOf(content, RUN_PREFIX);
+        RunId id = new RunId(runId);
+        assertThat(awaitRunStatus(store, id, RunStatus.WAITING, START_WAIT)).as("子进程已经挂起等审批").isTrue();
+
+        child.destroyForcibly();
+        assertThat(child.waitFor(START_WAIT.toSeconds(), TimeUnit.SECONDS)).as("子进程已经退出").isTrue();
+
+        ApprovalRecord pending = store.approvals(id).stream()
+                .filter(approval -> ApprovalStatus.PENDING.code().equals(approval.status()))
+                .findFirst()
+                .orElseThrow();
+        Instant now = Instant.now();
+        assertThat(store.recordApprovalDecision(id, pending.callId(), ApprovalStatus.APPROVED,
+                TakeoverChildMain.CALLER, "接手后同意", now)).isTrue();
+        assertThat(store.deliverSignal(id, ApprovalService.signalKey(pending.callId()), now))
+                .isEqualTo(SignalDelivery.DELIVERED);
+
+        client = KernelFixture.client(store, new ScriptedFakeModel().willReply(ANSWER, new Usage(1, 1)),
+                TakeoverChildMain.approvalDefinition(), LEASE, SCAN, new SimpleJsonCodec(),
+                new ApprovalProbe(marker));
+        assertThat(awaitStatus(store, runId, COMPLETE_WAIT)).isEqualTo(RunStatus.COMPLETED);
+
+        assertThat(markerLines()).as("审批期间被杀，批准后只执行一次").containsExactly("EXECUTED");
+        assertThat(store.toolCalls(id)).singleElement().satisfies(ledger ->
+                assertThat(ledger.status()).isEqualTo(ToolLedgerStatus.FINISHED));
+        assertThat(store.approvals(id)).singleElement().satisfies(approval ->
+                assertThat(approval.status()).isEqualTo(ApprovalStatus.APPROVED.code()));
+        List<Entry> entries = store.entries(new SessionId(sessionId), 0L);
+        assertThat(entries).filteredOn(entry -> entry.type() == APPROVAL_REQUESTED).hasSize(1);
+        assertThat(entries).filteredOn(entry -> entry.type() == APPROVAL_DECIDED).hasSize(1);
+        assertThat(entries).filteredOn(entry -> entry.type() == RUN_RESUMED).hasSize(1);
+        assertThat(entries).filteredOn(entry -> entry.type() == TOOL_RESULT).singleElement().satisfies(entry ->
+                assertThat(((EntryPayload.ToolResult) entry.payload()).status()).isEqualTo(ToolStatus.SUCCEEDED));
+    }
+
+    @Test
+    void shouldNotReexecuteAReconciledCallWhenTheSuccessorStartsOnANewInstance() throws Exception {
+        ExecutionStore store = database.store(TABLE_PREFIX, true);
+        child = launch(TakeoverChildMain.MODE_WRITE, marker);
+        String content = awaitReady();
+        String sessionId = valueOf(content, SESSION_PREFIX);
+        String runId = valueOf(content, RUN_PREFIX);
+        assertThat(awaitMarker(TakeoverChildMain.CALLED)).withFailMessage("子进程的写工具没有进入：%s",
+                read(childLog)).isTrue();
+
+        child.destroyForcibly();
+        assertThat(child.waitFor(START_WAIT.toSeconds(), TimeUnit.SECONDS)).as("子进程已经退出").isTrue();
+
+        RunId original = new RunId(runId);
+        client = KernelFixture.client(store, new ScriptedFakeModel().willReply(ANSWER, new Usage(1, 1)),
+                TakeoverChildMain.writeDefinition(), LEASE, SCAN, new SimpleJsonCodec(), new TransferProbe(marker));
+        assertThat(awaitStatus(store, runId, COMPLETE_WAIT)).isEqualTo(RunStatus.FAILED);
+        assertThat(store.run(original).orElseThrow().finishCause()).isEqualTo(FinishCause.RECONCILIATION_REQUIRED);
+
+        KernelFixture.shutdown(client);
+        client = null;
+        String callId = store.toolCalls(original).get(0).callId();
+        ReconciliationService reconciliations = new ReconciliationService(store, new DefaultApprovalPolicy(store),
+                new SystemClock(), ignored -> {
+                });
+        assertThat(reconciliations.decide(original, callId, TakeoverChildMain.CALLER,
+                ReconciliationDecision.SUCCEEDED, "人工确认已经生效").applied()).isTrue();
+        RunRecord successor = store.successorOf(original).orElseThrow();
+        assertThat(store.run(successor.runId()).orElseThrow().status()).isEqualTo(RunStatus.QUEUED);
+
+        client = KernelFixture.client(store, new ScriptedFakeModel().willReply(ANSWER, new Usage(1, 1)),
+                TakeoverChildMain.writeDefinition(), LEASE, SCAN, new SimpleJsonCodec(), new TransferProbe(marker));
+        assertThat(awaitStatus(store, successor.runId().value(), COMPLETE_WAIT)).isEqualTo(RunStatus.COMPLETED);
+
+        assertThat(markerLines()).as("已裁决调用在后继运行里也不重复执行")
+                .containsExactly(TakeoverChildMain.CALLED);
+        assertThat(store.run(original).orElseThrow().status()).as("原运行保持失败终态").isEqualTo(RunStatus.FAILED);
+        List<Entry> entries = store.entries(new SessionId(sessionId), 0L);
+        assertThat(entries).filteredOn(entry -> entry.runId().equals(successor.runId())
+                && entry.type() == TOOL_RESULT).singleElement().satisfies(entry ->
+                        assertThat(((EntryPayload.ToolResult) entry.payload()).status())
+                                .isEqualTo(ToolStatus.SUCCEEDED));
+        assertThat(entries).filteredOn(entry -> entry.type() == RECONCILIATION_DECIDED).hasSize(1);
+    }
+
+    /**
+     * 等运行到达指定状态。
+     *
+     * @param store   执行存储
+     * @param id      运行标识
+     * @param expected 期望状态
+     * @param timeout 最长等待时间
+     * @return 在时限内到达时为 true
+     * @throws InterruptedException 等待被中断
+     */
+    private boolean awaitRunStatus(ExecutionStore store, RunId id, RunStatus expected, Duration timeout)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            RunRecord record = store.run(id).orElse(null);
+            if (record != null && record.status() == expected) {
+                return true;
+            }
+            Thread.sleep(POLL.toMillis());
+        }
+        return false;
+    }
+
     private boolean awaitMarker(String line) throws InterruptedException {
         long deadline = System.nanoTime() + START_WAIT.toNanos();
         while (System.nanoTime() < deadline && !markerLines().contains(line)) {
@@ -271,6 +393,41 @@ class KillProcessTakeoverTest {
         public String transfer(@ToolParam(value = "金额", name = "amount") String amount) {
             try {
                 Files.writeString(marker, "REPLAYED\n", StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException exception) {
+                throw new IllegalStateException("写标记文件失败", exception);
+            }
+            return "transferred:" + amount;
+        }
+    }
+
+    /**
+     * 审批场景的写工具替身：注解与参数结构和子进程的工具完全一致，批准后真正执行时留下标记。
+     */
+    private static final class ApprovalProbe {
+
+        /** 标记文件。 */
+        private final Path marker;
+
+        /**
+         * 用标记文件构造。
+         *
+         * @param marker 标记文件
+         */
+        ApprovalProbe(Path marker) {
+            this.marker = marker;
+        }
+
+        /**
+         * 批准后执行一次，留下标记。
+         *
+         * @param amount 金额
+         * @return 转账结果
+         */
+        @AgentTool(name = TakeoverChildMain.TRANSFER_TOOL, description = "转账", riskLevel = RiskLevel.WRITE)
+        public String transfer(@ToolParam(value = "金额", name = "amount") String amount) {
+            try {
+                Files.writeString(marker, "EXECUTED\n", StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             } catch (IOException exception) {
                 throw new IllegalStateException("写标记文件失败", exception);

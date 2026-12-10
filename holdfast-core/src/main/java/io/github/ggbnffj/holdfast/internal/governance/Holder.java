@@ -117,10 +117,30 @@ public final class Holder {
             throw exception;
         }
         observer.observe(elapsedMillis(started), committed);
-        if (committed && store.cancelRequested(runId)) {
-            onCancelRequested.accept(null);
+        if (committed) {
+            publishAppends(writes);
+            if (store.cancelRequested(runId)) {
+                onCancelRequested.accept(null);
+            }
         }
         return committed;
+    }
+
+    /**
+     * 把已经提交的条目顺序号交给观察者，供跨实例唤醒使用。单条的失败不影响其他条目与后续逻辑。
+     *
+     * @param writes 已经提交的写入
+     */
+    private void publishAppends(List<ExecutionStore.Write> writes) {
+        for (ExecutionStore.Write write : writes) {
+            if (write instanceof ExecutionStore.AppendEntry append) {
+                try {
+                    observer.appended(sessionId, append.entry().seq());
+                } catch (RuntimeException exception) {
+                    // 唤醒只是加速器，失败不影响提交结果与后续条目。
+                }
+            }
+        }
     }
 
     /**

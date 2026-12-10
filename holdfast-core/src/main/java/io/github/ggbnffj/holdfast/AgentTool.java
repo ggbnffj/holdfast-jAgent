@@ -83,4 +83,11 @@ public @interface AgentTool {
      * @return 超时毫秒数
      */
     long timeoutMs() default -1L;
+
+    /**
+     * 执行方式，默认自动。显式顺序的只读工具会让同一批调用整批退化为顺序。
+     *
+     * @return 执行方式
+     */
+    ToolExecutionMode executionMode() default ToolExecutionMode.AUTO;
 }

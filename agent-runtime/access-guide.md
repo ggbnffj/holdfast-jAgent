@@ -78,7 +78,22 @@ holdfast:
         max-wall-clock: 5m
 ```
 
-一期可配的键全部登记在公开面清单里，`HoldfastConfigKeysTest` 会检查绑定与设计第 17 章一致。密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供，不要写进仓库。
+一期与二期可配的键全部登记在公开面清单里，`HoldfastConfigKeysTest` 会检查绑定与设计第 17 章一致。密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供，不要写进仓库。
+
+二期配置组（默认值见公开面清单与 starter 的配置测试）：
+
+| 前缀 | 作用 |
+| --- | --- |
+| `holdfast.tools.parallel-read-only-limit` | 并行只读工具上限，默认 4 |
+| `holdfast.approval.*` | 审批超时与超时后的默认策略 |
+| `holdfast.replay.*` | 回放材料保留期 |
+| `holdfast.dag.*` | DAG 只读节点并行度 |
+| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期与 fail-open |
+| `holdfast.redis.*` | SSE 唤醒的地址、密钥、超时、重连与频道 |
+| `holdfast.tracing.*` | 链路追踪开关 |
+| `holdfast.sink.*` | 遥测 sink 开关与保留期 |
+| `holdfast.blob.*` | 大对象转存开关与阈值 |
+| `holdfast.skills.*` | 技能来源、必载、白名单与只允许显式加载 |
 
 ### 1.3 声明工具并注入门面
 
@@ -138,6 +153,13 @@ RunHandle handle = client.start(RunSpec.builder()
 | GET | `/agent/runs/{runId}` |
 | POST | `/agent/runs/{runId}/cancel` |
 | GET | `/agent/runs/{runId}/events` |
+| POST | `/agent/runs/{runId}/input` |
+| GET | `/agent/approvals` |
+| POST | `/agent/approvals/decide` |
+| GET | `/agent/reconciliations` |
+| POST | `/agent/runs/{runId}/reconcile` |
+| POST | `/agent/runs/{runId}/replay` |
+| GET | `/agent/runs/{runId}/replay-report` |
 
 调用者身份由 `CallerResolver` 扩展点解析。默认取 Servlet 请求主体；宿主有 Sa-Token 等登录态时实现自己的解析器，内核只拿调用者字符串，不感知令牌。
 
@@ -207,9 +229,63 @@ mvn -B -f samples/muse-host/pom.xml verify `
 ```
 
 本地需要 Nacos 2.5.3（默认 `127.0.0.1:8848`）；测试会先发布配置再启动宿主，结束时删除配置。
-预期：5 个集成用例通过。
+预期：14 个集成用例通过。其中写场景用 `TaskClient` 以 `scopeRef` 打开任务，模型先调只读 `readNote`，
+再调写 `writeNote`；宿主经网关在 `/muse/approval/decide` 批准后写工具只执行一次，随后从该运行一键全量回放，
+回放不重放写副作用；DAG 智能体用模型节点加写节点经同一审批入口验证节点审批、恢复不重跑已完成节点与
+`node.started/finished` 条目；另有拒绝、审批超时、等待审批时取消、写后失败的失败回放，以及匿名 401、
+无审批角色 403 与 `tenant-b` 负向用例；失败运行经 `TaskHandle.replay` 生成可读报告。
 
-## 6. 兼容矩阵
+## 6. 请求路由、配置版本与技能
+
+### 6.1 场景路由与 A/B
+
+宿主实现 `RequestRouter`，从 `RequestSignal`、调用者与 `scopeRef` 返回 `RouteDecision`；没有信号时继续用
+`RunSpec.agentKey` 显式选择，内核不猜。返回的 `configVersion` 指向宿主登记的 `ConfigVersion`，内核按版本
+钉住配置快照哈希，并把 `route.decided` 条目写进运行。
+
+```java
+@Bean
+RequestRouter requestRouter() {
+    return (signal, caller, scope) -> new RouteDecision(
+            "code".equals(signal.name()) ? "coder" : "helper", "v2", "bucket-a", "场景规则");
+}
+
+@Bean
+ConfigVersion v2() {
+    return new ConfigVersion("v2", AgentDefinition.builder()...build());
+}
+```
+
+A/B 默认用 `HashVariantAssigner` 对同一实验与对象稳定分流；算法可实现 `VariantAssigner` 替换。指标沿用
+`OperationsClient.compareRuns` 的候选对比报告（完成度、工具正确性、质量、成本、延迟），不自动发布。
+
+### 6.2 技能
+
+技能只来自宿主置备的目录或 classpath，不支持运行时安装。每个技能一个目录加 `SKILL.md`，元数据头含
+`name` 与 `description`，可带 `references`；`tools` 声明会被拒绝。
+
+```yaml
+holdfast:
+  skills:
+    sources:
+      - /opt/muse/skills
+      - classpath:skills
+    required:
+      - audit-rules
+    allowed:
+      - order-query
+    explicit-only:
+      - manual-escalation
+```
+
+来源只支持裸目录、`file:` 前缀与 `classpath:` 前缀；`explicit-only` 是技能名列表。只配来源、三组策略都为空时，
+扫描到的技能全部作为白名单；只要配置了其中任意一组策略，引用的技能若未扫描到会在启动时明确失败。
+
+必载技能在运行开场写 `skill.loaded`；白名单内其余技能只给名称与描述，正文由内置加载工具按需取用。
+技能正文进入独立分区、不参与压缩；预算不足按最近使用顺序卸载并写 `skill.unloaded`。描述与正文哈希进入
+配置快照，接管或回放时不一致会明确失败。
+
+## 7. 兼容矩阵
 
 - JDK 17 与 21；虚拟线程模式只在 21 上可用，且必须显式开启。
 - Spring Boot 3.2.5 到当前最新 3.x；Spring Boot 4 不在承诺范围内。

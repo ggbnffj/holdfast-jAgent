@@ -47,7 +47,44 @@
 | 输出截断且含工具调用 | `OpenAiCompatibleModelEndToEndTest#shouldNotExecuteTruncatedToolCalls` | 整批调用判失败，不执行残缺参数 |
 | 压缩触发 | `CompactionTest#shouldCompactBeforeTheNextRequestWhenTheEstimateExceedsTheWindow`、`CompactionPlanTest#shouldCutAtAMessageBoundaryAndKeepToolPairsWhole` | 摘要条目正确生成，工具配对不被拆开 |
 | 流式输出经反向代理 | `GatewaySseEndToEndTest#shouldStreamIncrementallyAndResumeThroughTheGateway` | 经真实 Spring Cloud Gateway，SSE 不被缓冲、逐段到达，断线可续传 |
-| 写工具未声明免确认 | `ToolCatalogTest#shouldRejectWriteToolsThatNeedApproval`、`ToolCatalogTest#shouldRequireAPermitForApprovalFreeWriteTools` | 派发时拒绝，原因回传模型 |
+| 写工具未声明免确认 | `ToolCatalogTest#shouldLeaveApprovalToThePolicyAndRequireAPermitForWriteTools`、`ToolCatalogTest#shouldRequireAPermitForApprovalFreeWriteTools`、`ApprovalToolPipelineTest#shouldSuspendThenApproveAndExecuteTheWriteToolOnce` | 派发前询问审批策略，需要确认时挂起运行；批准后只执行一次 |
+
+## 二期审批与对账故障场景
+
+> 对应 Spec 实现决策 40–45、143–145 与 ticket 09。写调用「只执行一次」不只看台账状态，还由可计数假工具
+> 断言外部副作用次数；故障注入全部发生在端口装饰器或子进程夹具层。带 slow 标签的用例只在 `-Pslow` 下运行。
+
+| 场景 | 测试 | 说明 |
+| --- | --- | --- |
+| 审批等待中杀持有者 | `KillProcessTakeoverTest#shouldResumeAnApprovalWaitAfterTheHolderIsKilled`、`ApprovalToolPipelineTest#shouldRebuildTheApprovalWaitOnAnotherInstanceAndExecuteOnce` | 子进程在等待审批时被杀，父进程的实例裁决并唤醒；批准后写工具只执行一次 |
+| 审批决策与放行之间崩溃 | `ApprovalToolPipelineTest#shouldExecuteOnceWhenTheHolderDiesBetweenTheApprovalAndTheRelease` | 决策已经落库、实例在放行提交前消失；另一个实例巡检后续跑并只执行一次 |
+| 审批决策写入断连 | `ApprovalToolPipelineTest#shouldNotExecuteWhenTheApprovalDecisionDidNotLand`、`ApprovalToolPipelineTest#shouldExecuteOnceWhenTheApprovalDecisionLandedButTheCallerSawADisconnect` | 写入前断连可安全重试；写入后断连按重复决定幂等收口，写调用仍只执行一次 |
+| 审批放行提交断连 | `ApprovalToolPipelineTest#shouldRecoverThroughAnotherInstanceWhenTheWakeCommitDidNotLand`、`ApprovalToolPipelineTest#shouldKeepTheLeaseForTakeoverWhenTheRecoveryCommitDidNotLand`、`ApprovalToolPipelineTest#shouldKeepTheLeaseForTakeoverWhenTheFinishingSettlementDidNotLand` | 续跑提交没有落库时停在挂起或恢复中；挂起由下一次唤醒重试，恢复中与收尾中保留租约交给接管路径，均不重复执行，也不泄漏租约或卡死状态 |
+| 重复批准与并发批准 | `ApprovalToolPipelineTest#shouldTreatDuplicateApprovalAsIdempotentAndRejectAConflict`、`ApprovalToolPipelineTest#shouldLetOnlyOneOfTwoConcurrentApprovalsWinAndExecuteOnce` | 同一结论幂等、冲突拒绝；并发批准只有一个决定生效 |
+| 批准后取消与取消后批准 | `ApprovalToolPipelineTest#shouldNotExecuteAnApprovedToolWhenTheRunIsCancelledFirst`、`ApprovalToolPipelineTest#shouldNotExecuteWhenTheRunIsCancelledBeforeApproval`、`ApprovalToolPipelineTest#shouldReleaseTheTemporaryLeaseWhenTheCancelSettlementDidNotLand` | 取消优先；无论批准在取消前还是取消后，写调用都不执行；取消提交断连时交还临时执行权，重试取消仍不执行 |
+| 审批超时与到期唤醒竞争 | `ApprovalToolPipelineTest#shouldDenyOnTimeoutByDefaultAndContinue`、`ApprovalToolPipelineTest#shouldNotExecuteWhenTheTimeoutWinsOverALateApproval` | 超时拒绝并继续；超时收口之后迟到的批准按冲突拒绝，只有一个结果且不执行 |
+| 对账裁决与后继运行之间崩溃 | `ReconciliationSuccessorTest#shouldResumeTheSuccessorOnceWhenItCrashedBeforeItsOpeningCommit`、`ReconciliationSuccessorTest#shouldNotReExecuteARetryThatWasInFlightWhenTheSuccessorCrashed`、`KillProcessTakeoverTest#shouldNotReexecuteAReconciledCallWhenTheSuccessorStartsOnANewInstance` | 裁决先落库再建后继运行；崩溃在两步之间由重复裁决补建，在途重试按待对账收口；真实被杀进程的写调用在裁决后由新实例启动后继运行，不重复执行 |
+| 对账成功、失败与重试 | `ReconciliationSuccessorTest#shouldInjectASuccessfulConclusionWithoutExecutingTheOriginalCall`、`ReconciliationSuccessorTest#shouldInjectAFailedConclusionWithoutExecutingTheOriginalCall`、`ReconciliationSuccessorTest#shouldRetryWithTheOriginalIdempotencyKeyAfterApproval` | 成功与失败只注入人工结论；重试沿用原幂等键并重新过审批；原运行不被改写 |
+| 审批随机交错 | `ApprovalInterleavingTest#shouldKeepApprovalInvariantsAcrossRandomInterleavings`、`ApprovalInterleavingSlowTest#shouldKeepApprovalInvariantsUnderLongerInterleavings` | 随机批准、拒绝、取消、拨钟、实例切换与接管；断言条目等于提交重放、序号连续、调用成对、写调用不被执行两次 |
+
+## 二期回归套件
+
+> 对应 Spec 实现决策 66–67、141–149 与 ticket 13。回归套件用门面驱动，模型、工具、时钟与存储全部是测试替身；
+> 整个套件带 slow 标签，常规套件不跑，CI 的 Slow tests 作业（push/PR 触发）用 `-Pslow` 单独运行。失败信息带种子与用例标识，
+> 用同一个 `-Dholdfast.regression.seed` 重跑即可复现。MUSE 脱敏案例放在
+> `holdfast-core/src/test/resources/holdfast/regression/muse-cases.json`，新增与线上失败转用例的路径见
+> `regression-guide.md`。
+
+| 场景 | 测试 | 说明 |
+| --- | --- | --- |
+| 二期回归：正常问答 | `Phase2RegressionSuiteTest#shouldAnswerNormallyWithDeterministicScript` | 脚本化模型一次回复，断言条目序列、结束原因与用量；脚本由固定种子派生 |
+| 二期回归：分支失败 | `Phase2RegressionSuiteTest#shouldIsolateABranchFailureInTheSameToolBatch` | 同批工具一个成功、一个失败；失败只影响对应调用，成功结果与运行收尾不受影响 |
+| 二期回归：DAG 分支失败 | `Phase2RegressionSuiteTest#shouldIsolateADagBranchFailureAndCloseTheAggregate`（来源：`DagOrchestrationTest#shouldIsolateABranchFailureAndLetTheAggregateDecide`） | DAG 两分支一个工具节点失败、一个成功；汇总规则节点按规则收尾，运行正常完成 |
+| 二期回归：工具迟到 | `Phase2RegressionSuiteTest#shouldDiscardALateToolResultAfterCancellation` | 取消时工具线程被中断并返回迟到结果；迟到结果丢弃，调用补写已取消的配对结果 |
+| 二期回归：取消后发起新请求 | `Phase2RegressionSuiteTest#shouldStartANewRequestAfterCancelAndKeepEntryOrder` | 取消后立即发新请求；新运行排队，旧运行收尾后才开始，两个运行的条目不交错 |
+| 二期回归：执行权失效 | `Phase2RegressionSuiteTest#shouldStopAtTheSafePointWhenTheCommitIsFenced` | 过闸提交被拒代表旧持有者失去执行权；停在安全点，不再写入，也不释放别人的执行权 |
+| 二期回归：检查点恢复 | `Phase2RegressionSuiteTest#shouldResumeFromCheckpointAfterTakeover` | 租约过期后由另一个实例接管，从条目重建并续跑，不重复开场、不计被打断 |
+| 二期回归：MUSE 脱敏案例 | `Phase2RegressionSuiteTest#shouldRunMuseCasesAndReplayInFullMode` | 加载并运行至少三条脱敏失败案例，至少一条走全量回放并断言条目序列一致 |
 
 ## 部署约定
 

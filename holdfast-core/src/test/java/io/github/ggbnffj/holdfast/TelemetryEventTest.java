@@ -43,8 +43,9 @@ class TelemetryEventTest {
                 .map(Class::getSimpleName).toList();
 
         assertThat(types).contains("RunQueued", "RunStarted", "RunFinishing", "RunFinished",
+                "RunSuspended", "RunResumed", "RunWaitTimedOut",
                 "ModelAttempt", "ToolCall", "StoreCommit", "ChannelWait", "LeaseRenewalFailed",
                 "RunTakenOver", "RestartLimitReached", "ModelCallLeftBehind", "ToolLeftBehind",
-                "EventsDropped", "ModelLeniency");
+                "EventsDropped", "ModelLeniency", "ReconciliationDecided");
     }
 }

@@ -16,10 +16,10 @@ import java.util.Objects;
  * @author liushuo
  * @date 2026/12/06
  */
-final class ToolResults {
+public final class ToolResults {
 
     /** 截断标记，前后各带一个换行。 */
-    static final String TRUNCATION_MARKER = "\n...[已截断]...\n";
+    public static final String TRUNCATION_MARKER = "\n...[已截断]...\n";
 
     /** 标记的 UTF-8 字节数。 */
     private static final int MARKER_BYTES = TRUNCATION_MARKER.getBytes(StandardCharsets.UTF_8).length;
@@ -49,7 +49,7 @@ final class ToolResults {
      * @param maxBytes 字节上限
      * @return 截断后的文本与是否截断过
      */
-    static Result truncate(String content, int maxBytes) {
+    public static Result truncate(String content, int maxBytes) {
         Objects.requireNonNull(content, "结果正文不能为空");
         if (maxBytes < 1) {
             throw new IllegalArgumentException("结果上限必须为正数");
@@ -159,6 +159,6 @@ final class ToolResults {
      * @param content   规范化后的文本
      * @param truncated 是否截断过
      */
-    record Result(String content, boolean truncated) {
+    public record Result(String content, boolean truncated) {
     }
 }

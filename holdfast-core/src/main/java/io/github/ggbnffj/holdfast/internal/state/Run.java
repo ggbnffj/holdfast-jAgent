@@ -83,14 +83,43 @@ public final class Run {
     }
 
     /**
-     * 重建完成：从恢复中流转到运行中，接着续跑。
+     * 重建完成：从恢复中或挂起中流转到运行中，接着续跑。
      *
      * @return 运行中的运行
-     * @throws IllegalStateException 运行不在恢复中
+     * @throws IllegalStateException 运行不在恢复中或挂起中
      */
     public Run resume() {
         RunStatusMachine.requireTransition(record.status(), RunStatus.RUNNING);
         return new Run(withStatus(record, RunStatus.RUNNING));
+    }
+
+    /**
+     * 挂起：从运行中流转到挂起中，交出执行权与线程。等待条件另行落库，不在运行行上保存。
+     *
+     * @return 挂起中的运行
+     * @throws IllegalStateException 运行不在运行中
+     */
+    public Run suspend() {
+        RunStatusMachine.requireTransition(record.status(), RunStatus.WAITING);
+        return new Run(withStatus(record, RunStatus.WAITING));
+    }
+
+    /**
+     * 挂起中直接结束：截止时间先到、且策略要求结束运行，或唤醒后发现不能再续跑。
+     *
+     * @param cause 结束原因
+     * @param at    结束时间
+     * @return 终态的运行
+     * @throws IllegalStateException 运行不在挂起中
+     */
+    public Run settleWaiting(FinishCause cause, Instant at) {
+        RunStatus terminal = Objects.requireNonNull(cause, "结束原因不能为空").terminalStatus();
+        RunStatusMachine.requireTransition(record.status(), terminal);
+        RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
+                record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
+                record.interruptions(), record.usage(), record.createdAt(), at,
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
+        return new Run(settled);
     }
 
     /**
@@ -101,7 +130,9 @@ public final class Run {
     public Run interrupted() {
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), record.finishCause(), record.turnCount(),
-                record.interruptions() + 1, record.usage(), record.createdAt(), record.finishedAt());
+                record.interruptions() + 1, record.usage(), record.createdAt(), record.finishedAt(),
+                record.scopeRef(), record.resumeFromRunId(),
+                record.resumeSeq());
         return new Run(counted);
     }
 
@@ -118,7 +149,8 @@ public final class Run {
         RunStatusMachine.requireTransition(record.status(), terminal);
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
-                record.interruptions(), record.usage(), record.createdAt(), at);
+                record.interruptions(), record.usage(), record.createdAt(), at,
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
         return new Run(settled);
     }
 
@@ -157,7 +189,8 @@ public final class Run {
         RunStatusMachine.requireTransition(record.status(), terminal);
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
-                record.interruptions(), record.usage(), record.createdAt(), at);
+                record.interruptions(), record.usage(), record.createdAt(), at,
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
         return new Run(settled);
     }
 
@@ -174,7 +207,8 @@ public final class Run {
         }
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount() + ONE_TURN,
-                NO_INTERRUPTIONS, record.usage().plus(turnUsage), record.createdAt(), null);
+                NO_INTERRUPTIONS, record.usage().plus(turnUsage), record.createdAt(), null, record.scopeRef(),
+                record.resumeFromRunId(), record.resumeSeq());
         return new Run(counted);
     }
 
@@ -191,7 +225,8 @@ public final class Run {
         }
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount(),
-                NO_INTERRUPTIONS, record.usage().plus(extraUsage), record.createdAt(), null);
+                NO_INTERRUPTIONS, record.usage().plus(extraUsage), record.createdAt(), null, record.scopeRef(),
+                record.resumeFromRunId(), record.resumeSeq());
         return new Run(counted);
     }
 
@@ -214,6 +249,7 @@ public final class Run {
     private static RunRecord withStatus(RunRecord source, RunStatus status) {
         return new RunRecord(source.runId(), source.sessionId(), status, source.callerRef(), source.requestId(),
                 source.configHash(), source.input(), null, source.turnCount(), source.interruptions(),
-                source.usage(), source.createdAt(), null);
+                source.usage(), source.createdAt(), null, source.scopeRef(), source.resumeFromRunId(),
+                source.resumeSeq());
     }
 }

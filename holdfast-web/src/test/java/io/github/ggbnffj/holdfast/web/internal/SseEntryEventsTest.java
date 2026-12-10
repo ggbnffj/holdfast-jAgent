@@ -73,4 +73,19 @@ class SseEntryEventsTest {
         assertThat(SseEntryEvents.toEvent(created, Map.of(), "")).isNull();
         assertThat(SseEntryEvents.toEvent(input, Map.of(), "")).isNull();
     }
+
+    @Test
+    void shouldTranslateApprovalEntriesToPersistentEvents() {
+        Entry requested = new Entry(SESSION, RUN, 5L, 1, new EntryPayload.ApprovalRequested("c1", "write", "{}",
+                RiskLevel.WRITE, "建议", "tenant-a", null));
+        Entry decided = new Entry(SESSION, RUN, 6L, 1, new EntryPayload.ApprovalDecided("c1",
+                io.github.ggbnffj.holdfast.port.ApprovalStatus.APPROVED, "bob", "同意", java.time.Instant.EPOCH));
+
+        assertThat(SseEntryEvents.toEvent(requested, Map.of(), ""))
+                .isInstanceOfSatisfying(AgentEvent.ApprovalRequested.class,
+                        event -> assertThat(event.toolName()).isEqualTo("write"));
+        assertThat(SseEntryEvents.toEvent(decided, Map.of(), ""))
+                .isInstanceOfSatisfying(AgentEvent.ApprovalDecided.class,
+                        event -> assertThat(event.approverRef()).isEqualTo("bob"));
+    }
 }

@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast.internal.runtime;
 
 import io.github.ggbnffj.holdfast.AgentEvent;
 import io.github.ggbnffj.holdfast.RunOutcome;
+import io.github.ggbnffj.holdfast.routing.RouteDecision;
 
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -33,6 +34,9 @@ final class RunSignals {
 
     /** 实例是否已经请求停机，运行尝试在安全点据此写回排队。 */
     private final AtomicBoolean shutdownRequested = new AtomicBoolean();
+
+    /** 受理时的路由决策，没有场景信号时为空。 */
+    private volatile RouteDecision routeDecision;
 
     /**
      * 创建一对空的信号。
@@ -91,6 +95,24 @@ final class RunSignals {
      */
     boolean shutdownRequested() {
         return shutdownRequested.get();
+    }
+
+    /**
+     * 记下受理时的路由决策，供开场提交写成条目。
+     *
+     * @param decision 路由决策
+     */
+    void routeDecision(RouteDecision decision) {
+        this.routeDecision = decision;
+    }
+
+    /**
+     * 受理时的路由决策。
+     *
+     * @return 路由决策，没有场景信号时为空
+     */
+    RouteDecision routeDecision() {
+        return routeDecision;
     }
 
     /**

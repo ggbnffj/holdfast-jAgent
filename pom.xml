@@ -17,6 +17,7 @@
         <module>holdfast-core</module>
         <module>holdfast-spring-boot-starter</module>
         <module>holdfast-store-jdbc</module>
+        <module>holdfast-store-redis</module>
         <module>holdfast-model-openai</module>
         <module>holdfast-web</module>
         <module>holdfast-metrics</module>
@@ -36,6 +37,7 @@
         <javaparser.version>3.26.2</javaparser.version>
         <mysql-connector.version>9.1.0</mysql-connector.version>
         <postgresql.version>42.7.4</postgresql.version>
+        <jedis.version>5.2.0</jedis.version>
 
         <!-- Spring 兼容矩阵的两个端点：默认取试行宿主 MUSE 所用的 3.2.5，CI 再覆盖到最新 3.x。 -->
         <spring-boot.version>3.2.5</spring-boot.version>
@@ -73,6 +75,11 @@
             <dependency>
                 <groupId>io.github.ggbnffj</groupId>
                 <artifactId>holdfast-store-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.ggbnffj</groupId>
+                <artifactId>holdfast-store-redis</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

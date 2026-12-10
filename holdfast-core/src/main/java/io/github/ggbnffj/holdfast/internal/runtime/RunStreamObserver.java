@@ -44,8 +44,11 @@ final class RunStreamObserver implements ModelStreamObserver {
     /** 模型尝试的记账接缝。 */
     private final ModelAttemptMonitor monitor;
 
+    /** 这次尝试的记录。 */
+    private final RunAttemptRecorder.Attempt attempt;
+
     /**
-     * 用信号、会话、运行、进度、取消令牌与尝试记账构造。
+     * 用信号、会话、运行、进度、取消令牌、尝试记账与尝试记录构造。
      *
      * @param signals      运行句柄持有的信号
      * @param sessionId    会话标识
@@ -53,15 +56,17 @@ final class RunStreamObserver implements ModelStreamObserver {
      * @param progress     生成中文本的延迟落库
      * @param cancellation 取消令牌
      * @param monitor      模型尝试的记账接缝
+     * @param attempt      这次尝试的记录
      */
     RunStreamObserver(RunSignals signals, SessionId sessionId, RunId runId, ProgressPersistence progress,
-            CancellationToken cancellation, ModelAttemptMonitor monitor) {
+            CancellationToken cancellation, ModelAttemptMonitor monitor, RunAttemptRecorder.Attempt attempt) {
         this.signals = Objects.requireNonNull(signals, "信号不能为空");
         this.sessionId = Objects.requireNonNull(sessionId, "会话标识不能为空");
         this.runId = Objects.requireNonNull(runId, "运行标识不能为空");
         this.progress = Objects.requireNonNull(progress, "进度不能为空");
         this.cancellation = Objects.requireNonNull(cancellation, "取消令牌不能为空");
         this.monitor = Objects.requireNonNull(monitor, "尝试记账不能为空");
+        this.attempt = Objects.requireNonNull(attempt, "尝试记录不能为空");
     }
 
     /**
@@ -74,6 +79,7 @@ final class RunStreamObserver implements ModelStreamObserver {
         if (cancellation.isCancelled()) {
             return;
         }
+        attempt.append(text);
         signals.publish(new AgentEvent.MessageDelta(sessionId, runId, text));
         progress.append(text);
     }
@@ -137,6 +143,7 @@ final class RunStreamObserver implements ModelStreamObserver {
      */
     @Override
     public void attemptFinished(ModelCallReport report) {
+        attempt.finish(report);
         monitor.attemptFinished(report);
     }
 }

@@ -41,6 +41,19 @@ public interface AgentClient {
     RunHandle start(RunSpec spec);
 
     /**
+     * 按场景信号发起一次性运行：由宿主注册的路由器选择智能体与配置版本。
+     *
+     * 没有路由器或路由结果没有智能体键时拒绝受理，不猜。默认实现明确不支持，由内核覆盖。
+     *
+     * @param spec 带场景信号的运行请求
+     * @return 运行句柄，立即返回，不等待执行权
+     * @throws IllegalArgumentException 没有路由器、路由结果缺失或请求不合法
+     */
+    default RunHandle start(RoutedRunSpec spec) {
+        throw new UnsupportedOperationException("这个实现不支持按场景信号路由");
+    }
+
+    /**
      * 查看一个会话的元数据：归属的智能体、归属引用与创建时间。
      *
      * 只读操作，不占用执行权，也不改变会话状态。调用者身份与权限由调用方在打开会话或受理时校验。

@@ -29,6 +29,7 @@ final class ReactorFixture {
     static final String CORE = ModuleBoundaries.CORE_ARTIFACT_ID;
     static final String STARTER = "holdfast-spring-boot-starter";
     static final String STORE = "holdfast-store-jdbc";
+    static final String REDIS = "holdfast-store-redis";
     static final String MODEL = "holdfast-model-openai";
     static final String WEB = "holdfast-web";
     static final String METRICS = "holdfast-metrics";
@@ -110,7 +111,7 @@ final class ReactorFixture {
         write(root.resolve(POM_FILE), ROOT_TEMPLATE.formatted(VERSION, modules, managed));
         writeModule(root, BOM, List.of(), "  <packaging>pom</packaging>");
         writeModule(root, CORE, List.of(dependency("org.slf4j", "slf4j-api", "${slf4j.version}")), "");
-        for (String adapter : List.of(STARTER, STORE, MODEL, WEB, METRICS)) {
+        for (String adapter : List.of(STARTER, STORE, REDIS, MODEL, WEB, METRICS)) {
             writeModule(root, adapter, List.of(dependency(GROUP, CORE, "${project.version}"), CORE_TESTS), "");
         }
         return root;

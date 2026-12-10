@@ -41,7 +41,16 @@ public final class AdmissionRejectedException extends RuntimeException {
         SESSION_IDLE,
 
         /** 实例正在优雅停机，不再接收新的受理。 */
-        SHUTTING_DOWN
+        SHUTTING_DOWN,
+
+        /** 并发数超过配额上限，按速率拒绝。 */
+        RATE_LIMITED,
+
+        /** 周期内的运行次数或 token 已经耗尽。 */
+        BUDGET_EXHAUSTED,
+
+        /** 配额存储不可用，按故障姿态拒绝。 */
+        QUOTA_UNAVAILABLE
     }
 
     /**

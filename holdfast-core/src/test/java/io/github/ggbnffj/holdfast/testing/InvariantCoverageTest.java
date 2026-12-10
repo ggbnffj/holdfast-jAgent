@@ -42,8 +42,13 @@ class InvariantCoverageTest {
     /** 错误影响范围的三条规则。 */
     private static final List<String> RULES = List.of("R1", "R2", "R3");
 
+    /** 二期新增不变量，含 M1 审批对账与 M2 编排运维。 */
+    private static final List<String> PHASE_TWO = List.of("I11", "I12", "I13", "I14", "I15", "I16", "I17",
+            "I18", "I19");
+
     /** 必须逐条登记的编号。 */
-    private static final List<String> ENTRIES = Stream.concat(INVARIANTS.stream(), RULES.stream()).toList();
+    private static final List<String> ENTRIES = Stream.of(INVARIANTS, RULES, PHASE_TWO)
+            .flatMap(List::stream).toList();
 
     @Test
     void shouldMapEveryInvariantAndErrorRuleToATest() throws IOException {

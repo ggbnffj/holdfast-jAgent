@@ -5,15 +5,28 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.zaxxer.hikari.HikariDataSource;
 import io.github.ggbnffj.holdfast.AdmissionPermissionPolicy;
 import io.github.ggbnffj.holdfast.AgentClient;
+import io.github.ggbnffj.holdfast.OperationsClient;
+import io.github.ggbnffj.holdfast.TaskClient;
 import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.TelemetryListener;
+import io.github.ggbnffj.holdfast.TelemetrySink;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
+import io.github.ggbnffj.holdfast.approval.ApprovalNotifier;
+import io.github.ggbnffj.holdfast.approval.ApprovalPolicy;
 import io.github.ggbnffj.holdfast.internal.runtime.Kernel;
+import io.github.ggbnffj.holdfast.internal.runtime.OperationsFacade;
 import io.github.ggbnffj.holdfast.internal.runtime.RunTelemetry;
+import io.github.ggbnffj.holdfast.internal.runtime.TaskService;
 import io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher;
+import io.github.ggbnffj.holdfast.port.BlobStore;
+import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
+import io.github.ggbnffj.holdfast.port.TraceContextSource;
+import io.github.ggbnffj.holdfast.routing.ConfigVersion;
+import io.github.ggbnffj.holdfast.routing.RequestRouter;
 import io.github.ggbnffj.holdfast.springboot.internal.AdapterFactory;
 import io.github.ggbnffj.holdfast.springboot.internal.JacksonJsonCodec;
 import io.github.ggbnffj.holdfast.springboot.internal.StarterAssembler;
@@ -21,6 +34,7 @@ import io.github.ggbnffj.holdfast.springboot.internal.ToolScanner;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -32,6 +46,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.io.ResourceLoader;
 
 import javax.sql.DataSource;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 
@@ -62,6 +77,15 @@ public class HoldfastAutoConfiguration {
 
     /** 自建连接池的默认大小。 */
     private static final int DEFAULT_POOL_SIZE = 32;
+
+    /** 工具结果内联上限的默认值。 */
+    private static final int DEFAULT_RESULT_MAX_BYTES = 256 * 1024;
+
+    /** 大对象上限相对转存阈值的最小倍数。 */
+    private static final int BLOB_MAX_MULTIPLIER = 4;
+
+    /** 大对象上限的默认下限，1 MB。默认上限必须严格大于转存阈值，否则超阈值的结果永远存不进去。 */
+    private static final int DEFAULT_BLOB_MAX_BYTES = 1024 * 1024;
 
     /**
      * 默认的 Jackson JSON 端口；宿主提供 JsonCodec 时退让。
@@ -151,6 +175,87 @@ public class HoldfastAutoConfiguration {
     }
 
     /**
+     * 追踪上下文来源：默认开启，桥接 Micrometer Tracing；没有实现时返回空来源。
+     *
+     * @param context Spring 应用上下文
+     * @param properties 配置
+     * @return 追踪上下文来源
+     */
+    @Bean
+    @ConditionalOnMissingBean(TraceContextSource.class)
+    public TraceContextSource holdfastTraceContextSource(ApplicationContext context, HoldfastProperties properties) {
+        Boolean enabled = properties.tracing().enabled();
+        return AdapterFactory.traceSource(context, enabled == null || enabled);
+    }
+
+    /**
+     * 大对象存储：默认启用；宿主提供 BlobStore 或没有 JDBC 适配器时不注册。
+     *
+     * @param properties 配置
+     * @param store      执行存储
+     * @return 大对象存储，没有适配器时为空
+     */
+    @Bean
+    @ConditionalOnMissingBean(BlobStore.class)
+    @ConditionalOnBean(ExecutionStore.class)
+    @ConditionalOnProperty(prefix = "holdfast.blob", name = "enabled", havingValue = "true",
+            matchIfMissing = true)
+    public BlobStore holdfastBlobStore(HoldfastProperties properties, ExecutionStore store) {
+        int max = blobMaxBytes(properties);
+        return AdapterFactory.jdbcBlobStore(store, max);
+    }
+
+    /**
+     * 配额存储：启用配额且宿主没有提供 QuotaStore 时使用 JDBC 适配器。
+     *
+     * @param properties 配置
+     * @param dataSource 数据源
+     * @return 配额存储
+     */
+    @Bean
+    @ConditionalOnMissingBean(QuotaStore.class)
+    @ConditionalOnBean(DataSource.class)
+    @ConditionalOnProperty(prefix = "holdfast.quota", name = "enabled", havingValue = "true")
+    public QuotaStore holdfastQuotaStore(HoldfastProperties properties, DataSource dataSource) {
+        return AdapterFactory.jdbcQuotaStore(dataSource, properties.tablesPrefix());
+    }
+
+    /**
+     * 遥测 sink：默认关闭；启用时使用 JDBC 实现，只存元数据。
+     *
+     * @param properties 配置
+     * @param dataSource 数据源
+     * @return 遥测 sink
+     */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(TelemetrySink.class)
+    @ConditionalOnBean(DataSource.class)
+    @ConditionalOnProperty(prefix = "holdfast.sink", name = "enabled", havingValue = "true")
+    public TelemetrySink holdfastTelemetrySink(HoldfastProperties properties, DataSource dataSource) {
+        Duration retention = properties.sink().retention() == null
+                ? Duration.ofDays(7) : properties.sink().retention();
+        return AdapterFactory.jdbcTelemetrySink(dataSource, properties.tablesPrefix(), retention);
+    }
+
+    /**
+     * Redis 事件广播：默认关闭；启用时使用 holdfast-store-redis 适配器。
+     *
+     * @param properties 配置
+     * @return 事件广播
+     */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean(EventBroadcast.class)
+    @ConditionalOnProperty(prefix = "holdfast.redis", name = "enabled", havingValue = "true")
+    public EventBroadcast holdfastEventBroadcast(HoldfastProperties properties) {
+        HoldfastProperties.RedisProperties redis = properties.redis();
+        String address = redis.address() == null || redis.address().isBlank()
+                ? "localhost:6379" : redis.address();
+        boolean ssl = redis.ssl() != null && redis.ssl();
+        return AdapterFactory.redisBroadcast(address, redis.password(), ssl, redis.timeout(),
+                redis.reconnectInterval(), redis.channel());
+    }
+
+    /**
      * 内核门面；宿主提供 AgentClient 时退让。销毁时优雅停机。
      *
      * @param properties     配置
@@ -159,9 +264,17 @@ public class HoldfastAutoConfiguration {
      * @param admissions     宿主的受理权限策略
      * @param toolPolicies   宿主的工具权限策略
      * @param prices         宿主的单价表
+     * @param approvals      宿主的审批策略
+     * @param notifiers      宿主的审批通知
+     * @param routers        宿主的请求路由器
+     * @param versions       宿主的配置版本
      * @param telemetries    遥测调度器
      * @param beanFactory    Bean 工厂，用来扫描工具
      * @param resourceLoader 资源加载器，用来读系统提示词
+     * @param quotaStores    宿主的配额存储
+     * @param blobStores     宿主的大对象存储
+     * @param broadcasts     宿主的跨实例事件广播
+     * @param traces         宿主的追踪上下文来源
      * @return 内核
      */
     @Bean(destroyMethod = "shutdown")
@@ -169,15 +282,81 @@ public class HoldfastAutoConfiguration {
     public Kernel holdfastAgentClient(HoldfastProperties properties, ExecutionStore store, JsonCodec codec,
             ObjectProvider<AdmissionPermissionPolicy> admissions,
             ObjectProvider<ToolPermissionPolicy> toolPolicies, ObjectProvider<ModelPriceTable> prices,
+            ObjectProvider<ApprovalPolicy> approvals, ObjectProvider<ApprovalNotifier> notifiers,
+            ObjectProvider<RequestRouter> routers, ObjectProvider<ConfigVersion> versions,
             ObjectProvider<TelemetryDispatcher> telemetries, ConfigurableListableBeanFactory beanFactory,
-            ResourceLoader resourceLoader) {
+            ResourceLoader resourceLoader, ObjectProvider<QuotaStore> quotaStores,
+            ObjectProvider<BlobStore> blobStores, ObjectProvider<EventBroadcast> broadcasts,
+            ObjectProvider<TraceContextSource> traces) {
         Objects.requireNonNull(properties, "配置不能为空");
         List<Object> tools = ToolScanner.scan(beanFactory);
         TelemetryDispatcher dispatcher = telemetries.getIfAvailable();
         RunTelemetry telemetry = dispatcher == null ? RunTelemetry.NONE : dispatcher;
         TelemetryEmitter emitter = dispatcher == null ? TelemetryEmitter.NONE : dispatcher;
+        boolean blobEnabled = properties.blob().enabled() == null || properties.blob().enabled();
+        BlobStore blob = blobEnabled ? blobStores.getIfAvailable() : null;
+        QuotaStore quota = properties.quota().enabled() != null && properties.quota().enabled()
+                ? quotaStores.getIfAvailable() : null;
+        StarterAssembler.Extras extras = new StarterAssembler.Extras(traces.getIfAvailable(),
+                blob, blobThresholdBytes(properties), quota, broadcasts.getIfAvailable());
         return StarterAssembler.assemble(properties, store, codec, tools, resourceLoader,
                 admissions.getIfAvailable(), toolPolicies.getIfAvailable(), prices.getIfAvailable(), telemetry,
-                emitter);
+                emitter, approvals.getIfAvailable(), notifiers.getIfAvailable(), routers.getIfAvailable(),
+                versions.orderedStream().toList(), extras);
+    }
+
+    /**
+     * 大对象存储的字节上限：取转存阈值的四倍与 1 MB 的较大者，保证默认上限严格大于转存阈值。
+     * 阈值可以配到很大，用长整型计算后夹到 int 上限，避免溢出成负数。
+     *
+     * @param properties 配置
+     * @return 字节上限
+     */
+    private static int blobMaxBytes(HoldfastProperties properties) {
+        int threshold = blobThresholdBytes(properties);
+        long quadruple = (long) threshold * BLOB_MAX_MULTIPLIER;
+        long max = Math.max(quadruple, DEFAULT_BLOB_MAX_BYTES);
+        return (int) Math.min(Integer.MAX_VALUE, max);
+    }
+
+    /**
+     * 大对象转存阈值：配置了正数就用配置值，否则回退到工具结果内联上限。
+     *
+     * @param properties 配置
+     * @return 转存阈值
+     */
+    private static int blobThresholdBytes(HoldfastProperties properties) {
+        Integer threshold = properties.blob().thresholdBytes();
+        if (threshold != null && threshold > 0) {
+            return threshold;
+        }
+        Integer resultMax = properties.tools().resultMaxBytes();
+        return resultMax == null || resultMax <= 0 ? DEFAULT_RESULT_MAX_BYTES : resultMax;
+    }
+
+    /**
+     * 任务门面；宿主提供 TaskClient 时退让。内核与会话由同一个 AgentClient 提供。
+     *
+     * @param kernel 内核
+     * @return 任务门面
+     */
+    @Bean
+    @ConditionalOnBean(Kernel.class)
+    @ConditionalOnMissingBean(TaskClient.class)
+    public TaskClient holdfastTaskClient(Kernel kernel) {
+        return new TaskService(kernel);
+    }
+
+    /**
+     * 管理类操作门面：内置端点用它投递输入、查询与裁决审批和对账；宿主提供时退让。
+     *
+     * @param kernel 内核
+     * @return 管理类操作门面
+     */
+    @Bean
+    @ConditionalOnBean(Kernel.class)
+    @ConditionalOnMissingBean(OperationsClient.class)
+    public OperationsClient holdfastOperationsClient(Kernel kernel) {
+        return new OperationsFacade(kernel);
     }
 }
