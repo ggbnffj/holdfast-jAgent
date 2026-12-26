@@ -1,0 +1,11 @@
+type io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.port.EventBroadcast permits=-
+constructor io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast(java.lang.String,java.lang.String,boolean,java.time.Duration,java.time.Duration,java.lang.String) public
+field io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast DEFAULT_CHANNEL:java.lang.String public static final = "holdfast:entries"
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.close():void public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.degradedCount():long public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.droppedCount():long public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.publish(java.lang.String,long):void public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.receivedCount():long public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.reconnectCount():long public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.sentCount():long public
+method io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast.subscribe(java.util.function.Consumer<io.github.ggbnffj.holdfast.port.EventBroadcast$Signal>):java.lang.AutoCloseable public

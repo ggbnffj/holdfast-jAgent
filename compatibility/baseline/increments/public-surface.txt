@@ -1,0 +1,3 @@
+property holdfast.models.*.max-output-tokens
+property holdfast.models.*.reasoning-effort
+property holdfast.models.*.temperature

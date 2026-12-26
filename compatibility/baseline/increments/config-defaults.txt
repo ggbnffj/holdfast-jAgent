@@ -1,0 +1,3 @@
+holdfast.models.*.max-output-tokens=(none)
+holdfast.models.*.reasoning-effort=(none)
+holdfast.models.*.temperature=(none)

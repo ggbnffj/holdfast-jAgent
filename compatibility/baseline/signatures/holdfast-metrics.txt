@@ -1,0 +1,3 @@
+type io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.TelemetryListener permits=-
+constructor io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry(io.micrometer.core.instrument.MeterRegistry) public
+method io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry.onEvent(io.github.ggbnffj.holdfast.TelemetryEvent):void public

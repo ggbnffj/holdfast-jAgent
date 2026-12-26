@@ -1,0 +1,7 @@
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig maxOutputTokens:java.lang.Integer
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig reasoningEffort:java.lang.String
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig temperature:java.lang.Double
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig(java.lang.String,java.util.List<java.net.URI>,java.lang.String,java.lang.String,java.lang.String,java.lang.Double,java.lang.Integer) public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.maxOutputTokens():java.lang.Integer public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.reasoningEffort():java.lang.String public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.temperature():java.lang.Double public

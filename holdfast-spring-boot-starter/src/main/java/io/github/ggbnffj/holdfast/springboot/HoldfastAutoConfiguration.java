@@ -88,6 +88,12 @@ public class HoldfastAutoConfiguration {
     /** 大对象上限的默认下限，1 MB。默认上限必须严格大于转存阈值，否则超阈值的结果永远存不进去。 */
     private static final int DEFAULT_BLOB_MAX_BYTES = 1024 * 1024;
 
+    /** 默认开启链路追踪。 */
+    private static final boolean DEFAULT_TRACING_ENABLED = true;
+
+    /** 默认遥测 sink 保留期，七天。 */
+    private static final Duration DEFAULT_SINK_RETENTION = Duration.ofDays(7);
+
     /**
      * 默认的 Jackson JSON 端口；宿主提供 JsonCodec 时退让。
      *
@@ -186,7 +192,7 @@ public class HoldfastAutoConfiguration {
     @ConditionalOnMissingBean(TraceContextSource.class)
     public TraceContextSource holdfastTraceContextSource(ApplicationContext context, HoldfastProperties properties) {
         Boolean enabled = properties.tracing().enabled();
-        return AdapterFactory.traceSource(context, enabled == null || enabled);
+        return AdapterFactory.traceSource(context, enabled == null ? DEFAULT_TRACING_ENABLED : enabled);
     }
 
     /**
@@ -234,7 +240,7 @@ public class HoldfastAutoConfiguration {
     @ConditionalOnProperty(prefix = "holdfast.sink", name = "enabled", havingValue = "true")
     public TelemetrySink holdfastTelemetrySink(HoldfastProperties properties, DataSource dataSource) {
         Duration retention = properties.sink().retention() == null
-                ? Duration.ofDays(7) : properties.sink().retention();
+                ? DEFAULT_SINK_RETENTION : properties.sink().retention();
         return AdapterFactory.jdbcTelemetrySink(dataSource, properties.tablesPrefix(), retention);
     }
 

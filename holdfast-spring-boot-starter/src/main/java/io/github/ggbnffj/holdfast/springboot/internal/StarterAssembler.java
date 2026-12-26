@@ -63,6 +63,9 @@ public final class StarterAssembler {
     /** 默认每实例并发运行数。 */
     private static final int DEFAULT_MAX_RUNS = 500;
 
+    /** 默认开启自动接管。 */
+    private static final boolean DEFAULT_RECOVERY_ENABLED = true;
+
     /** 默认租约时长。 */
     private static final Duration DEFAULT_LEASE_TTL = Duration.ofSeconds(30);
 
@@ -307,7 +310,7 @@ public final class StarterAssembler {
                 .cancelGrace(cancelGrace)
                 .sessionQueueLimit(integer(properties.session().queueLimit(), DEFAULT_QUEUE_LIMIT))
                 .scanInterval(duration(properties.recovery().scanInterval(), DEFAULT_SCAN_INTERVAL))
-                .recoveryEnabled(bool(properties.recovery().enabled(), true))
+                .recoveryEnabled(bool(properties.recovery().enabled(), DEFAULT_RECOVERY_ENABLED))
                 .restartLimit(integer(properties.recovery().restartLimit(), DEFAULT_RESTART_LIMIT))
                 .toolTimeout(duration(properties.tools().timeout(), DEFAULT_TOOL_TIMEOUT))
                 .toolResultMaxBytes(integer(properties.tools().resultMaxBytes(), DEFAULT_TOOL_RESULT_MAX_BYTES))

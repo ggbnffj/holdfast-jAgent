@@ -1,0 +1,87 @@
+type io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics kind=interface modifiers=public abstract typeparams=- extends=- implements=- permits=-
+field io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics NONE:io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics public static final
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.callFinished(java.lang.String,int):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.callLeftBehind(java.lang.String,long,int):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.callStarted(java.lang.String,int):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.channelQueued(java.lang.String,int,int):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.channelWaitCompleted(java.lang.String,long):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.channelWaitTimedOut(java.lang.String,long):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.circuitOpened(java.lang.String,int,long):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.credentialResolved(java.lang.String,java.lang.String):void public default
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.lenient(io.github.ggbnffj.holdfast.model.openai.ModelLeniency):void public abstract
+method io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics.retryScheduled(java.lang.String,int,long,io.github.ggbnffj.holdfast.port.ModelErrorCategory):void public default
+type io.github.ggbnffj.holdfast.model.openai.ModelLeniency kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.model.openai.ModelLeniency> implements=- permits=-
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency UNKNOWN_EVENT
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency MISSING_USAGE
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency MISSING_FINISH_REASON
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency UNKNOWN_FINISH_REASON
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency UNEXPECTED_CONTENT_TYPE
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency MISSING_TOOL_INDEX
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency MISSING_TOOL_ID
+constant io.github.ggbnffj.holdfast.model.openai.ModelLeniency INCOMPLETE_TOOL_CALL
+method io.github.ggbnffj.holdfast.model.openai.ModelLeniency.valueOf(java.lang.String):io.github.ggbnffj.holdfast.model.openai.ModelLeniency public static
+method io.github.ggbnffj.holdfast.model.openai.ModelLeniency.values():io.github.ggbnffj.holdfast.model.openai.ModelLeniency[] public static
+type io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy maxConcurrentCalls:int
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy maxQueuedCalls:int
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy queueWaitTimeout:java.time.Duration
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy maxEndpointSwitches:int
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy circuitFailureThreshold:int
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy circuitOpenDuration:java.time.Duration
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy maxRateLimitRetries:int
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy(int,int,java.time.Duration,int,int,java.time.Duration,int) public
+field io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy UNLIMITED:int public static final = 2147483647
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.circuitFailureThreshold():int public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.circuitOpenDuration():java.time.Duration public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.defaults():io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy public static
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.hashCode():int public final
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.maxConcurrentCalls():int public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.maxEndpointSwitches():int public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.maxQueuedCalls():int public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.maxRateLimitRetries():int public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.permissive():io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy public static
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.queueWaitTimeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.port.ModelPort permits=-
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics,io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics,io.github.ggbnffj.holdfast.port.CredentialProvider,io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy,java.time.Duration) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics,io.github.ggbnffj.holdfast.port.CredentialProvider,io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy,java.time.Duration,io.github.ggbnffj.holdfast.model.openai.internal.DelayScheduler,java.util.function.LongSupplier) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel(io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics,io.github.ggbnffj.holdfast.port.CredentialProvider,java.time.Duration) public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiCompatibleModel.stream(io.github.ggbnffj.holdfast.port.ModelRequest):java.util.concurrent.Flow$Publisher<io.github.ggbnffj.holdfast.port.ModelChunk> public
+type io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig channel:java.lang.String
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig endpoints:java.util.List<java.net.URI>
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig model:java.lang.String
+component io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig apiKey:java.lang.String
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig(java.lang.String,java.net.URI,java.lang.String,java.lang.String) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig(java.lang.String,java.util.List<java.net.URI>,java.lang.String,java.lang.String) public
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig(java.net.URI,java.lang.String,java.lang.String) public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.apiKey():java.lang.String public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.baseUri():java.net.URI public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.endpoints():java.util.List<java.net.URI> public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.model():java.lang.String public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.toString():java.lang.String public
+type io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.port.ModelPriceTable permits=-
+method io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable.builder():io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable$Builder public static
+method io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable.costMicros(java.lang.String,io.github.ggbnffj.holdfast.port.Usage):long public
+type io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable$Builder kind=class modifiers=public final static typeparams=- extends=java.lang.Object implements=- permits=-
+method io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable$Builder.build():io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable$Builder.price(java.lang.String,double,double):io.github.ggbnffj.holdfast.model.openai.OpenAiPriceTable$Builder public
+type io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics permits=-
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics(java.lang.String,io.github.ggbnffj.holdfast.TelemetryEmitter) public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.callFinished(java.lang.String,int):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.callLeftBehind(java.lang.String,long,int):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.callStarted(java.lang.String,int):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.channelQueued(java.lang.String,int,int):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.channelWaitCompleted(java.lang.String,long):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.channelWaitTimedOut(java.lang.String,long):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.circuitOpened(java.lang.String,int,long):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.credentialResolved(java.lang.String,java.lang.String):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.lenient(io.github.ggbnffj.holdfast.model.openai.ModelLeniency):void public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiTelemetryDiagnostics.retryScheduled(java.lang.String,int,long,io.github.ggbnffj.holdfast.port.ModelErrorCategory):void public
