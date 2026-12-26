@@ -1,0 +1,61 @@
+frame MessageDelta
+event: MessageDelta
+data: {"type":"MessageDelta","sessionId":"s1","runId":"r1","text":"你好"}
+end
+frame RunStarted
+id: s1:3
+event: RunStarted
+data: {"type":"RunStarted","sessionId":"s1","runId":"r1","seq":3}
+end
+frame RunResuming
+id: s1:4
+event: RunResuming
+data: {"type":"RunResuming","sessionId":"s1","runId":"r1","seq":4}
+end
+frame RunSuspended
+event: RunSuspended
+data: {"type":"RunSuspended","sessionId":"s1","runId":"r1"}
+end
+frame MessageCompleted
+id: s1:5
+event: MessageCompleted
+data: {"type":"MessageCompleted","sessionId":"s1","runId":"r1","seq":5,"text":"答"}
+end
+frame ApprovalRequested
+id: s1:6
+event: ApprovalRequested
+data: {"type":"ApprovalRequested","sessionId":"s1","runId":"r1","seq":6,"callId":"c1","toolName":"writeNote","riskLevel":"WRITE","deadline":"2026-12-01T00:00:00Z"}
+end
+frame ApprovalDecided
+id: s1:7
+event: ApprovalDecided
+data: {"type":"ApprovalDecided","sessionId":"s1","runId":"r1","seq":7,"callId":"c1","status":"APPROVED","approverRef":"bob","reason":"同意","decidedAt":"2026-12-01T00:00:00Z"}
+end
+frame ToolStarted
+id: s1:8
+event: ToolStarted
+data: {"type":"ToolStarted","sessionId":"s1","runId":"r1","seq":8,"callId":"c1","toolName":"writeNote","status":"RUNNING"}
+end
+frame ToolCompleted
+id: s1:9
+event: ToolCompleted
+data: {"type":"ToolCompleted","sessionId":"s1","runId":"r1","seq":9,"callId":"c1","toolName":"writeNote","status":"SUCCEEDED"}
+end
+frame RunFinishing
+event: RunFinishing
+data: {"type":"RunFinishing","sessionId":"s1","runId":"r1","cause":"GOAL_REACHED"}
+end
+frame RunCompleted
+id: s1:10
+event: RunCompleted
+data: {"type":"RunCompleted","sessionId":"s1","runId":"r1","seq":10,"outcome":{"runId":"r1","sessionId":"s1","status":"COMPLETED","cause":"GOAL_REACHED","text":"答","usage":{"inputTokens":5,"outputTokens":8}}}
+end
+frame RunFailed
+id: s1:11
+event: RunFailed
+data: {"type":"RunFailed","sessionId":"s1","runId":"r1","seq":11,"outcome":{"runId":"r1","sessionId":"s1","status":"FAILED","cause":"CALL_FAILED","text":"","usage":{"inputTokens":5,"outputTokens":8}}}
+end
+frame RunCancelled
+event: RunCancelled
+data: {"type":"RunCancelled","sessionId":"s1","runId":"r1","outcome":{"runId":"r1","sessionId":"s1","status":"CANCELLED","cause":"CANCELLED","text":"","usage":{"inputTokens":5,"outputTokens":8}}}
+end

@@ -1,0 +1,8 @@
+type io.github.ggbnffj.holdfast.web.CallerResolver kind=interface modifiers=public abstract typeparams=- extends=- implements=- permits=-
+method io.github.ggbnffj.holdfast.web.CallerResolver.resolve(jakarta.servlet.http.HttpServletRequest):java.lang.String public abstract
+type io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration kind=class modifiers=public typeparams=- extends=java.lang.Object implements=- permits=-
+constructor io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration() public
+method io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration.holdfastAgentEndpoints(io.github.ggbnffj.holdfast.AgentClient,io.github.ggbnffj.holdfast.web.CallerResolver,io.github.ggbnffj.holdfast.web.internal.SseStreams):io.github.ggbnffj.holdfast.web.internal.AgentEndpoints public
+method io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration.holdfastCallerResolver():io.github.ggbnffj.holdfast.web.CallerResolver public
+method io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration.holdfastOperationsEndpoints(io.github.ggbnffj.holdfast.AgentClient,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.OperationsClient>,io.github.ggbnffj.holdfast.web.CallerResolver):io.github.ggbnffj.holdfast.web.internal.OperationsEndpoints public
+method io.github.ggbnffj.holdfast.web.HoldfastWebAutoConfiguration.holdfastSseStreams(org.springframework.beans.factory.ObjectProvider<com.fasterxml.jackson.databind.ObjectMapper>,org.springframework.core.env.Environment,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.TelemetryEmitter>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.EventBroadcast>):io.github.ggbnffj.holdfast.web.internal.SseStreams public

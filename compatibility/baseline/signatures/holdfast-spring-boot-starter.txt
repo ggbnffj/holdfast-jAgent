@@ -1,0 +1,420 @@
+type io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration kind=class modifiers=public typeparams=- extends=java.lang.Object implements=- permits=-
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration() public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastAgentClient(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,io.github.ggbnffj.holdfast.port.ExecutionStore,io.github.ggbnffj.holdfast.port.JsonCodec,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.AdmissionPermissionPolicy>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.ToolPermissionPolicy>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.ModelPriceTable>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.approval.ApprovalPolicy>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.approval.ApprovalNotifier>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.routing.RequestRouter>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.routing.ConfigVersion>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher>,org.springframework.beans.factory.config.ConfigurableListableBeanFactory,org.springframework.core.io.ResourceLoader,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.QuotaStore>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.BlobStore>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.EventBroadcast>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.port.TraceContextSource>,org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.replay.ReplayReportStore>,org.springframework.beans.factory.ObjectProvider<javax.sql.DataSource>):io.github.ggbnffj.holdfast.internal.runtime.Kernel public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastBlobStore(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,io.github.ggbnffj.holdfast.port.ExecutionStore):io.github.ggbnffj.holdfast.port.BlobStore public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastDataSource(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,org.springframework.core.env.Environment):javax.sql.DataSource public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastEventBroadcast(io.github.ggbnffj.holdfast.springboot.HoldfastProperties):io.github.ggbnffj.holdfast.port.EventBroadcast public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastExecutionStore(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,io.github.ggbnffj.holdfast.port.JsonCodec,javax.sql.DataSource):io.github.ggbnffj.holdfast.port.ExecutionStore public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastJsonCodec(org.springframework.beans.factory.ObjectProvider<com.fasterxml.jackson.databind.ObjectMapper>):io.github.ggbnffj.holdfast.port.JsonCodec public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastMicrometerTelemetry(org.springframework.context.ApplicationContext):io.github.ggbnffj.holdfast.TelemetryListener public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastOperationsClient(io.github.ggbnffj.holdfast.internal.runtime.Kernel):io.github.ggbnffj.holdfast.OperationsClient public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastQuotaStore(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,javax.sql.DataSource):io.github.ggbnffj.holdfast.port.QuotaStore public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastTaskClient(io.github.ggbnffj.holdfast.internal.runtime.Kernel):io.github.ggbnffj.holdfast.TaskClient public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastTelemetryDispatcher(org.springframework.beans.factory.ObjectProvider<io.github.ggbnffj.holdfast.TelemetryListener>):io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastTelemetrySink(io.github.ggbnffj.holdfast.springboot.HoldfastProperties,javax.sql.DataSource):io.github.ggbnffj.holdfast.TelemetrySink public
+method io.github.ggbnffj.holdfast.springboot.HoldfastAutoConfiguration.holdfastTraceContextSource(org.springframework.context.ApplicationContext,io.github.ggbnffj.holdfast.springboot.HoldfastProperties):io.github.ggbnffj.holdfast.port.TraceContextSource public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties models:java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties agents:java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties executor:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties session:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties lease:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties recovery:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties cancel:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties progress:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties tools:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties model:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties store:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties events:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties web:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties tablesPrefix:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties telemetry:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties approval:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties replay:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties dag:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties quota:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties redis:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties tracing:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties blob:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties sink:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties skills:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties(java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties>,java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties>,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties,java.lang.String,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.agents():java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.approval():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.blob():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.cancel():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.dag():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.events():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.executor():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.lease():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.model():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.models():java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.progress():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.quota():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.recovery():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.redis():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.replay():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.session():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.sink():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.skills():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.store():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.tablesPrefix():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.telemetry():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.tools():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.tracing():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties.web():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties systemPrompt:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties model:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties mode:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties tools:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties budget:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties whenBusy:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties noProgressTurns:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties chained:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties dag:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties(java.lang.String,java.lang.String,java.lang.String,java.util.List<java.lang.String>,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties,java.lang.String,java.lang.Integer,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.budget():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.chained():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.dag():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.mode():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.model():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.noProgressTurns():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.systemPrompt():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.tools():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$AgentProperties.whenBusy():java.lang.String public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties timeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties defaultPolicy:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties(java.time.Duration,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties.defaultPolicy():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties.timeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ApprovalProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties thresholdBytes:java.lang.Integer
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties(java.lang.Boolean,java.lang.Integer) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties.thresholdBytes():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BlobProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties maxTurns:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties maxToolCalls:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties maxTokens:java.lang.Long
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties maxWallClock:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties(java.lang.Integer,java.lang.Integer,java.lang.Long,java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.maxTokens():java.lang.Long public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.maxToolCalls():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.maxTurns():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.maxWallClock():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties grace:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties(java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties.grace():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$CancelProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties stages:java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties>
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties(java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties>) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties.stages():java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ChainedProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties nodes:java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties edges:java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties>
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties(java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties>,java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties>) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties.edges():java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties.nodes():java.util.List<io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagPlanProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties parallelism:java.lang.Integer
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties(java.lang.Integer) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties.parallelism():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties from:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties to:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties(java.lang.String,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties.from():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties.to():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EdgeProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties pollInterval:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties(java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties.pollInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$EventsProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties mode:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties maxConcurrentRuns:java.lang.Integer
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties(java.lang.String,java.lang.Integer) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties.maxConcurrentRuns():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties.mode():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ExecutorProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties instruction:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties targets:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties onInvalid:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties(java.lang.String,java.util.List<java.lang.String>,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.instruction():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.onInvalid():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.targets():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties ttl:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties heartbeat:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties(java.time.Duration,java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties.heartbeat():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$LeaseProperties.ttl():java.time.Duration public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties provider:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties baseUrl:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties apiKey:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties model:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties contextWindow:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties endpoints:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties maxConcurrentCalls:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties maxQueuedCalls:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties queueWait:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties maxEndpointSwitches:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties circuitFailureThreshold:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties circuitOpen:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties maxRateLimitRetries:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties apiKeys:java.util.List<java.lang.String>
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties(java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.Integer,java.util.List<java.lang.String>,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.util.List<java.lang.String>) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.apiKey():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.apiKeys():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.baseUrl():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.circuitFailureThreshold():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.circuitOpen():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.contextWindow():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.endpoints():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxConcurrentCalls():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxEndpointSwitches():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxQueuedCalls():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxRateLimitRetries():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.model():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.provider():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.queueWait():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties firstTokenTimeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties idleTimeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties totalTimeout:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties(java.time.Duration,java.time.Duration,java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.firstTokenTimeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.idleTimeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelTimeoutsProperties.totalTimeout():java.time.Duration public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties id:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties type:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties ref:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties inputs:java.util.Map<java.lang.String, java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties outputKey:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties write:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties timeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties maxRetries:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties budget:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties(java.lang.String,java.lang.String,java.lang.String,java.util.Map<java.lang.String, java.lang.String>,java.lang.String,java.lang.Boolean,java.time.Duration,java.lang.Integer,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.budget():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$BudgetProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.id():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.inputs():java.util.Map<java.lang.String, java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.maxRetries():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.outputKey():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.ref():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.timeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.type():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$NodeProperties.write():java.lang.Boolean public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties persistInterval:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties(java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties.persistInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ProgressProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties period:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties defaultTokens:java.lang.Long
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties defaultRuns:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties defaultConcurrency:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties estimateTokens:java.lang.Long
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties retention:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties failOpen:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties(java.lang.Boolean,java.lang.String,java.lang.Long,java.lang.Integer,java.lang.Integer,java.lang.Long,java.time.Duration,java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.defaultConcurrency():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.defaultRuns():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.defaultTokens():java.lang.Long public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.estimateTokens():java.lang.Long public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.failOpen():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.period():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.retention():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties scanInterval:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties restartLimit:java.lang.Integer
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties(java.lang.Boolean,java.time.Duration,java.lang.Integer) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.restartLimit():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.scanInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RecoveryProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties address:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties password:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties ssl:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties timeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties reconnectInterval:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties channel:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties(java.lang.Boolean,java.lang.String,java.lang.String,java.lang.Boolean,java.time.Duration,java.time.Duration,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.address():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.password():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.reconnectInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.ssl():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.timeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$RedisProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties retention:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties(java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties.retention():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ReplayProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties queueLimit:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties whenBusy:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties(java.lang.Integer,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties.queueLimit():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SessionProperties.whenBusy():java.lang.String public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties retention:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties(java.lang.Boolean,java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties.retention():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SinkProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties sources:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties required:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties allowed:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties explicitOnly:java.util.List<java.lang.String>
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties(java.util.List<java.lang.String>,java.util.List<java.lang.String>,java.util.List<java.lang.String>,java.util.List<java.lang.String>) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.allowed():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.explicitOnly():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.required():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.sources():java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$SkillsProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties name:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties model:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties systemPrompt:java.lang.String
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties tools:java.util.List<java.lang.String>
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties gate:io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties skippable:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties(java.lang.String,java.lang.String,java.lang.String,java.util.List<java.lang.String>,io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties,java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.gate():io.github.ggbnffj.holdfast.springboot.HoldfastProperties$GateProperties public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.model():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.name():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.skippable():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.systemPrompt():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StageProperties.tools():java.util.List<java.lang.String> public
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties connectionPoolSize:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties autoUpgrade:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties(java.lang.Integer,java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties.autoUpgrade():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties.connectionPoolSize():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$StoreProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties enabled:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties(java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TelemetryProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties timeout:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties resultMaxBytes:java.lang.Integer
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties parallelReadOnlyLimit:java.lang.Integer
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties(java.time.Duration,java.lang.Integer,java.lang.Integer) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.parallelReadOnlyLimit():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.resultMaxBytes():java.lang.Integer public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.timeout():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ToolsProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties enabled:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties(java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$TracingProperties.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties kind=record modifiers=public final static typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties enabled:java.lang.Boolean
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties basePath:java.lang.String
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties(java.lang.Boolean,java.lang.String) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties.basePath():java.lang.String public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties.enabled():java.lang.Boolean public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties.hashCode():int public final
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$WebProperties.toString():java.lang.String public final

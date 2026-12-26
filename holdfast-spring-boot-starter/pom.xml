@@ -84,6 +84,19 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- 兼容性配置默认值门禁需要读取 web 与 Redis 适配器的默认值，仅测试范围。 -->
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-web</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-store-redis</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>

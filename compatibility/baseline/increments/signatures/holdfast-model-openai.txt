@@ -1,0 +1,1 @@
+# holdfast-model-openai 公开签名兼容增量：只登记新增的类型、成员或方法。

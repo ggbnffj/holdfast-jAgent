@@ -110,6 +110,9 @@ public final class AdapterFactory {
     /** 默认表前缀。 */
     private static final String DEFAULT_TABLE_PREFIX = "agent";
 
+    /** 默认不自动升级表结构。 */
+    private static final boolean DEFAULT_AUTO_UPGRADE = false;
+
     /** 缺少存储适配器时的说明。 */
     private static final String STORE_MISSING = "没有可用的执行存储：请引入 holdfast-store-jdbc 依赖，"
             + "并配置 DataSource（如 spring.datasource.url）；或提供自己的 ExecutionStore Bean。";
@@ -155,7 +158,7 @@ public final class AdapterFactory {
             throw new IllegalStateException(STORE_MISSING, exception);
         }
         String prefix = tablePrefix == null || tablePrefix.isBlank() ? DEFAULT_TABLE_PREFIX : tablePrefix;
-        boolean upgrade = autoUpgrade != null && autoUpgrade;
+        boolean upgrade = autoUpgrade == null ? DEFAULT_AUTO_UPGRADE : autoUpgrade;
         try {
             Class<?> configClass = Class.forName(JDBC_CONFIG);
             Object config = configClass.getConstructor(String.class, boolean.class).newInstance(prefix, upgrade);

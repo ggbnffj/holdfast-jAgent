@@ -1,0 +1,1 @@
+# 后续票新增的 HTTP 错误映射登记在这里，格式与 baseline/http-errors.txt 相同。

@@ -1,0 +1,37 @@
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.port.BlobStore permits=-
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore(io.github.ggbnffj.holdfast.port.ExecutionStore,int) public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore.delete(java.lang.String):boolean public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore.get(java.lang.String):java.util.Optional<io.github.ggbnffj.holdfast.port.BlobRecord> public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore.maxBytes():int public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcBlobStore.put(java.lang.String,java.lang.String):io.github.ggbnffj.holdfast.port.BlobRecord public
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.port.QuotaStore permits=-
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore(javax.sql.DataSource,java.lang.String) public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.bind(java.lang.String,java.lang.String):void public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.deleteUsageBefore(java.time.Instant):int public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.release(java.lang.String,java.lang.String,java.time.Instant):void public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.reserve(io.github.ggbnffj.holdfast.port.QuotaStore$Request):io.github.ggbnffj.holdfast.port.QuotaStore$Decision public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.settle(java.lang.String,java.lang.String,java.time.Instant,long):java.util.Optional<io.github.ggbnffj.holdfast.port.QuotaUsage> public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.usage(java.lang.String,java.time.Instant):java.util.Optional<io.github.ggbnffj.holdfast.port.QuotaUsage> public
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.replay.ReplayReportStore permits=-
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore(javax.sql.DataSource,java.lang.String,io.github.ggbnffj.holdfast.port.JsonCodec) public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore.findByIdempotencyKey(java.lang.String):java.util.Optional<io.github.ggbnffj.holdfast.replay.ReplayReport> public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore.findByReplayRunId(io.github.ggbnffj.holdfast.port.RunId):java.util.Optional<io.github.ggbnffj.holdfast.replay.ReplayReport> public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore.save(io.github.ggbnffj.holdfast.replay.ReplayReport,java.lang.String):io.github.ggbnffj.holdfast.replay.ReplayReport public
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+component io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig tablePrefix:java.lang.String
+component io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig autoUpgrade:boolean
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig(java.lang.String,boolean) public
+field io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig DEFAULT_TABLE_PREFIX:java.lang.String public static final = "agent"
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.autoUpgrade():boolean public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.defaults():io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig public static
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.tablePrefix():java.lang.String public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig.toString():java.lang.String public final
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcStores kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=- permits=-
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcStores.create(javax.sql.DataSource,io.github.ggbnffj.holdfast.port.JsonCodec,io.github.ggbnffj.holdfast.store.jdbc.JdbcStoreConfig):io.github.ggbnffj.holdfast.port.ExecutionStore public static
+type io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink kind=class modifiers=public final typeparams=- extends=java.lang.Object implements=io.github.ggbnffj.holdfast.TelemetrySink permits=-
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink(javax.sql.DataSource,java.lang.String) public
+constructor io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink(javax.sql.DataSource,java.lang.String,java.time.Duration) public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink.failedCount():long public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink.onEvent(io.github.ggbnffj.holdfast.TelemetryEvent):void public

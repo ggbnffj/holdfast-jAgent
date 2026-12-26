@@ -1,0 +1,15 @@
+GET /agent/approvals
+GET /agent/reconciliations
+GET /agent/runs/{runId}
+GET /agent/runs/{runId}/events
+GET /agent/runs/{runId}/replay-report
+GET /agent/sessions/{id}
+GET /agent/sessions/{id}/entries
+POST /agent/approvals/decide
+POST /agent/runs
+POST /agent/runs/{runId}/cancel
+POST /agent/runs/{runId}/input
+POST /agent/runs/{runId}/reconcile
+POST /agent/runs/{runId}/replay
+POST /agent/sessions
+POST /agent/sessions/{id}/messages
