@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.springboot;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 import java.time.Duration;
 import java.util.List;
@@ -65,18 +66,50 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
 
     /**
      * 一个模型渠道的配置。
+     *
+     * 生成参数三项都是可选的：思考强度支持 none/low/high/max，温度限定在零到二之间的有限值，
+     * 最大输出必须是正整数；未配置时请求体不出现对应字段，保持旧行为。
      */
     public record ModelProperties(String provider, String baseUrl, String apiKey, String model,
             Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
             Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
-            Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys) {
+            Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys,
+            String reasoningEffort, Double temperature, Integer maxOutputTokens) {
 
         /**
-         * 冻结端点与备用密钥列表。
+         * 冻结端点与备用密钥列表。规范构造显式标注构造绑定，旧构造只供代码直接调用。
          */
+        @ConstructorBinding
         public ModelProperties {
             endpoints = endpoints == null ? List.of() : List.copyOf(endpoints);
             apiKeys = apiKeys == null ? List.of() : List.copyOf(apiKeys);
+        }
+
+        /**
+         * 不带生成参数的旧构造，保留给旧宿主与测试；三项生成参数都为空，请求体不出现对应字段。
+         *
+         * @param provider                协议
+         * @param baseUrl                 根地址
+         * @param apiKey                  密钥
+         * @param model                   模型名
+         * @param contextWindow           上下文窗口
+         * @param endpoints               端点列表
+         * @param maxConcurrentCalls      渠道并发上限
+         * @param maxQueuedCalls          渠道等待队列上限
+         * @param queueWait               等待超时
+         * @param maxEndpointSwitches     最多换端点次数
+         * @param circuitFailureThreshold 熔断阈值
+         * @param circuitOpen             熔断时长
+         * @param maxRateLimitRetries     限流重试上限
+         * @param apiKeys                 备用密钥列表
+         */
+        public ModelProperties(String provider, String baseUrl, String apiKey, String model,
+                Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
+                Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
+                Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys) {
+            this(provider, baseUrl, apiKey, model, contextWindow, endpoints, maxConcurrentCalls, maxQueuedCalls,
+                    queueWait, maxEndpointSwitches, circuitFailureThreshold, circuitOpen, maxRateLimitRetries,
+                    apiKeys, null, null, null);
         }
     }
 

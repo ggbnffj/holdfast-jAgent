@@ -229,6 +229,14 @@ holdfast:
 
 密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供。全部配置键（一期与二期）见公开面清单，默认值与绑定行为由 starter 的配置测试守住。
 
+模型渠道还可选配三项生成参数：`reasoning-effort` 去首尾空白、转小写后只接受 `none`、`low`、`high`、`max`，
+`temperature` 取 0 到 2 之间的有限值，`max-output-tokens` 取正整数。未配置时请求体不出现 `reasoning_effort`、
+`temperature`、`max_tokens`，与旧行为等价；显式配置 0 温度仍会发送。非法值在构造渠道配置或启动时失败，不会发出请求。
+
+模型输入按字符计、生成上限按 token 计，二者不互换。单条工具结果进入模型输入时，输入预算不超过 32,000 字符取 4,000 字符上限；
+更大时取输入预算的八分之一向下取整且至多 32,000 字符，保留头尾与截断标识，只裁剪模型输入投影，不改写条目或拆散工具调用与结果；
+整体输入预算仍优先。
+
 ### 定义工具
 
 在业务方法上加 `@AgentTool`，参数用 `@ToolParam` 描述。只读工具默认免确认、可重放；写工具默认需要人工确认，
@@ -280,6 +288,7 @@ RunHandle handle = client.start(RunSpec.builder()
 | 前缀 | 作用 |
 | --- | --- |
 | `holdfast.models` | 模型渠道：协议、地址、密钥、模型名、上下文窗口、并发与端点 |
+| `holdfast.models.*.reasoning-effort`、`temperature`、`max-output-tokens` | 渠道可选生成参数：思考强度、采样温度与最大输出；未配置时请求体不出现对应字段 |
 | `holdfast.agents` | 智能体：提示词、模型、工具白名单、编排（ReAct/Chained/DAG）、预算、繁忙策略 |
 | `holdfast.executor.*` | 线程模式与每实例并发运行上限 |
 | `holdfast.session.*` | 每会话排队上限与默认繁忙策略 |

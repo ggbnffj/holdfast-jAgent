@@ -204,8 +204,10 @@ public final class AdapterFactory {
             throw new IllegalStateException(MODEL_MISSING, exception);
         }
         try {
-            Object config = configClass.getConstructor(String.class, List.class, String.class, String.class)
-                    .newInstance(channel, endpoints, model, properties.apiKey());
+            Object config = configClass.getConstructor(String.class, List.class, String.class, String.class,
+                            String.class, Double.class, Integer.class)
+                    .newInstance(channel, endpoints, model, properties.apiKey(), properties.reasoningEffort(),
+                            properties.temperature(), properties.maxOutputTokens());
             Object policy = policy(policyClass, properties);
             Object diagnostics = diagnostics(channel, emitter);
             ConfigCredentials credentials = new ConfigCredentials(Map.of(channel,

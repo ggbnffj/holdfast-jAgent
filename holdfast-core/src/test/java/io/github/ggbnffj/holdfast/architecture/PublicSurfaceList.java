@@ -34,6 +34,9 @@ public final class PublicSurfaceList {
      */
     public static final Set<String> DESIGN_PROPERTY_KEYS = Set.of(
             "holdfast.models",
+            "holdfast.models.*.reasoning-effort",
+            "holdfast.models.*.temperature",
+            "holdfast.models.*.max-output-tokens",
             "holdfast.agents",
             "holdfast.executor.mode",
             "holdfast.executor.max-concurrent-runs",
