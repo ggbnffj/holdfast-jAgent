@@ -14,8 +14,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * 测试接缝说明：
  * 从 HoldfastProperties 的记录结构推导属性键，与设计里的一期与二期清单逐项比较；
- * models 与 agents 是名称到对象的映射，按设计清单只登记组键，内部字段由装配测试逐项验证。
- * 二期分组只有属性骨架，行为在对应实现票接入；三期键仍不得提前绑定。
+ * models 与 agents 是名称到对象的映射，按设计清单只登记组键，渠道生成参数三项按通配键单独登记，
+ * 其余内部字段由装配测试逐项验证。二期分组只有属性骨架，行为在对应实现票接入；三期键仍不得提前绑定。
  *
  * @author liushuo
  * @date 2026/12/07
@@ -24,6 +24,10 @@ class HoldfastConfigKeysTest {
 
     /** 设计承诺的配置项，与公开面清单的对照测试共用同一份常量。 */
     private static final Set<String> DESIGN_KEYS = PublicSurfaceList.DESIGN_PROPERTY_KEYS;
+
+    /** 渠道生成参数的三项字段名，按 models 映射的通配键登记。 */
+    private static final Set<String> MODEL_GENERATION_FIELDS = Set.of(
+            "reasoning-effort", "temperature", "max-output-tokens");
 
     @Test
     void boundKeysShouldMatchThePhaseOneAndTwoDesignList() {
@@ -53,6 +57,14 @@ class HoldfastConfigKeysTest {
                 }
             } else {
                 keys.add(group);
+                if ("models".equals(component.getName())) {
+                    for (RecordComponent nested : HoldfastProperties.ModelProperties.class.getRecordComponents()) {
+                        String name = kebab(nested.getName());
+                        if (MODEL_GENERATION_FIELDS.contains(name)) {
+                            keys.add(group + ".*." + name);
+                        }
+                    }
+                }
             }
         }
         return keys;
