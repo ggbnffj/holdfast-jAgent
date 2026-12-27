@@ -13,15 +13,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
- * 同渠道多密钥的凭据提供者骨架：健康标记与轮换。
+ * 同渠道多密钥的凭据提供者：健康标记与轮换。
  *
  * 职责说明：
  * 一个渠道可以配置多个密钥，解析时按轮询返回下一个健康密钥；调用失败时把密钥标记为不健康，
- * 冷却到期后自动恢复。渠道只有一个密钥时行为与直接读配置相同，不改变既有部署。
+ * 冷却到期后自动恢复，调用成功时清除不健康标记。渠道只有一个密钥时行为与直接读配置相同，不改变既有部署。
+ * 模型适配器只在宿主显式开启凭据故障切换且这里声明渠道有多个密钥时，才在首个增量之前按错误类别切换。
  *
  * 约束说明：
- * 属于二期 P2 骨架，默认不由 starter 装配；宿主显式构造并交给模型适配器后才生效。
- * 不写日志、不缓存解析结果；密钥本身不得出现在日志、遥测或条目里。
+ * 默认不由 starter 装配；宿主显式打开渠道配置 credential-failover 时，starter 用主密钥与备用密钥装配它，
+ * 宿主也可以显式构造后交给模型适配器。冷却时长与时钟在构造时固定；不写日志、不缓存解析结果；
+ * 密钥本身不得出现在日志、遥测或条目里。
  *
  * @author liushuo
  * @date 2026/12/09
@@ -90,6 +92,7 @@ public final class KeyPoolCredentialProvider implements CredentialProvider {
      * @param channel 渠道名
      * @param key     密钥
      */
+    @Override
     public void reportSuccess(String channel, String key) {
         Pool pool = pools.get(channel);
         if (pool != null) {
@@ -103,6 +106,7 @@ public final class KeyPoolCredentialProvider implements CredentialProvider {
      * @param channel 渠道名
      * @param key     密钥
      */
+    @Override
     public void reportFailure(String channel, String key) {
         Pool pool = pools.get(channel);
         if (pool != null) {
@@ -116,6 +120,7 @@ public final class KeyPoolCredentialProvider implements CredentialProvider {
      * @param channel 渠道名
      * @return 多于一个密钥时为 true
      */
+    @Override
     public boolean multiple(String channel) {
         Pool pool = pools.get(channel);
         return pool != null && pool.keys.size() > 1;

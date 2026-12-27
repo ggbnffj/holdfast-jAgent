@@ -103,6 +103,13 @@ final class FakeModelServer implements AutoCloseable {
     }
 
     /**
+     * 丢掉还没用到的脚本，让同一个服务端可以按新脚本再跑一遍。
+     */
+    void clearReplies() {
+        replies.clear();
+    }
+
+    /**
      * 收到的全部请求，按到达顺序。
      *
      * @return 请求列表

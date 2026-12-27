@@ -53,9 +53,9 @@ class CompatibilityConfigDefaultsTest {
     /** 配置默认值基线文件。 */
     private static final String CONFIG_DEFAULTS = "config-defaults.txt";
 
-    /** 渠道生成参数的三项字段名，按 models 映射的通配键登记。 */
-    private static final Set<String> MODEL_GENERATION_FIELDS = Set.of(
-            "reasoning-effort", "temperature", "max-output-tokens");
+    /** 渠道配置里按 models 映射的通配键登记的字段名：生成参数三项与凭据故障切换两项。 */
+    private static final Set<String> MODEL_WILDCARD_FIELDS = Set.of(
+            "reasoning-effort", "temperature", "max-output-tokens", "api-keys", "credential-failover");
 
     @Test
     void configDefaultsShouldKeepThePhaseTwoBaseline() {
@@ -95,7 +95,7 @@ class CompatibilityConfigDefaultsTest {
                 if ("models".equals(component.getName())) {
                     for (RecordComponent nested : HoldfastProperties.ModelProperties.class.getRecordComponents()) {
                         String name = kebab(nested.getName());
-                        if (MODEL_GENERATION_FIELDS.contains(name)) {
+                        if (MODEL_WILDCARD_FIELDS.contains(name)) {
                             keys.add(group + ".*." + name);
                         }
                     }
@@ -118,6 +118,11 @@ class CompatibilityConfigDefaultsTest {
         values.put("holdfast.models.*.reasoning-effort", "(none)");
         values.put("holdfast.models.*.temperature", "(none)");
         values.put("holdfast.models.*.max-output-tokens", "(none)");
+        HoldfastProperties.ModelProperties model = boundModel();
+        values.put("holdfast.models.*.api-keys", text(model.apiKeys()));
+        values.put("holdfast.models.*.credential-failover", text(invokePrivate(AdapterFactory.class,
+                "credentialFailover", new Class<?>[] {HoldfastProperties.ModelProperties.class},
+                new Object[] {model})));
         values.put("holdfast.agents", "<required>");
         values.put("holdfast.executor.mode", lower(invokePrivate(StarterAssembler.class, "threadMode",
                 new Class<?>[] {String.class}, new Object[] {null})));
@@ -200,6 +205,17 @@ class CompatibilityConfigDefaultsTest {
     private static QuotaPolicy quotaPolicy(HoldfastProperties properties) {
         return (QuotaPolicy) invokePrivate(StarterAssembler.class, "quotaPolicy",
                 new Class<?>[] {HoldfastProperties.class}, new Object[] {properties});
+    }
+
+    /**
+     * 只配置了地址的一个模型渠道，其余字段都不写，用来读取渠道字段的绑定默认值。
+     *
+     * @return 绑定后的渠道配置
+     */
+    private static HoldfastProperties.ModelProperties boundModel() {
+        HoldfastProperties properties = bind(Map.of("holdfast.tables-prefix", "agent",
+                "holdfast.models.default.base-url", "http://127.0.0.1:1/v1"));
+        return properties.models().get("default");
     }
 
     /**

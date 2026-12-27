@@ -133,13 +133,17 @@ class io.github.ggbnffj.holdfast.port.TraceContext
 class io.github.ggbnffj.holdfast.port.TraceContextSource
 class io.github.ggbnffj.holdfast.port.Usage
 
-# 模型接入：渠道与智能体按名称配置，至少各配一个。渠道含协议、地址、密钥、模型名、上下文窗口、
-# 并发上限与端点列表；智能体含提示词、模型、工具、编排与预算。
+# 模型接入：渠道与智能体按名称配置，至少各配一个。渠道含协议、地址、主密钥与备用密钥列表、
+# 模型名、上下文窗口、并发上限、端点列表与凭据故障切换开关（credential-failover，默认关闭）；
+# 智能体含提示词、模型、工具、编排与预算。
 # 渠道可选生成参数三项：思考强度、采样温度与最大输出；未配置时请求体不出现对应字段。
+# 备用密钥列表 api-keys 默认为空；只有显式打开 credential-failover 且密钥多于一个时才参与同渠道多凭据故障切换。
 property holdfast.models
 property holdfast.models.*.reasoning-effort
 property holdfast.models.*.temperature
 property holdfast.models.*.max-output-tokens
+property holdfast.models.*.api-keys
+property holdfast.models.*.credential-failover
 property holdfast.agents
 
 # 模型调用治理：首字、空闲与总三种超时由内核用单调时钟计量，HTTP 客户端自带的超时只作兜底。

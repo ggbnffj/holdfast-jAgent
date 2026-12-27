@@ -1,9 +1,13 @@
 # holdfast-spring-boot-starter 公开签名兼容增量：只登记新增的类型、成员或方法。
 # ticket 05：模型渠道配置新增三项可选生成参数；原十三参构造保留为显式构造。
+# ticket 09：模型渠道配置新增凭据故障切换开关；新增十七参规范构造，ticket 05 的十六参构造与冻结基线的十三参构造都保留。
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties credentialFailover:java.lang.Boolean
 component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties maxOutputTokens:java.lang.Integer
 component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties reasoningEffort:java.lang.String
 component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties temperature:java.lang.Double
 constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties(java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.Integer,java.util.List<java.lang.String>,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.util.List<java.lang.String>,java.lang.String,java.lang.Double,java.lang.Integer) public
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties(java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.Integer,java.util.List<java.lang.String>,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.lang.Integer,java.time.Duration,java.lang.Integer,java.util.List<java.lang.String>,java.lang.String,java.lang.Double,java.lang.Integer,java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.credentialFailover():java.lang.Boolean public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxOutputTokens():java.lang.Integer public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.reasoningEffort():java.lang.String public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.temperature():java.lang.Double public

@@ -5,3 +5,7 @@ constructor io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig(java.lang.
 method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.maxOutputTokens():java.lang.Integer public
 method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.reasoningEffort():java.lang.String public
 method io.github.ggbnffj.holdfast.model.openai.OpenAiModelConfig.temperature():java.lang.Double public
+# ticket 09：渠道治理参数新增凭据故障切换开关（默认关闭）；原七参构造保留为显式构造。
+component io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy credentialFailover:boolean
+constructor io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy(int,int,java.time.Duration,int,int,java.time.Duration,int,boolean) public
+method io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy.credentialFailover():boolean public
