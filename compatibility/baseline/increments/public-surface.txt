@@ -10,3 +10,6 @@ property holdfast.quota.temporary-ttl
 property holdfast.quota.scan-interval
 class io.github.ggbnffj.holdfast.port.ModelChannelConfig
 class io.github.ggbnffj.holdfast.port.ModelChannelFactory
+# ticket 07：回放报告的配置来源类别与按渠道列出的来源条目，均为加法。
+class io.github.ggbnffj.holdfast.replay.ReplayChannelConfig
+class io.github.ggbnffj.holdfast.replay.ReplayConfigSource

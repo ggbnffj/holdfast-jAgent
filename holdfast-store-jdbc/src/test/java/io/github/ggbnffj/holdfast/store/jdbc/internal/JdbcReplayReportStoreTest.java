@@ -1,11 +1,14 @@
 package io.github.ggbnffj.holdfast.store.jdbc.internal;
 
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayChannelConfig;
+import io.github.ggbnffj.holdfast.replay.ReplayConfigSource;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import io.github.ggbnffj.holdfast.store.jdbc.JdbcReplayReportStore;
@@ -97,6 +100,25 @@ class JdbcReplayReportStoreTest {
         assertThat(store.findByReplayRunId(new RunId("999"))).isEmpty();
         assertThat(store.findByIdempotencyKey("missing")).isEmpty();
         assertThat(store.findByIdempotencyKey(" ")).isEmpty();
+    }
+
+    @Test
+    void shouldShareConfigSourceReportsAcrossStoreInstances() {
+        JdbcReplayReportStore other = new JdbcReplayReportStore(database.dataSource(), database.prefix(),
+                new SimpleJsonCodec());
+        ReplayReport report = new ReplayReport(new RunId("100"), new RunId("200"), new SessionId("300"),
+                ReplayMode.HALF, RunStatus.COMPLETED, FinishCause.GOAL_REACHED, new Usage(7, 8), true, true,
+                false, List.of(), List.of(), 15L, null,
+                List.of(new ReplayChannelConfig("default", ReplayConfigSource.CANDIDATE,
+                        new ModelChannelConfig("default", "model-c", "low", 0.7, 2000, 40_000, 80_000, "1")),
+                        new ReplayChannelConfig("backup", ReplayConfigSource.UNKNOWN,
+                                ModelChannelConfig.unknown("backup"))),
+                List.of("渠道有效配置未知"));
+
+        store.save(report, "key-source");
+
+        assertThat(other.findByIdempotencyKey("key-source")).contains(report);
+        assertThat(other.findByReplayRunId(new RunId("200"))).contains(report);
     }
 
     /**

@@ -875,7 +875,19 @@ public final class Kernel implements AgentClient {
      * @return 回放报告
      */
     ReplayReport replay(RunId runId, ReplayMode mode) {
-        return new ReplayEngine(this).replay(runId, mode);
+        return replay(runId, mode, Map.of());
+    }
+
+    /**
+     * 回放一次已经结束的运行，半量回放与只读实跑可以使用宿主为本次回放显式指定的候选渠道配置。
+     *
+     * @param runId             原运行标识
+     * @param mode              回放模式
+     * @param candidateChannels 候选渠道配置，按渠道名索引；全量回放忽略
+     * @return 回放报告
+     */
+    ReplayReport replay(RunId runId, ReplayMode mode, Map<String, ModelChannelConfig> candidateChannels) {
+        return new ReplayEngine(this).replay(runId, mode, candidateChannels);
     }
 
     /**
@@ -2000,11 +2012,23 @@ public final class Kernel implements AgentClient {
      * @throws IllegalStateException 配置快照取不回
      */
     PinnedChannels pinnedChannels(ConfigSnapshotHash hash) {
+        return pinnedChannels(hash, Map.of());
+    }
+
+    /**
+     * 为一个运行构造按快照还原模型与输入预算的解析器，回放时允许带显式候选渠道配置。
+     *
+     * @param hash       运行钉住的配置快照哈希
+     * @param candidates 候选渠道配置，按渠道名索引，可以为空映射
+     * @return 钉住的渠道解析器
+     * @throws IllegalStateException 配置快照取不回
+     */
+    PinnedChannels pinnedChannels(ConfigSnapshotHash hash, Map<String, ModelChannelConfig> candidates) {
         ConfigSnapshot snapshot = configSnapshot(hash);
         if (snapshot == null) {
             throw new IllegalStateException(SNAPSHOT_ABSENT + hash.value());
         }
-        return new PinnedChannels(this, snapshot);
+        return new PinnedChannels(this, snapshot, candidates);
     }
 
     /**

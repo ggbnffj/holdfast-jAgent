@@ -5,6 +5,7 @@ import io.github.ggbnffj.holdfast.Budget;
 import io.github.ggbnffj.holdfast.RunHandle;
 import io.github.ggbnffj.holdfast.RunSpec;
 import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
+import io.github.ggbnffj.holdfast.internal.port.InMemoryReplayReportStore;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
@@ -168,6 +169,82 @@ class ReplayOperationsTest {
         assertThat(report.replayRunId()).isNull();
         assertThat(report.failureReason()).contains("配置快照缺失");
         assertThatThrownBy(() -> facade.replayReport(run.runId())).isInstanceOf(NoSuchElementException.class);
+    }
+
+    @Test
+    void shouldQueryReportsAcrossInstancesAndKeepASingleWinnerForTheSameKey() {
+        model.willReply(ANSWER, new Usage(3, 4));
+        RunRecord original = run();
+        InMemoryReplayReportStore shared = new InMemoryReplayReportStore();
+        Kernel firstKernel = kernelWith(shared);
+        OperationsFacade first = new OperationsFacade(firstKernel);
+        ReplayReport firstReport;
+        try {
+            firstReport = first.replay(original.runId(), ReplayMode.FULL, SCOPE, "key-1");
+        } finally {
+            firstKernel.shutdown();
+        }
+        assertThat(firstReport.completed()).isTrue();
+        assertThat(shared.findByReplayRunId(firstReport.replayRunId())).contains(firstReport);
+        int requestsAfterFirst = model.requests().size();
+
+        Kernel secondKernel = kernelWith(shared);
+        OperationsFacade second = new OperationsFacade(secondKernel);
+        try {
+            assertThat(second.replayReport(firstReport.replayRunId())).isEqualTo(firstReport);
+
+            ReplayReport winner = second.replay(original.runId(), ReplayMode.FULL, SCOPE, "key-1");
+
+            assertThat(winner.replayRunId()).isEqualTo(firstReport.replayRunId());
+            assertThat(shared.findByReplayRunId(winner.replayRunId())).contains(firstReport);
+            assertThat(model.requests()).hasSize(requestsAfterFirst);
+        } finally {
+            secondKernel.shutdown();
+        }
+    }
+
+    @Test
+    void shouldNotPersistAPreflightFailureWithoutAReplayRunId() {
+        InMemoryReplayReportStore shared = new InMemoryReplayReportStore();
+        Kernel target = kernelWith(shared);
+        try {
+            OperationsFacade targetFacade = new OperationsFacade(target);
+            var session = store.createSession(AGENT_KEY, CALLER, clock.now());
+            var run = store.admitRun(session.sessionId(), new ExecutionStore.RunDraft(CALLER, null,
+                    new ConfigSnapshotHash("missing-config"), QUESTION, clock.now(), SCOPE), 8).run();
+
+            ReplayReport report = targetFacade.replay(run.runId(), ReplayMode.FULL, SCOPE, "key-missing");
+
+            assertThat(report.replayRunId()).isNull();
+            String runValue = run.runId().value();
+            String storedKey = runValue.length() + ":" + runValue + ":key-missing";
+            assertThat(shared.findByReplayRunId(run.runId())).isEmpty();
+            assertThat(shared.findByIdempotencyKey(storedKey)).isEmpty();
+            assertThatThrownBy(() -> targetFacade.replayReport(run.runId()))
+                    .isInstanceOf(NoSuchElementException.class);
+        } finally {
+            target.shutdown();
+        }
+    }
+
+    /**
+     * 用共享的回放报告存储构造第二个内核实例。
+     *
+     * @param shared 共享的回放报告存储
+     * @return 内核
+     */
+    private Kernel kernelWith(InMemoryReplayReportStore shared) {
+        return Kernel.builder()
+                .executionStore(store)
+                .clock(clock)
+                .executor(Runnable::run)
+                .scanInterval(Duration.ZERO)
+                .leaseRenewInterval(Duration.ZERO)
+                .jsonCodec(new SimpleJsonCodec())
+                .model(CHANNEL, model)
+                .agent(definition())
+                .replayReportStore(shared)
+                .build();
     }
 
     @Test

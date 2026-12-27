@@ -10,6 +10,7 @@ import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
 import io.github.ggbnffj.holdfast.port.RunAttemptRecord;
@@ -237,8 +238,18 @@ public final class OperationsFacade implements OperationsClient {
      */
     @Override
     public ReplayReport replay(RunId runId, ReplayMode mode, String scopeRef, String idempotencyKey) {
+        return replay(runId, mode, scopeRef, idempotencyKey, Map.of());
+    }
+
+    /**
+     * 从一次已结束的运行生成回放，半量回放与只读实跑可以使用显式指定的候选渠道配置。接口说明见管理类操作门面。
+     */
+    @Override
+    public ReplayReport replay(RunId runId, ReplayMode mode, String scopeRef, String idempotencyKey,
+            Map<String, ModelChannelConfig> candidateChannels) {
         Objects.requireNonNull(runId, "运行标识不能为空");
         Objects.requireNonNull(mode, "回放模式不能为空");
+        Map<String, ModelChannelConfig> candidates = ReplayEngine.validateCandidates(candidateChannels);
         RunRecord original = store.run(runId)
                 .orElseThrow(() -> new NoSuchElementException("运行不存在：" + runId.value()));
         String originalScope = original.scopeRef();
@@ -246,7 +257,7 @@ public final class OperationsFacade implements OperationsClient {
             throw new IllegalArgumentException(SCOPE_MISMATCH);
         }
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            return executeReplay(runId, mode);
+            return executeReplay(runId, mode, candidates);
         }
         String key = idempotencyKeyOf(runId, idempotencyKey);
         if (replayReportStore != null) {
@@ -254,7 +265,7 @@ public final class OperationsFacade implements OperationsClient {
             if (existing.isPresent()) {
                 return remember(existing.get());
             }
-            ReplayReport report = executeReplay(runId, mode);
+            ReplayReport report = executeReplay(runId, mode, candidates);
             if (report.replayRunId() == null) {
                 return report;
             }
@@ -265,7 +276,7 @@ public final class OperationsFacade implements OperationsClient {
             if (existing != null) {
                 return existing;
             }
-            ReplayReport report = executeReplay(runId, mode);
+            ReplayReport report = executeReplay(runId, mode, candidates);
             replayIdempotency.put(key, report);
             return report;
         }
@@ -319,12 +330,14 @@ public final class OperationsFacade implements OperationsClient {
     /**
      * 执行一次回放并缓存报告。
      *
-     * @param runId 原运行标识
-     * @param mode  回放模式
+     * @param runId             原运行标识
+     * @param mode              回放模式
+     * @param candidateChannels 候选渠道配置，按渠道名索引
      * @return 回放报告
      */
-    private ReplayReport executeReplay(RunId runId, ReplayMode mode) {
-        return remember(kernel.replay(runId, mode));
+    private ReplayReport executeReplay(RunId runId, ReplayMode mode,
+            Map<String, ModelChannelConfig> candidateChannels) {
+        return remember(kernel.replay(runId, mode, candidateChannels));
     }
 
     /**

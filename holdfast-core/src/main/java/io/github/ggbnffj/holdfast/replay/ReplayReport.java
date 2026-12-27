@@ -11,27 +11,44 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 回放报告：一次回放的条目差异、结束原因、用量、工具调用与材料匹配情况。
+ * 回放报告：一次回放的条目差异、结束原因、用量、工具调用、渠道配置来源、限制与材料匹配情况。
  *
  * 职责说明：
  * 报告只读取回放会话的事实，不改动原会话。全量回放的条目差异是断言结果；半回放与只读实跑的差异
  * 只作说明，因为真实模型的输出本来就可能不同。材料缺失、哈希不匹配或版本不兼容时，
- * 报告给出明确的失败说明，不猜、不静默降级。
+ * 报告给出明确的失败说明，不猜、不静默降级。渠道配置来源区分历史还原、显式候选与未知，
+ * 限制说明旧快照缺字段等无法完整还原的边界。
  *
  * 约束说明：
  * 回放材料不足时回放标识与回放会话标识为空，仍然返回报告。工具调用列出录制或真实执行的结果来源，
- * 以及是否与回放里的结果条目配对。
+ * 以及是否与回放里的结果条目配对。渠道配置只含模型标识、生成参数与预算，不含凭据或端点地址。
  *
+ * @param originalRunId      原运行标识
+ * @param replayRunId        回放运行标识，材料校验失败时为空
+ * @param replaySessionId    回放会话标识，材料校验失败时为空
+ * @param mode               回放模式
+ * @param status             回放终态
+ * @param finishCause        回放结束原因
+ * @param usage              回放累计用量
+ * @param configHashMatched  配置快照哈希是否与运行钉住的哈希一致
+ * @param skillHashMatched   技能哈希是否与配置快照一致
+ * @param entriesMatch       回放条目序列是否与原运行一致
+ * @param entryDifferences   条目差异列表，一致时为空
+ * @param toolCalls          工具调用对比，按发生顺序
+ * @param elapsedMillis      回放耗时毫秒数
+ * @param failureReason      失败说明，成功时为空
+ * @param channelConfigs     实际引用的每个渠道的配置来源与生效配置，旧报告为空
+ * @param limitations        限制说明，例如旧快照缺少渠道有效配置，没有限制时为空
  * @author liushuo
  * @date 2026/12/08
  */
 public record ReplayReport(RunId originalRunId, RunId replayRunId, SessionId replaySessionId, ReplayMode mode,
         RunStatus status, FinishCause finishCause, Usage usage, boolean configHashMatched, boolean skillHashMatched,
         boolean entriesMatch, List<EntryDifference> entryDifferences, List<ToolReplay> toolCalls, long elapsedMillis,
-        String failureReason) {
+        String failureReason, List<ReplayChannelConfig> channelConfigs, List<String> limitations) {
 
     /**
-     * 校验回放模式、终态、结束原因与用量存在，把两个列表冻结成不可变副本。
+     * 校验回放模式、终态、结束原因与用量存在，把四个列表冻结成不可变副本；空列表归一为空列表。
      */
     public ReplayReport {
         Objects.requireNonNull(originalRunId, "原运行标识不能为空");
@@ -44,6 +61,35 @@ public record ReplayReport(RunId originalRunId, RunId replayRunId, SessionId rep
         }
         entryDifferences = entryDifferences == null ? List.of() : List.copyOf(entryDifferences);
         toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+        channelConfigs = channelConfigs == null ? List.of() : List.copyOf(channelConfigs);
+        limitations = limitations == null ? List.of() : List.copyOf(limitations);
+    }
+
+    /**
+     * 不带渠道配置来源与限制说明的回放报告，兼容只关心条目差异、结束原因、用量与工具调用的旧调用方与旧报告。
+     *
+     * @param originalRunId     原运行标识
+     * @param replayRunId       回放运行标识，材料校验失败时为空
+     * @param replaySessionId   回放会话标识，材料校验失败时为空
+     * @param mode              回放模式
+     * @param status            回放终态
+     * @param finishCause       回放结束原因
+     * @param usage             回放累计用量
+     * @param configHashMatched 配置快照哈希是否与运行钉住的哈希一致
+     * @param skillHashMatched  技能哈希是否与配置快照一致
+     * @param entriesMatch      回放条目序列是否与原运行一致
+     * @param entryDifferences  条目差异列表，一致时为空
+     * @param toolCalls         工具调用对比，按发生顺序
+     * @param elapsedMillis     回放耗时毫秒数
+     * @param failureReason     失败说明，成功时为空
+     */
+    public ReplayReport(RunId originalRunId, RunId replayRunId, SessionId replaySessionId, ReplayMode mode,
+            RunStatus status, FinishCause finishCause, Usage usage, boolean configHashMatched, boolean skillHashMatched,
+            boolean entriesMatch, List<EntryDifference> entryDifferences, List<ToolReplay> toolCalls,
+            long elapsedMillis, String failureReason) {
+        this(originalRunId, replayRunId, replaySessionId, mode, status, finishCause, usage, configHashMatched,
+                skillHashMatched, entriesMatch, entryDifferences, toolCalls, elapsedMillis, failureReason, List.of(),
+                List.of());
     }
 
     /**

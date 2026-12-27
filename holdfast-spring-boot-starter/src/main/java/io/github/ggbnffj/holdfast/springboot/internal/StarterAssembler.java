@@ -11,7 +11,6 @@ import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.approval.ApprovalNotifier;
 import io.github.ggbnffj.holdfast.approval.ApprovalPolicy;
-import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.runtime.Kernel;
 import io.github.ggbnffj.holdfast.internal.runtime.RunTelemetry;
 import io.github.ggbnffj.holdfast.internal.runtime.ThreadMode;
@@ -392,8 +391,8 @@ public final class StarterAssembler {
             }
             builder.channelConfig(new ModelChannelConfig(entry.getKey(), modelProperties.model(),
                     modelProperties.reasoningEffort(), modelProperties.temperature(),
-                    modelProperties.maxOutputTokens(), effectiveWindow, ModelInputAssembler.charBudget(effectiveWindow),
-                    ModelInputAssembler.PROJECTION_STRATEGY_VERSION));
+                    modelProperties.maxOutputTokens(), effectiveWindow, ModelChannelConfig.charBudget(effectiveWindow),
+                    ModelChannelConfig.CURRENT_PROJECTION_STRATEGY_VERSION));
         }
         for (Map.Entry<String, HoldfastProperties.AgentProperties> entry : properties.agents().entrySet()) {
             builder.agent(agent(entry.getKey(), entry.getValue(), properties, resources));

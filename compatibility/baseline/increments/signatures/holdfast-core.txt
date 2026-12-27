@@ -68,3 +68,30 @@ method io.github.ggbnffj.holdfast.port.ModelChannelConfig.temperature():java.lan
 method io.github.ggbnffj.holdfast.port.ModelChannelConfig.toString():java.lang.String public final
 method io.github.ggbnffj.holdfast.port.ModelChannelConfig.unknown(java.lang.String):io.github.ggbnffj.holdfast.port.ModelChannelConfig public static
 method io.github.ggbnffj.holdfast.port.ModelChannelFactory.create(io.github.ggbnffj.holdfast.port.ModelChannelConfig):java.util.Optional<io.github.ggbnffj.holdfast.port.ModelPort> public abstract
+# ticket 07：回放报告新增渠道配置来源与限制说明，旧构造保留；新增来源枚举、来源条目与显式候选回放入口，均为加法。
+type io.github.ggbnffj.holdfast.replay.ReplayChannelConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+type io.github.ggbnffj.holdfast.replay.ReplayConfigSource kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.replay.ReplayConfigSource> implements=- permits=-
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig channel:java.lang.String
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig source:io.github.ggbnffj.holdfast.replay.ReplayConfigSource
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig config:io.github.ggbnffj.holdfast.port.ModelChannelConfig
+component io.github.ggbnffj.holdfast.replay.ReplayReport channelConfigs:java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig>
+component io.github.ggbnffj.holdfast.replay.ReplayReport limitations:java.util.List<java.lang.String>
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource HISTORICAL
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource CANDIDATE
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource UNKNOWN
+constructor io.github.ggbnffj.holdfast.replay.ReplayChannelConfig(java.lang.String,io.github.ggbnffj.holdfast.replay.ReplayConfigSource,io.github.ggbnffj.holdfast.port.ModelChannelConfig) public
+constructor io.github.ggbnffj.holdfast.replay.ReplayReport(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.SessionId,io.github.ggbnffj.holdfast.replay.ReplayMode,io.github.ggbnffj.holdfast.port.RunStatus,io.github.ggbnffj.holdfast.port.FinishCause,io.github.ggbnffj.holdfast.port.Usage,boolean,boolean,boolean,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayReport$EntryDifference>,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayReport$ToolReplay>,long,java.lang.String,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig>,java.util.List<java.lang.String>) public
+method io.github.ggbnffj.holdfast.OperationsClient.replay(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.replay.ReplayMode,java.lang.String,java.lang.String,java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>):io.github.ggbnffj.holdfast.replay.ReplayReport public default
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.config():io.github.ggbnffj.holdfast.port.ModelChannelConfig public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.source():io.github.ggbnffj.holdfast.replay.ReplayConfigSource public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.replay.ReplayConfigSource.valueOf(java.lang.String):io.github.ggbnffj.holdfast.replay.ReplayConfigSource public static
+method io.github.ggbnffj.holdfast.replay.ReplayConfigSource.values():io.github.ggbnffj.holdfast.replay.ReplayConfigSource[] public static
+method io.github.ggbnffj.holdfast.replay.ReplayReport.channelConfigs():java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig> public
+method io.github.ggbnffj.holdfast.replay.ReplayReport.limitations():java.util.List<java.lang.String> public
+# ticket 07：投影策略版本与字符预算换算移到端口公开类型，starter 不再引用内核内部装配包。
+field io.github.ggbnffj.holdfast.port.ModelChannelConfig CURRENT_PROJECTION_STRATEGY_VERSION:java.lang.String public static final = "1"
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.charBudget(int):int public static

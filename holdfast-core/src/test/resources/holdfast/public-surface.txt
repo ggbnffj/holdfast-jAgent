@@ -56,8 +56,10 @@ class io.github.ggbnffj.holdfast.approval.ApprovalNotifier
 class io.github.ggbnffj.holdfast.approval.ApprovalPolicy
 class io.github.ggbnffj.holdfast.approval.ApprovalRequest
 
-# 回放公开包：回放模式、回放报告、报告存储与候选配置对比。回放编排留在 internal/runtime。
+# 回放公开包：回放模式、回放报告、报告存储、配置来源与候选配置对比。回放编排留在 internal/runtime。
 class io.github.ggbnffj.holdfast.replay.CandidateComparison
+class io.github.ggbnffj.holdfast.replay.ReplayChannelConfig
+class io.github.ggbnffj.holdfast.replay.ReplayConfigSource
 class io.github.ggbnffj.holdfast.replay.ReplayMode
 class io.github.ggbnffj.holdfast.replay.ReplayReport
 class io.github.ggbnffj.holdfast.replay.ReplayReportStore

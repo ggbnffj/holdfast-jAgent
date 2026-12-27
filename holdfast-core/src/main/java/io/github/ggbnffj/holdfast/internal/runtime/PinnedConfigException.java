@@ -111,6 +111,38 @@ final class PinnedConfigException extends IllegalStateException {
     }
 
     /**
+     * 候选渠道配置未知：宿主显式指定了候选值，但候选值没有实际模型标识，无法实时调用。
+     *
+     * @param channel 渠道名
+     * @return 异常
+     */
+    static PinnedConfigException candidateUnknown(String channel) {
+        return new PinnedConfigException(Reason.CANDIDATE_UNKNOWN, channel, null);
+    }
+
+    /**
+     * 候选渠道配置无法还原：当前配置不同、没有登记工厂，或工厂无法按候选值重建。
+     *
+     * @param channel 渠道名
+     * @param detail  补充说明，可以为空
+     * @return 异常
+     */
+    static PinnedConfigException candidateUnavailable(String channel, String detail) {
+        return new PinnedConfigException(Reason.CANDIDATE_UNAVAILABLE, channel, detail);
+    }
+
+    /**
+     * 候选渠道配置的投影策略版本不是当前实现能还原的版本。
+     *
+     * @param channel 渠道名
+     * @param version 候选的投影策略版本
+     * @return 异常
+     */
+    static PinnedConfigException candidateProjectionUnsupported(String channel, String version) {
+        return new PinnedConfigException(Reason.CANDIDATE_PROJECTION_UNSUPPORTED, channel, version);
+    }
+
+    /**
      * 钉住配置无法还原的原因，每项对应一句固定的说明文本。
      *
      * @author liushuo
@@ -130,7 +162,16 @@ final class PinnedConfigException extends IllegalStateException {
         PROJECTION_UNKNOWN("配置快照缺少投影策略版本，无法证明历史值："),
 
         /** 快照记录的投影策略版本不是当前实现能还原的版本。 */
-        PROJECTION_UNSUPPORTED("无法按钉住的投影策略版本还原：");
+        PROJECTION_UNSUPPORTED("无法按钉住的投影策略版本还原："),
+
+        /** 宿主显式指定的候选渠道配置没有实际模型标识，无法实时调用。 */
+        CANDIDATE_UNKNOWN("候选渠道配置未知，无法实时调用："),
+
+        /** 没有登记渠道工厂，或工厂无法按候选值重建端口。 */
+        CANDIDATE_UNAVAILABLE("无法按候选配置还原模型渠道："),
+
+        /** 候选的投影策略版本不是当前实现能还原的版本。 */
+        CANDIDATE_PROJECTION_UNSUPPORTED("无法按候选投影策略版本还原：");
 
         /** 说明文本的前半段。 */
         private final String prefix;

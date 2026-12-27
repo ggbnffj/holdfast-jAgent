@@ -5,6 +5,7 @@ import io.github.ggbnffj.holdfast.internal.skill.SkillCatalog;
 import io.github.ggbnffj.holdfast.port.ContextSource;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelMessage;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -103,7 +104,7 @@ public final class ModelInputAssembler {
     private static final String TRUNCATED_TAIL = " 字符，保留头尾】\n";
 
     /** 输入投影策略的版本：投影规则变化时递增，配置快照哈希据此区分行为变化。 */
-    public static final String PROJECTION_STRATEGY_VERSION = "1";
+    public static final String PROJECTION_STRATEGY_VERSION = ModelChannelConfig.CURRENT_PROJECTION_STRATEGY_VERSION;
 
     /** 一期默认的模型输入字符预算，后续由模型渠道的上下文窗口校准。 */
     public static final int DEFAULT_INPUT_CHAR_BUDGET = 32_000;
@@ -193,10 +194,7 @@ public final class ModelInputAssembler {
      * @throws IllegalArgumentException token 数不是正数
      */
     public static int charBudget(int contextWindowTokens) {
-        if (contextWindowTokens <= 0) {
-            throw new IllegalArgumentException("上下文窗口必须是正数，实际是 " + contextWindowTokens);
-        }
-        return (int) (contextWindowTokens * DEFAULT_CHARS_PER_TOKEN);
+        return ModelChannelConfig.charBudget(contextWindowTokens);
     }
 
     /**
