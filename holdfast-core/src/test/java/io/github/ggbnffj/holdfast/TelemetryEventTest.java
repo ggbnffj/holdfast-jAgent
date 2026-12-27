@@ -46,6 +46,6 @@ class TelemetryEventTest {
                 "RunSuspended", "RunResumed", "RunWaitTimedOut",
                 "ModelAttempt", "ToolCall", "StoreCommit", "ChannelWait", "LeaseRenewalFailed",
                 "RunTakenOver", "RestartLimitReached", "ModelCallLeftBehind", "ToolLeftBehind",
-                "EventsDropped", "ModelLeniency", "ReconciliationDecided");
+                "EventsDropped", "ModelLeniency", "ReconciliationDecided", "BudgetExhausted");
     }
 }

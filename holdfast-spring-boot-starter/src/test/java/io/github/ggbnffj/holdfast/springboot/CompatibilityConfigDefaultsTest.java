@@ -152,6 +152,9 @@ class CompatibilityConfigDefaultsTest {
                 "approvalTimeoutAction", new Class<?>[] {String.class}, new Object[] {null})));
         values.put("holdfast.replay.retention", text(constant(StarterAssembler.class, "DEFAULT_REPLAY_RETENTION")));
         values.put("holdfast.dag.parallelism", text(constant(StarterAssembler.class, "DEFAULT_TOOL_PARALLELISM")));
+        values.put("holdfast.dag.node-budget-enabled", text(invokePrivate(StarterAssembler.class, "bool",
+                new Class<?>[] {Boolean.class, boolean.class},
+                new Object[] {defaults.dag().nodeBudgetEnabled(), false})));
         values.put("holdfast.skills.sources", text(defaults.skills().sources()));
         values.put("holdfast.skills.required", text(defaults.skills().required()));
         values.put("holdfast.skills.allowed", text(defaults.skills().allowed()));

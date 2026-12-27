@@ -470,6 +470,21 @@ public final class TelemetryDispatcher implements RunTelemetry, TelemetryEmitter
     }
 
     /**
+     * DAG 节点预算耗尽。接口说明见运行遥测。
+     * 公开事件沿用预算耗尽，闸门名带 node. 前缀与整次运行的预算区分，节点标识只进日志，不进事件。
+     *
+     * @param runId  运行标识
+     * @param nodeId 触发节点标识
+     * @param gate   预算闸
+     * @param used   节点已使用量
+     * @param limit  节点上限
+     */
+    @Override
+    public void nodeBudgetExhausted(RunId runId, String nodeId, BudgetGate gate, long used, long limit) {
+        emit(new TelemetryEvent.BudgetExhausted(runId, BudgetScope.NODE.code() + "." + gate.code(), used, limit));
+    }
+
+    /**
      * 无进展。接口说明见运行遥测。
      *
      * @param runId        运行标识

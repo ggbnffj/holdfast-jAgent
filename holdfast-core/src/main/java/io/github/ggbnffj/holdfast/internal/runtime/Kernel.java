@@ -490,6 +490,9 @@ public final class Kernel implements AgentClient {
     /** DAG 只读节点的并行上限。 */
     private final int dagParallelism;
 
+    /** 是否启用 DAG 节点预算；默认关闭，关闭时节点预算字段不生效，行为与按 Run 计一致。 */
+    private final boolean dagNodeBudgetEnabled;
+
     /** 工具批次等待线程的执行器。 */
     private final Executor toolBatchExecutor;
 
@@ -578,6 +581,7 @@ public final class Kernel implements AgentClient {
      * @param tools 工具注册表
      * @param toolParallelism 同一批只读工具的并行上限
      * @param dagParallelism DAG 只读节点的并行上限
+     * @param dagNodeBudgetEnabled 是否启用 DAG 节点预算
      * @param toolBatchExecutor 工具批次等待线程的执行器，为空时由内核创建
      * @param jsonCodec JSON 编解码端口，阶段门槛解析与工具参数共用
      * @param maxConcurrentRuns 并发运行上限，用来给工具批次池定上界
@@ -608,7 +612,7 @@ public final class Kernel implements AgentClient {
             ModelCallLimits modelCallLimits, ModelPriceTable modelPriceTable, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
             int restartLimit, ToolCatalog tools, int toolParallelism, int dagParallelism,
-            Executor toolBatchExecutor,
+            boolean dagNodeBudgetEnabled, Executor toolBatchExecutor,
             JsonCodec jsonCodec, int maxConcurrentRuns, ApprovalService approvals, ApprovalPolicy approvalPolicy,
             Duration approvalTimeout, Duration replayRetention, Map<String, ModelPort> channels,
             Map<String, ModelChannelConfig> channelConfigs, ModelChannelFactory modelChannelFactory,
@@ -634,6 +638,7 @@ public final class Kernel implements AgentClient {
         this.jsonCodec = jsonCodec;
         this.toolParallelism = toolParallelism;
         this.dagParallelism = dagParallelism;
+        this.dagNodeBudgetEnabled = dagNodeBudgetEnabled;
         if (toolBatchExecutor == null) {
             long capacity = (long) maxConcurrentRuns * toolParallelism;
             int bound = (int) Math.min(Integer.MAX_VALUE, Math.max(toolParallelism, capacity));
@@ -2297,6 +2302,15 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 是否启用 DAG 节点预算。
+     *
+     * @return 启用时为 true；默认关闭
+     */
+    boolean dagNodeBudgetEnabled() {
+        return dagNodeBudgetEnabled;
+    }
+
+    /**
      * 工具批次等待线程的执行器。
      *
      * @return 执行器
@@ -2515,6 +2529,9 @@ public final class Kernel implements AgentClient {
         /** DAG 只读节点的并行上限，默认 4。 */
         private int dagParallelism = DEFAULT_DAG_PARALLELISM;
 
+        /** 是否启用 DAG 节点预算，默认关闭。 */
+        private boolean dagNodeBudgetEnabled;
+
         /** 工具批次等待线程的执行器，为空时由内核按并行上限创建。 */
         private Executor toolBatchExecutor;
 
@@ -2697,6 +2714,18 @@ public final class Kernel implements AgentClient {
                 throw new IllegalArgumentException("DAG 节点并行上限必须是正数，实际是 " + parallelism);
             }
             this.dagParallelism = parallelism;
+            return this;
+        }
+
+        /**
+         * 是否启用 DAG 节点预算，不指定就是关闭。关闭时节点预算字段不生效，行为与按 Run 计一致；
+         * 开启后节点预算只能收紧 Run 剩余预算，并发只读节点在共享账本上预占与结算。
+         *
+         * @param enabled 是否启用
+         * @return 自身，便于链式调用
+         */
+        public Builder dagNodeBudgetEnabled(boolean enabled) {
+            this.dagNodeBudgetEnabled = enabled;
             return this;
         }
 
@@ -3348,7 +3377,7 @@ public final class Kernel implements AgentClient {
             Kernel kernel = new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval,
                     progressPersistInterval, cancelGrace, callLimits, modelPriceTable, telemetry, admissionPolicy,
                     sessionQueueLimit, scanInterval, recoveryEnabled, restartLimit, tools, toolParallelism,
-                    dagParallelism, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
+                    dagParallelism, dagNodeBudgetEnabled, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
                     effectiveApprovalPolicy,
                     approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(effectiveChannelConfigs),
                     modelChannelFactory, Map.copyOf(contextWindows),

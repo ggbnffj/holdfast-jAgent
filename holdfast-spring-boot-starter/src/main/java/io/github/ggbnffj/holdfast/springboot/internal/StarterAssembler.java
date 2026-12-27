@@ -322,6 +322,7 @@ public final class StarterAssembler {
                 .toolResultMaxBytes(integer(properties.tools().resultMaxBytes(), DEFAULT_TOOL_RESULT_MAX_BYTES))
                 .toolParallelism(integer(properties.tools().parallelReadOnlyLimit(), DEFAULT_TOOL_PARALLELISM))
                 .dagParallelism(integer(properties.dag().parallelism(), DEFAULT_TOOL_PARALLELISM))
+                .dagNodeBudgetEnabled(bool(properties.dag().nodeBudgetEnabled(), false))
                 .modelFirstTokenTimeout(duration(properties.model().firstTokenTimeout(),
                         DEFAULT_FIRST_TOKEN_TIMEOUT))
                 .modelIdleTimeout(duration(properties.model().idleTimeout(), DEFAULT_IDLE_TIMEOUT))

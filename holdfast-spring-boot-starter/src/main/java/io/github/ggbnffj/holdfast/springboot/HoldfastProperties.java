@@ -55,7 +55,7 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
         telemetry = telemetry == null ? new TelemetryProperties(null) : telemetry;
         approval = approval == null ? new ApprovalProperties(null, null) : approval;
         replay = replay == null ? new ReplayProperties(null) : replay;
-        dag = dag == null ? new DagProperties(null) : dag;
+        dag = dag == null ? new DagProperties(null, null) : dag;
         quota = quota == null
                 ? new QuotaProperties(null, null, null, null, null, null, null, null, null, null) : quota;
         redis = redis == null ? new RedisProperties(null, null, null, null, null, null, null) : redis;
@@ -329,9 +329,26 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
     }
 
     /**
-     * DAG 配置（reserved）：节点并行度默认 4；调度与信号量在 DAG 实现票接入。
+     * DAG 配置：节点并行度默认 4；节点预算默认关闭，开启后节点预算只能收紧 Run 剩余预算，
+     * 未配置节点预算的节点继承 Run 剩余，关闭时节点预算字段不生效、行为与按 Run 计一致。
      */
-    public record DagProperties(Integer parallelism) {
+    public record DagProperties(Integer parallelism, Boolean nodeBudgetEnabled) {
+
+        /**
+         * 规范构造显式标注构造绑定，旧构造只供代码直接调用。
+         */
+        @ConstructorBinding
+        public DagProperties {
+        }
+
+        /**
+         * 只配置并行度的旧调用方式，节点预算保持关闭。
+         *
+         * @param parallelism 节点并行度
+         */
+        public DagProperties(Integer parallelism) {
+            this(parallelism, null);
+        }
     }
 
     /**

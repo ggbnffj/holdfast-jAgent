@@ -61,6 +61,7 @@ public final class PublicSurfaceList {
             "holdfast.approval.default-policy",
             "holdfast.replay.retention",
             "holdfast.dag.parallelism",
+            "holdfast.dag.node-budget-enabled",
             "holdfast.store.connection-pool-size",
             "holdfast.store.auto-upgrade",
             "holdfast.events.poll-interval",

@@ -151,6 +151,26 @@ class MicrometerTelemetryTest {
     }
 
     @Test
+    void shouldCountNodeBudgetExhaustionsUnderTheNodeGatePrefix() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        MicrometerTelemetry telemetry = new MicrometerTelemetry(registry);
+
+        telemetry.onEvent(new TelemetryEvent.BudgetExhausted(RUN, "tokens", 10L, 5L));
+        telemetry.onEvent(new TelemetryEvent.BudgetExhausted(RUN, "node.tokens", 10L, 5L));
+
+        assertThat(registry.get("holdfast.runs.budget.exhausted").tags("gate", "tokens").counter().count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("holdfast.runs.budget.exhausted").tags("gate", "node.tokens").counter().count())
+                .isEqualTo(1.0);
+        Set<String> tagKeys = registry.getMeters().stream()
+                .flatMap(meter -> meter.getId().getTags().stream())
+                .map(tag -> tag.getKey())
+                .collect(Collectors.toSet());
+        assertThat(tagKeys).doesNotContainAnyElementsOf(FORBIDDEN_TAGS);
+        assertThat(registry.getMeters().toString()).doesNotContain(RUN.value());
+    }
+
+    @Test
     void metricsShouldNeverUseHighCardinalityTags() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         MicrometerTelemetry telemetry = new MicrometerTelemetry(registry);

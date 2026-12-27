@@ -2095,6 +2095,8 @@ final class RunAttempt {
             return;
         }
         RunBudget budget = RunBudget.restore(run.record(), definition, state.entries());
+        DagBudgetLedger ledger = kernel.dagNodeBudgetEnabled()
+                ? new DagBudgetLedger(definition, run.record(), plan, state.entries()) : null;
         ExecutorCompletionService<DagNodeResult> completion =
                 new ExecutorCompletionService<>(kernel.toolBatchExecutor());
         Map<String, DagFlight> flights = new LinkedHashMap<>();
@@ -2117,7 +2119,7 @@ final class RunAttempt {
             List<ExecutionPlan.NodePlan> ready = readyDagNodes(plan, cursor, flights.keySet());
             if (ready.isEmpty()) {
                 if (cursor.allTerminal()) {
-                    finishDag(run, state, holder, plan, cursor, budget);
+                    finishDag(run, state, holder, plan, cursor, budget, ledger);
                     return;
                 }
                 if (flights.isEmpty()) {
@@ -2127,7 +2129,7 @@ final class RunAttempt {
                 }
                 DagNodeResult result = takeDagResult(completion, flights, flightIds, DAG_POLL_MILLIS);
                 if (result != null) {
-                    run = applyDagResult(run, state, holder, plan, cursor, result);
+                    run = applyDagResult(run, state, holder, plan, cursor, result, ledger);
                     if (run == null) {
                         return;
                     }
@@ -2139,14 +2141,15 @@ final class RunAttempt {
                 if (write == null) {
                     DagNodeResult result = takeDagResult(completion, flights, flightIds, DAG_POLL_MILLIS);
                     if (result != null) {
-                        run = applyDagResult(run, state, holder, plan, cursor, result);
+                        run = applyDagResult(run, state, holder, plan, cursor, result, ledger);
                         if (run == null) {
                             return;
                         }
                     }
                     continue;
                 }
-                DagDrain drained = drainDagFlights(run, state, holder, plan, cursor, flights, flightIds, completion);
+                DagDrain drained = drainDagFlights(run, state, holder, plan, cursor, flights, flightIds, completion,
+                        ledger);
                 if (drained.lost()) {
                     return;
                 }
@@ -2154,32 +2157,66 @@ final class RunAttempt {
                 continue;
             }
             if (write != null) {
-                RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(),
-                        kernel.clock().now());
+                DagBudgetLedger.Breach breach = checkDagBudget(ledger, budget, write, run);
                 if (breach != null) {
-                    reportBudget(breach);
+                    reportDagBudget(breach);
                     settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
                     return;
                 }
-                DagWritten written = executeDagWriteNode(run, state, holder, definition, plan, write, cursor, budget);
+                DagWritten written = executeDagWriteNode(run, state, holder, definition, plan, write, cursor, budget,
+                        ledger);
                 if (written.lost() || written.settled()) {
                     return;
                 }
                 run = written.run();
                 continue;
             }
-            RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(),
-                    kernel.clock().now());
+            DagBudgetLedger.Breach breach = checkDagBudget(ledger, budget, ready.get(0), run);
             if (breach != null) {
-                reportBudget(breach);
+                reportDagBudget(breach);
                 settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
                 return;
             }
             if (!dispatchDagReadOnly(run, state, holder, definition, plan, cursor, ready, flights, flightIds,
-                    completion, budget)) {
+                    completion, budget, ledger)) {
                 return;
             }
         }
+    }
+
+    /**
+     * DAG 派发前的预算检查：开启节点预算时由共享账本按节点与 Run 剩余中更严格者判定，
+     * 关闭时沿用按 Run 计的既有预算闸，保证默认行为不变。
+     *
+     * @param ledger 节点预算账本，关闭时为空
+     * @param budget 按 Run 计的预算记账
+     * @param node   即将派发或重试的节点
+     * @param run    当前运行
+     * @return 阻止派发的预算耗尽结果，可以派发时为空
+     */
+    private DagBudgetLedger.Breach checkDagBudget(DagBudgetLedger ledger, RunBudget budget,
+            ExecutionPlan.NodePlan node, Run run) {
+        Instant now = kernel.clock().now();
+        if (ledger != null) {
+            return ledger.checkStart(node, run.record(), now);
+        }
+        RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(), now);
+        return breach == null ? null
+                : new DagBudgetLedger.Breach(BudgetScope.RUN, breach.gate(), breach.used(), breach.limit(), null);
+    }
+
+    /**
+     * 上报 DAG 预算耗尽：节点预算与 Run 预算分开遥测，闸门与作用域保持低基数，节点标识只进入日志。
+     *
+     * @param breach 预算耗尽结果
+     */
+    private void reportDagBudget(DagBudgetLedger.Breach breach) {
+        if (breach.scope() == BudgetScope.NODE) {
+            kernel.telemetry().nodeBudgetExhausted(runId, breach.nodeId(), breach.gate(), breach.used(),
+                    breach.limit());
+            return;
+        }
+        kernel.telemetry().budgetExhausted(runId, breach.gate(), breach.used(), breach.limit());
     }
 
     /**
@@ -2283,36 +2320,42 @@ final class RunAttempt {
      * @param flightIds  任务到节点标识的映射
      * @param completion 完成队列
      * @param budget     预算记账
+     * @param ledger     节点预算共享账本，关闭时为空
      * @return 提交成功且继续调度时为 true；失去执行权或预算耗尽时为 false
      */
     private boolean dispatchDagReadOnly(Run run, SessionState state, Holder holder, AgentDefinition definition,
             DagPlan plan, DagCursor cursor, List<ExecutionPlan.NodePlan> ready, Map<String, DagFlight> flights,
             Map<Future<DagNodeResult>, String> flightIds, ExecutorCompletionService<DagNodeResult> completion,
-            RunBudget budget) {
+            RunBudget budget, DagBudgetLedger ledger) {
         int limit = dagParallelism(definition);
         int dispatched = 0;
         for (ExecutionPlan.NodePlan node : ready) {
             if (node.write() || flights.size() >= limit) {
                 continue;
             }
-            RunBudget.Breach breach = budget.gate(run.record().turnCount(), run.record().usage(),
-                    kernel.clock().now());
+            DagBudgetLedger.Breach breach = checkDagBudget(ledger, budget, node, run);
             if (breach != null) {
-                reportBudget(breach);
-                settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
-                return false;
+                if (ledger == null || flights.isEmpty()) {
+                    reportDagBudget(breach);
+                    settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
+                    return false;
+                }
+                // 开启节点预算时已有在途节点先让它们结算，下一轮在顶层闸重新判定并收尾，避免丢弃已允许的节点结果。
+                break;
             }
             Map<String, String> inputs = dagInputs(plan, cursor, node, run.record().input());
             DagNodeCancellation token = new DagNodeCancellation(cancellation);
             DagPrepared prepared = prepareDagReadOnly(node, definition, inputs, run.record().input(), token);
             if (prepared.failure() != null) {
-                if (!commitDagFailure(state, holder, cursor, node, prepared.failure())) {
+                if (!commitDagFailure(state, holder, cursor, node, prepared.failure(), run, ledger)) {
                     return false;
                 }
                 dispatched++;
                 continue;
             }
-            if (node.type() == DagDefinition.NodeType.TOOL) {
+            if (ledger != null) {
+                ledger.startAttempt(node, run.record(), kernel.clock().now(), true);
+            } else if (node.type() == DagDefinition.NodeType.TOOL) {
                 budget.recordDagToolCall(dagCallSignature(node));
             }
             Entry started = state.propose(runId, OUTSIDE_TURNS, node.id(),
@@ -2571,10 +2614,12 @@ final class RunAttempt {
      * @param cursor 检查点游标
      * @param node   节点计划
      * @param error  失败说明
+     * @param run    当前运行
+     * @param ledger 节点预算共享账本，关闭时为空
      * @return 提交成功时为 true
      */
     private boolean commitDagFailure(SessionState state, Holder holder, DagCursor cursor,
-            ExecutionPlan.NodePlan node, String error) {
+            ExecutionPlan.NodePlan node, String error, Run run, DagBudgetLedger ledger) {
         Entry started = state.propose(runId, OUTSIDE_TURNS, node.id(),
                 new EntryPayload.NodeStarted(node.id(), node.inputs(), kernel.clock().now()));
         Entry finished = state.propose(runId, OUTSIDE_TURNS, node.id(),
@@ -2588,6 +2633,11 @@ final class RunAttempt {
         state.confirm();
         cursor.recordStarted(node.id());
         cursor.recordFinished(node.id(), ToolStatus.FAILED, "", Usage.NONE, error, false);
+        if (ledger != null) {
+            Instant now = kernel.clock().now();
+            ledger.startAttempt(node, run.record(), now, false);
+            ledger.settle(node, Usage.NONE, run.record(), now);
+        }
         kernel.telemetry().nodeStarted(runId, node.id());
         kernel.telemetry().nodeFinished(runId, node.id(), ToolStatus.FAILED, Usage.NONE, error);
         return true;
@@ -2640,10 +2690,11 @@ final class RunAttempt {
      * @param plan   DAG 计划
      * @param cursor 检查点游标
      * @param result 节点结果
-     * @return 累计用量后的运行；失去执行权时为 null
+     * @param ledger 节点预算共享账本，关闭时为空
+     * @return 累计用量后的运行；失去执行权或预算耗尽收尾时为 null
      */
     private Run applyDagResult(Run run, SessionState state, Holder holder, DagPlan plan, DagCursor cursor,
-            DagNodeResult result) {
+            DagNodeResult result, DagBudgetLedger ledger) {
         ExecutionPlan.NodePlan node = plan.node(result.nodeId());
         if (cursor.terminal(result.nodeId())) {
             return run;
@@ -2662,6 +2713,15 @@ final class RunAttempt {
         cursor.recordFinished(node.id(), result.status(), result.output(), result.usage(), result.error(),
                 result.retryable());
         kernel.telemetry().nodeFinished(runId, node.id(), result.status(), result.usage(), result.error());
+        if (ledger != null) {
+            DagBudgetLedger.Breach breach = ledger.settle(node, result.usage(), counted.record(),
+                    kernel.clock().now());
+            if (breach != null) {
+                reportDagBudget(breach);
+                settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
+                return null;
+            }
+        }
         return counted;
     }
 
@@ -2677,24 +2737,30 @@ final class RunAttempt {
      * @param flights    在途节点
      * @param flightIds  任务到节点标识的映射
      * @param completion 完成队列
+     * @param ledger     节点预算共享账本，关闭时为空
      * @return 收尾结果
      */
     private DagDrain drainDagFlights(Run run, SessionState state, Holder holder, DagPlan plan, DagCursor cursor,
             Map<String, DagFlight> flights, Map<Future<DagNodeResult>, String> flightIds,
-            ExecutorCompletionService<DagNodeResult> completion) {
+            ExecutorCompletionService<DagNodeResult> completion, DagBudgetLedger ledger) {
         long deadline = System.nanoTime() + kernel.cancelGrace().toNanos();
         while (!flights.isEmpty() && System.nanoTime() < deadline) {
             DagNodeResult result = takeDagResult(completion, flights, flightIds, DAG_POLL_MILLIS);
             if (result == null) {
                 continue;
             }
-            run = applyDagResult(run, state, holder, plan, cursor, result);
+            run = applyDagResult(run, state, holder, plan, cursor, result, ledger);
             if (run == null) {
                 return new DagDrain(null, true);
             }
         }
         if (!flights.isEmpty()) {
             int discarded = flights.size();
+            if (ledger != null) {
+                for (String nodeId : flights.keySet()) {
+                    ledger.abandon(nodeId);
+                }
+            }
             cancelDagFlights(flights);
             flightIds.clear();
             kernel.telemetry().nodeBatch(runId, 0, kernel.toolParallelism(), discarded);
@@ -2727,14 +2793,16 @@ final class RunAttempt {
      * @param node       写节点
      * @param cursor     检查点游标
      * @param budget     预算记账
+     * @param ledger     节点预算共享账本，关闭时为空
      * @return 执行结果
      */
     private DagWritten executeDagWriteNode(Run run, SessionState state, Holder holder, AgentDefinition definition,
-            DagPlan plan, ExecutionPlan.NodePlan node, DagCursor cursor, RunBudget budget) {
+            DagPlan plan, ExecutionPlan.NodePlan node, DagCursor cursor, RunBudget budget,
+            DagBudgetLedger ledger) {
         Map<String, String> inputs = dagInputs(plan, cursor, node, run.record().input());
         String arguments = dagArguments(node, inputs);
         if (arguments == null) {
-            return commitDagFailure(state, holder, cursor, node, DAG_ARGUMENTS_FAILED + node.id())
+            return commitDagFailure(state, holder, cursor, node, DAG_ARGUMENTS_FAILED + node.id(), run, ledger)
                     ? new DagWritten(run, false, false) : new DagWritten(null, true, false);
         }
         DagGate gate = dagApprovalGate(node, arguments, state, holder);
@@ -2746,8 +2814,14 @@ final class RunAttempt {
         }
         if (gate.state() == DagGate.State.REJECTED || gate.state() == DagGate.State.EXPIRED) {
             boolean rejected = gate.state() == DagGate.State.REJECTED;
+            if (ledger != null) {
+                ledger.startAttempt(node, run.record(), kernel.clock().now(), false);
+            }
             if (!commitDagRejected(state, holder, cursor, node, gate, rejected)) {
                 return new DagWritten(null, true, false);
+            }
+            if (ledger != null) {
+                ledger.settle(node, Usage.NONE, run.record(), kernel.clock().now());
             }
             return new DagWritten(run, false, false);
         }
@@ -2756,17 +2830,21 @@ final class RunAttempt {
         ToolCatalog.ToolCallPlan callPlan = kernel.tools().prepare(context, node.reference(), arguments,
                 kernel.effectiveToolNames(definition), false);
         if (callPlan.rejection().isPresent()) {
-            return commitDagFailure(state, holder, cursor, node, callPlan.rejection().get().content())
+            return commitDagFailure(state, holder, cursor, node, callPlan.rejection().get().content(), run, ledger)
                     ? new DagWritten(run, false, false) : new DagWritten(null, true, false);
         }
-        budget.recordDagToolCall(dagCallSignature(node));
+        if (ledger != null) {
+            ledger.startAttempt(node, run.record(), kernel.clock().now(), true);
+        } else {
+            budget.recordDagToolCall(dagCallSignature(node));
+        }
         Entry started = state.propose(runId, OUTSIDE_TURNS, node.id(),
                 new EntryPayload.NodeStarted(node.id(), node.inputs(), kernel.clock().now()));
         List<ExecutionStore.Write> startWrites = new ArrayList<>(3);
         startWrites.add(new ExecutionStore.AppendEntry(started));
         ToolIdempotencyKey ledgerKey = new ToolIdempotencyKey(runId, node.id());
-        boolean ledger = callPlan.requiresPermit();
-        if (ledger) {
+        boolean ledgered = callPlan.requiresPermit();
+        if (ledgered) {
             startWrites.add(new ExecutionStore.AppendToolLedger(new ToolLedgerRecord(runId, node.id(),
                     node.reference(), RiskLevel.WRITE, kernel.tools().replaySafeOf(node.reference()).orElse(false),
                     ToolLedgerStatus.PENDING, ledgerKey, 0L)));
@@ -2793,7 +2871,7 @@ final class RunAttempt {
         List<ExecutionStore.Write> finishWrites = new ArrayList<>(3);
         finishWrites.add(new ExecutionStore.AppendEntry(finished));
         finishWrites.add(new ExecutionStore.UpdateRun(counted.record()));
-        if (ledger) {
+        if (ledgered) {
             finishWrites.add(new ExecutionStore.FinishToolLedger(ledgerKey, durationMillis));
         }
         if (!holder.commit(finishWrites)) {
@@ -2805,6 +2883,15 @@ final class RunAttempt {
                 succeeded ? "" : invocation.content(), false);
         kernel.telemetry().nodeFinished(runId, node.id(), status, Usage.NONE,
                 succeeded ? "" : invocation.content());
+        if (ledger != null) {
+            DagBudgetLedger.Breach breach = ledger.settle(node, Usage.NONE, counted.record(),
+                    kernel.clock().now());
+            if (breach != null) {
+                reportDagBudget(breach);
+                settle(counted, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
+                return new DagWritten(null, false, true);
+            }
+        }
         return new DagWritten(counted, false, false);
     }
 
@@ -2897,13 +2984,22 @@ final class RunAttempt {
      * @param plan   DAG 计划
      * @param cursor 检查点游标
      * @param budget 预算记账
+     * @param ledger 节点预算共享账本，关闭时为空
      */
     private void finishDag(Run run, SessionState state, Holder holder, DagPlan plan, DagCursor cursor,
-            RunBudget budget) {
-        RunBudget.Breach overrun = budget.overrun(run.record().turnCount(), run.record().usage(),
-                kernel.clock().now());
+            RunBudget budget, DagBudgetLedger ledger) {
+        Instant now = kernel.clock().now();
+        DagBudgetLedger.Breach overrun;
+        if (ledger != null) {
+            overrun = ledger.overrun(run.record(), now);
+        } else {
+            RunBudget.Breach breach = budget.overrun(run.record().turnCount(), run.record().usage(), now);
+            overrun = breach == null ? null
+                    : new DagBudgetLedger.Breach(BudgetScope.RUN, breach.gate(), breach.used(), breach.limit(),
+                            null);
+        }
         if (overrun != null) {
-            reportBudget(overrun);
+            reportDagBudget(overrun);
             settle(run, state, holder, FinishCause.BUDGET_EXHAUSTED, "");
             return;
         }
