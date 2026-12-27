@@ -197,8 +197,9 @@ property holdfast.approval.timeout
 property holdfast.approval.default-policy
 property holdfast.replay.retention
 
-# DAG 只读节点并行度默认 4。
+# DAG 只读节点并行度默认 4；节点预算默认关闭，开启后节点预算只能收紧 Run 剩余预算。
 property holdfast.dag.parallelism
+property holdfast.dag.node-budget-enabled
 
 # 技能：来源是宿主置备的目录或 classpath，启动时扫描；必载、白名单与只允许显式加载三组技能名。
 property holdfast.skills.sources

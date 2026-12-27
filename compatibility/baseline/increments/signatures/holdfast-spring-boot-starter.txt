@@ -17,3 +17,7 @@ component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperti
 constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties(java.lang.Boolean,java.lang.String,java.lang.Long,java.lang.Integer,java.lang.Integer,java.lang.Long,java.time.Duration,java.lang.Boolean,java.time.Duration,java.time.Duration) public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.scanInterval():java.time.Duration public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.temporaryTtl():java.time.Duration public
+# ticket 10：DAG 配置新增节点预算开关；新增两参规范构造，冻结基线的一参构造保留为显式构造。
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties nodeBudgetEnabled:java.lang.Boolean
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties(java.lang.Integer,java.lang.Boolean) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$DagProperties.nodeBudgetEnabled():java.lang.Boolean public

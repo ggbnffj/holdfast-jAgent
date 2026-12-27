@@ -97,4 +97,29 @@ class TelemetryDispatcherTest {
 
         assertThat(received).hasSize(1);
     }
+
+    @Test
+    void shouldEmitNodeBudgetExhaustionUnderTheNodeGatePrefixWithoutNodeId() throws Exception {
+        List<TelemetryEvent> received = new CopyOnWriteArrayList<>();
+        CountDownLatch seen = new CountDownLatch(2);
+        TelemetryListener listener = event -> {
+            received.add(event);
+            seen.countDown();
+        };
+        TelemetryDispatcher dispatcher = new TelemetryDispatcher(List.of(listener), 8);
+        try {
+            dispatcher.budgetExhausted(RUN, BudgetGate.TOKENS, 12L, 10L);
+            dispatcher.nodeBudgetExhausted(RUN, "node-a", BudgetGate.TOKENS, 8L, 5L);
+
+            assertThat(seen.await(WAIT.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(received).filteredOn(TelemetryEvent.BudgetExhausted.class::isInstance)
+                    .map(TelemetryEvent.BudgetExhausted.class::cast)
+                    .containsExactly(
+                            new TelemetryEvent.BudgetExhausted(RUN, "tokens", 12L, 10L),
+                            new TelemetryEvent.BudgetExhausted(RUN, "node.tokens", 8L, 5L));
+            assertThat(received.toString()).doesNotContain("node-a");
+        } finally {
+            dispatcher.close();
+        }
+    }
 }

@@ -898,6 +898,8 @@ stateDiagram-v2
 
 四道闸限制一次运行的总工作量：轮次上限、工具调用上限、token 预算、墙钟时限。预算按运行计：挂起后恢复仍是同一个运行，预算不重置；跟进开的是新运行，预算重新计。
 
+DAG 节点可以声明节点预算，但默认关闭（`holdfast.dag.node-budget-enabled`）；关闭时节点预算字段不生效，行为与按 Run 计完全一致。显式开启后，节点预算只能收紧整次运行的剩余预算：有效约束取节点预算与 Run 剩余约束中更严格者，未配置节点预算的节点继承 Run 剩余。按节点类型区分适用维度：工具节点适用工具调用与墙钟，模型节点适用 token 与墙钟，规则节点只适用墙钟，轮次对单步节点均不适用；不适用维度不参与判断，不会误判耗尽。Run 墙钟从受理时刻起算（含审批等待与接管），节点墙钟从首次 `node.started` 起算（审批等待在节点开始之前，不计入）。已用量从运行记录与条目恢复，审批等待、取消与接管都不复位。并发只读节点在共享账本上原子检查、预占与结算，合计不超额派发同一份剩余额度；预算耗尽仍以 BUDGET_EXHAUSTED 结束，遥测与日志按作用域（Run 或节点）与闸门区分：节点预算耗尽沿用预算耗尽事件与计数，闸门名带 `node.` 前缀（例如 `node.tokens`），节点标识只进日志字段，不进入公开事件与低基数指标属性。
+
 无进展判定兜住「模型在原地打转」：连续若干回合没有产生新的工具结果，或重复发起名称与参数都相同的工具调用。命中即结束运行，结束原因记为无进展。
 
 会话被占用时如何受理，由调用方每次指定，智能体配置给默认值：
@@ -1821,6 +1823,8 @@ sequenceDiagram
 | holdfast.tools.timeout | 30 秒 | 单次工具调用超时 |
 | holdfast.tools.parallel-enabled | 关闭 | 只读工具并行执行（三期） |
 | holdfast.tools.eager-dispatch | 关闭 | 工具提前派发（三期） |
+| holdfast.dag.parallelism | 4 | DAG 只读节点并行度 |
+| holdfast.dag.node-budget-enabled | 关闭 | 是否启用 DAG 节点预算；开启后节点预算只能收紧 Run 剩余，关闭时节点预算字段不生效 |
 | holdfast.store.connection-pool-size | 32 | 连接池大小 |
 | holdfast.store.auto-upgrade | 关闭 | 是否自动升级表结构 |
 | holdfast.events.poll-interval | 1 秒 | 没有广播时的轮询间隔 |

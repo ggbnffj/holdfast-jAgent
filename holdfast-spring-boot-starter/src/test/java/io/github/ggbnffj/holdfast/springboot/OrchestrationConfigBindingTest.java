@@ -104,6 +104,63 @@ class OrchestrationConfigBindingTest {
     }
 
     @Test
+    void shouldBindDagNodeBudgetSwitchAndEnforceNodeBudget() throws Exception {
+        try (StarterFakeModelServer server = StarterFakeModelServer.start()) {
+            server.enqueue(finalSse("完成"));
+            runner.withPropertyValues(modelAndAgent(server.baseUri().toString()))
+                    .withPropertyValues(dagNodeBudget("5", "holdfast.dag.node-budget-enabled=true"))
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+                        assertThat(properties.dag().nodeBudgetEnabled()).isTrue();
+                        HoldfastProperties.NodeProperties node = properties.agents().get("assistant").dag().nodes()
+                                .get(0);
+                        assertThat(node.budget().maxTokens()).isEqualTo(5L);
+                        RunOutcome outcome = run(context);
+                        assertThat(outcome.status()).isEqualTo(RunStatus.FAILED);
+                        assertThat(outcome.cause()).isEqualTo(io.github.ggbnffj.holdfast.port.FinishCause
+                                .BUDGET_EXHAUSTED);
+                        assertThat(server.requests()).hasSize(1);
+                    });
+        }
+    }
+
+    @Test
+    void shouldKeepNodeBudgetIgnoredWhenTheSwitchIsNotSet() throws Exception {
+        try (StarterFakeModelServer server = StarterFakeModelServer.start()) {
+            server.enqueue(finalSse("完成"));
+            runner.withPropertyValues(modelAndAgent(server.baseUri().toString()))
+                    .withPropertyValues(dagNodeBudget("5"))
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+                        assertThat(properties.dag().nodeBudgetEnabled()).isNull();
+                        RunOutcome outcome = run(context);
+                        assertThat(outcome.status()).as("默认关闭时节点预算字段不生效").isEqualTo(RunStatus.COMPLETED);
+                        assertThat(server.requests()).hasSize(1);
+                    });
+        }
+    }
+
+    @Test
+    void shouldFailAtStartupWhenNodeBudgetIsNotPositive() {
+        runner.withPropertyValues(modelAndAgent())
+                .withPropertyValues(dagNodeBudget("0", "holdfast.dag.node-budget-enabled=true"))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("预算");
+                });
+    }
+
+    @Test
+    void shouldKeepTheLegacyDagPropertiesConstructorWithNodeBudgetOff() {
+        HoldfastProperties.DagProperties legacy = new HoldfastProperties.DagProperties(6);
+
+        assertThat(legacy.parallelism()).isEqualTo(6);
+        assertThat(legacy.nodeBudgetEnabled()).as("旧构造不开启节点预算").isNull();
+    }
+
+    @Test
     void shouldFailAtStartupWhenChainedStagesAreInvalid() {
         runner.withPropertyValues(modelAndAgent())
                 .withPropertyValues(
@@ -274,6 +331,20 @@ class OrchestrationConfigBindingTest {
      */
     private static String data(String json) {
         return "data: " + json + "\n\n";
+    }
+
+    private static String[] dagNodeBudget(String maxTokens, String... extra) {
+        java.util.List<String> values = new java.util.ArrayList<>();
+        values.add("holdfast.agents.assistant.mode=dag");
+        values.add("holdfast.agents.assistant.system-prompt=你是流程编排员。");
+        values.add("holdfast.agents.assistant.dag.nodes[0].id=only");
+        values.add("holdfast.agents.assistant.dag.nodes[0].type=model");
+        values.add("holdfast.agents.assistant.dag.nodes[0].ref=default");
+        values.add("holdfast.agents.assistant.dag.nodes[0].inputs.goal=text");
+        values.add("holdfast.agents.assistant.dag.nodes[0].output-key=out");
+        values.add("holdfast.agents.assistant.dag.nodes[0].budget.max-tokens=" + maxTokens);
+        values.addAll(java.util.List.of(extra));
+        return values.toArray(String[]::new);
     }
 
     private static String[] modelAndAgent() {

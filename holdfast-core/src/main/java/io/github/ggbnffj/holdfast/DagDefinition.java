@@ -253,7 +253,9 @@ public record DagDefinition(List<Node> nodes, List<Edge> edges) implements PlanS
      * @param write      是否写节点，只有工具节点可以为真
      * @param timeout    节点超时，可以为空
      * @param maxRetries 节点重试次数，不能为负
-     * @param budget     节点预算，可以为空
+     * @param budget     节点预算，可以为空；仅在内核显式开启节点预算时生效。适用维度按节点类型区分：
+     *                   TOOL 适用工具调用与墙钟，MODEL 适用 token 与墙钟，RULE 只适用墙钟，轮次对单步节点不适用；
+     *                   不适用维度忽略、不误判耗尽。开启后节点预算只能收紧 Run 剩余预算。
      */
     public record Node(String id, NodeType type, String reference, Map<String, String> inputs, String outputKey,
             boolean write, Duration timeout, int maxRetries, Budget budget) {
