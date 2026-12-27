@@ -4,3 +4,6 @@ method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.bindIfPresent(java.l
 method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.expiredTemporaryReservations(java.time.Instant,int):java.util.List<java.lang.String> public
 method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.releaseExpiredTemporary(java.lang.String,java.time.Instant):boolean public
 method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.supportsTemporaryExpiry():boolean public
+
+# ticket 04：全部是加法。JDBC 配额存储覆盖端口上新增的已绑定未结算凭据扫描方法。
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.unsettledBoundLeases(int):java.util.List<java.lang.String> public

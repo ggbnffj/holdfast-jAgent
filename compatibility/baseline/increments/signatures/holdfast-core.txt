@@ -100,3 +100,5 @@ method io.github.ggbnffj.holdfast.replay.ReplayReport.limitations():java.util.Li
 # ticket 07：投影策略版本与字符预算换算移到端口公开类型，starter 不再引用内核内部装配包。
 field io.github.ggbnffj.holdfast.port.ModelChannelConfig CURRENT_PROJECTION_STRATEGY_VERSION:java.lang.String public static final = "1"
 method io.github.ggbnffj.holdfast.port.ModelChannelConfig.charBudget(int):int public static
+# ticket 04：全部是加法。配额存储端口新增一个默认方法，分页列出已绑定、尚未结算或释放的凭据，旧适配器不用改源码。
+method io.github.ggbnffj.holdfast.port.QuotaStore.unsettledBoundLeases(int):java.util.List<java.lang.String> public default

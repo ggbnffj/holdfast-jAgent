@@ -129,6 +129,18 @@ public interface QuotaStore {
     }
 
     /**
+     * 列出已经绑定到运行标识、还没有结算或释放的预占凭据，按创建时刻升序，同一时刻按凭据升序，最多 limit 条。
+     * 终态对账用它找出运行已经进入终态、结算应答未确认的凭据；未绑定的临时凭据与已经结算或释放的凭据
+     * 不在结果里。不具备能力的旧适配器返回空列表，不做任何终态补结。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 已经绑定、尚未结算或释放的凭据
+     */
+    default List<String> unsettledBoundLeases(int limit) {
+        return List.of();
+    }
+
+    /**
      * 读一个作用域在某个周期的配额用量。
      *
      * @param scopeRef    作用域引用
