@@ -22,7 +22,7 @@
 | `client/` | 用二期 BOM 编译的最小客户端与自定义扩展工程 |
 | `v9-tool/` | 用 holdfast 制品生成与校验 V9 历史样例的独立工程 |
 | `fixtures/v9/` | V9 历史数据样例 SQL、PostgreSQL 序列推进脚本与预期关系清单 |
-| `scripts/` | 隔离构建、旧二进制与新源码验证、双库样例复跑脚本 |
+| `scripts/` | 隔离构建、旧二进制与新源码验证、双库样例复跑、升级回退演练与停机核查 SQL |
 
 ## 2. 正常构建里的兼容门禁
 
@@ -107,10 +107,10 @@ mvn -B -pl holdfast-web test -Dtest=CompatibilityWebContractTest -Dholdfast.comp
   -PostgresUrl "jdbc:postgresql://127.0.0.1:5433/holdfast_01" `
   -PostgresUser holdfast -PostgresPassword holdfast
 
-# 只校验已有样例（ticket 08/13 在候选制品上复核时使用）
+# 只校验已有 V9 样例（用基线制品仓库；候选制品默认不自动升级，会拒绝 V9 库）
 & compatibility/scripts/v9-fixtures.ps1 `
   -MavenCmd "<maven 可执行文件>" `
-  -HoldfastRepo "<隔离的候选制品仓库>" `
+  -HoldfastRepo "<隔离的基线制品仓库>" `
   -Seed compatibility/fixtures/v9/seed.sql `
   -Expected compatibility/fixtures/v9/expected-relations.txt `
   -FixturePrefix hf_v9 `
@@ -121,3 +121,33 @@ mvn -B -pl holdfast-web test -Dtest=CompatibilityWebContractTest -Dholdfast.comp
 
 工具只操作 `-FixturePrefix` 指定前缀下的表，并在生成前删除这些表；不要指向共享库或其他票的库。
 直接加载 `seed.sql` 时，先由目标版本的 JDBC 存储完成 V9 建表，再替换 `${prefix}` 执行 `seed.sql`；PostgreSQL 还需执行 `postgresql-sequences.sql`。
+
+## 5. 从 V9 升级与隔离回退
+
+`scripts/upgrade-drill.ps1` 复用基线与候选隔离仓库，对 MySQL 与 PostgreSQL 分别执行升级与回退演练，并在结束时清理临时前缀。
+脚本参数不接受本机路径硬编码；`-MysqlDumpCmd`、`-MysqlClientCmd`、`-PostgresDumpCmd`、`-PostgresClientCmd` 传入数据库备份恢复工具。
+
+```powershell
+& compatibility/scripts/upgrade-drill.ps1 `
+  -MavenCmd "<maven 可执行文件>" `
+  -SharedRepo "<第三方依赖本地仓库>" `
+  -BaselineRepo "<隔离基线制品仓库>" `
+  -CandidateRepo "<隔离候选制品仓库>" `
+  -Seed compatibility/fixtures/v9/seed.sql `
+  -Expected compatibility/fixtures/v9/expected-relations.txt `
+  -FixturePrefix hf_up `
+  -JavaCmd "<java 可执行文件>" `
+  -MysqlUrl "jdbc:mysql://127.0.0.1:33306/holdfast_08?useSSL=false" `
+  -MysqlUser root -MysqlPassword "" `
+  -MysqlDumpCmd "<mysqldump 可执行文件>" -MysqlClientCmd "<mysql 可执行文件>" `
+  -PostgresUrl "jdbc:postgresql://127.0.0.1:5433/holdfast_08" `
+  -PostgresUser holdfast -PostgresPassword holdfast `
+  -PostgresDumpCmd "<pg_dump 可执行文件>" -PostgresClientCmd "<psql 可执行文件>"
+```
+
+`v9-tool` 额外提供 `upgrade`、`startup-check`、`verify-upgraded`、`new-writes`、`list-tables` 与 `drop` 模式；
+这些模式只使用基线已有的公开端口，因此同一份源码既能对基线编译也能对候选编译。`upgrade-drill.ps1` 依次验证：
+V9 样例生成与校验、默认不自动升级并指出 V10 脚本与版本、备份与 SHA-256、迁移到 V12、历史事实试读、重启幂等、
+旧应用拒绝 V12、升级后有限写入，以及恢复旧库后摘要一致与旧应用可读；另用独立前缀验证检测到新增写入后跳过覆盖式恢复的
+前向修复闸门。完整 Runbook 与停机核查策略见 [`agent-runtime/upgrade-and-rollback.md`](../agent-runtime/upgrade-and-rollback.md)，
+旧配额凭据的只读检测 SQL 见 [`scripts/legacy-quota-check.sql`](scripts/legacy-quota-check.sql)。
