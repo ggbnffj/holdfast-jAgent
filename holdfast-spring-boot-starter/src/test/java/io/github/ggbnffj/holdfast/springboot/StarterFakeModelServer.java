@@ -29,10 +29,11 @@ final class StarterFakeModelServer implements AutoCloseable {
     private static final String PATH = "/v1/chat/completions";
     private static final String CONTENT_TYPE = "Content-Type";
     private static final String EVENT_STREAM = "text/event-stream";
+    private static final String JSON_TYPE = "application/json";
     private static final int NO_REPLY = 500;
 
     private final HttpServer server;
-    private final BlockingQueue<String> replies = new LinkedBlockingQueue<>();
+    private final BlockingQueue<Reply> replies = new LinkedBlockingQueue<>();
     private final List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
 
     private StarterFakeModelServer(HttpServer server) {
@@ -52,7 +53,33 @@ final class StarterFakeModelServer implements AutoCloseable {
     }
 
     void enqueue(String reply) {
-        replies.add(reply);
+        byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
+        replies.add(exchange -> {
+            exchange.getResponseHeaders().add(CONTENT_TYPE, EVENT_STREAM);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(bytes);
+                output.flush();
+            }
+        });
+    }
+
+    /**
+     * 排一个错误 JSON 回应，用来模拟鉴权失败等非流式错误。
+     *
+     * @param status HTTP 状态
+     * @param body   JSON 正文
+     */
+    void enqueueJson(int status, String body) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        replies.add(exchange -> {
+            exchange.getResponseHeaders().add(CONTENT_TYPE, JSON_TYPE);
+            exchange.sendResponseHeaders(status, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(bytes);
+                output.flush();
+            }
+        });
     }
 
     List<RecordedRequest> requests() {
@@ -73,19 +100,28 @@ final class StarterFakeModelServer implements AutoCloseable {
         exchange.getRequestHeaders().forEach((name, values) ->
                 headers.put(name.toLowerCase(Locale.ROOT), String.join(",", values)));
         requests.add(new RecordedRequest(body, Map.copyOf(headers)));
-        String reply = replies.poll();
+        Reply reply = replies.poll();
         if (reply == null) {
             exchange.sendResponseHeaders(NO_REPLY, -1);
             exchange.close();
             return;
         }
-        byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().add(CONTENT_TYPE, EVENT_STREAM);
-        exchange.sendResponseHeaders(200, bytes.length);
-        try (OutputStream output = exchange.getResponseBody()) {
-            output.write(bytes);
-            output.flush();
-        }
+        reply.write(exchange);
+    }
+
+    /**
+     * 一次回应脚本。
+     */
+    @FunctionalInterface
+    interface Reply {
+
+        /**
+         * 写出这一次回应。
+         *
+         * @param exchange 这一次交换
+         * @throws IOException 写出失败
+         */
+        void write(HttpExchange exchange) throws IOException;
     }
 
     private static String readAll(InputStream input) throws IOException {

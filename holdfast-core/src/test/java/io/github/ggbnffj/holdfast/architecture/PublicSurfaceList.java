@@ -37,6 +37,8 @@ public final class PublicSurfaceList {
             "holdfast.models.*.reasoning-effort",
             "holdfast.models.*.temperature",
             "holdfast.models.*.max-output-tokens",
+            "holdfast.models.*.api-keys",
+            "holdfast.models.*.credential-failover",
             "holdfast.agents",
             "holdfast.executor.mode",
             "holdfast.executor.max-concurrent-runs",

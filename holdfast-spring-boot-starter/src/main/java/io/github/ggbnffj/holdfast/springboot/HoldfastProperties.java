@@ -69,12 +69,14 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
      *
      * 生成参数三项都是可选的：思考强度支持 none/low/high/max，温度限定在零到二之间的有限值，
      * 最大输出必须是正整数；未配置时请求体不出现对应字段，保持旧行为。
+     * 凭据故障切换默认关闭：显式打开 credential-failover 并配置备用密钥列表 api-keys 后，
+     * 主密钥与备用密钥组成同渠道凭据池，才在首个增量之前按错误类别切换凭据。
      */
     public record ModelProperties(String provider, String baseUrl, String apiKey, String model,
             Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
             Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
             Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys,
-            String reasoningEffort, Double temperature, Integer maxOutputTokens) {
+            String reasoningEffort, Double temperature, Integer maxOutputTokens, Boolean credentialFailover) {
 
         /**
          * 冻结端点与备用密钥列表。规范构造显式标注构造绑定，旧构造只供代码直接调用。
@@ -86,7 +88,38 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
         }
 
         /**
-         * 不带生成参数的旧构造，保留给旧宿主与测试；三项生成参数都为空，请求体不出现对应字段。
+         * 不带凭据故障切换开关的十六参构造，保留给按生成参数规范构造编写的宿主与测试；开关为空，按关闭处理。
+         *
+         * @param provider                协议
+         * @param baseUrl                 根地址
+         * @param apiKey                  密钥
+         * @param model                   模型名
+         * @param contextWindow           上下文窗口
+         * @param endpoints               端点列表
+         * @param maxConcurrentCalls      渠道并发上限
+         * @param maxQueuedCalls          渠道等待队列上限
+         * @param queueWait               等待超时
+         * @param maxEndpointSwitches     最多换端点次数
+         * @param circuitFailureThreshold 熔断阈值
+         * @param circuitOpen             熔断时长
+         * @param maxRateLimitRetries     限流重试上限
+         * @param apiKeys                 备用密钥列表
+         * @param reasoningEffort         思考强度
+         * @param temperature             采样温度
+         * @param maxOutputTokens         最大输出 token 数
+         */
+        public ModelProperties(String provider, String baseUrl, String apiKey, String model,
+                Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
+                Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
+                Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys,
+                String reasoningEffort, Double temperature, Integer maxOutputTokens) {
+            this(provider, baseUrl, apiKey, model, contextWindow, endpoints, maxConcurrentCalls, maxQueuedCalls,
+                    queueWait, maxEndpointSwitches, circuitFailureThreshold, circuitOpen, maxRateLimitRetries,
+                    apiKeys, reasoningEffort, temperature, maxOutputTokens, null);
+        }
+
+        /**
+         * 不带生成参数与凭据故障切换的旧构造，保留给旧宿主与测试；三项生成参数都为空，请求体不出现对应字段。
          *
          * @param provider                协议
          * @param baseUrl                 根地址
@@ -109,7 +142,7 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
                 Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys) {
             this(provider, baseUrl, apiKey, model, contextWindow, endpoints, maxConcurrentCalls, maxQueuedCalls,
                     queueWait, maxEndpointSwitches, circuitFailureThreshold, circuitOpen, maxRateLimitRetries,
-                    apiKeys, null, null, null);
+                    apiKeys, null, null, null, null);
         }
     }
 

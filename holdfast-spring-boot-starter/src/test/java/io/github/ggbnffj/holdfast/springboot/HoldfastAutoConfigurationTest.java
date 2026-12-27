@@ -88,6 +88,32 @@ class HoldfastAutoConfigurationTest {
     }
 
     @Test
+    void shouldBindCredentialFailoverAndBackupKeys() {
+        runner.withPropertyValues(modelAndAgent())
+                .withPropertyValues("holdfast.models.default.api-keys=k2,k3",
+                        "holdfast.models.default.credential-failover=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    HoldfastProperties.ModelProperties model =
+                            context.getBean(HoldfastProperties.class).models().get("default");
+                    assertThat(model.apiKeys()).containsExactly("k2", "k3");
+                    assertThat(model.credentialFailover()).isTrue();
+                    assertThat(model.endpoints()).as("规范构造仍冻结端点列表").isNotNull();
+                });
+    }
+
+    @Test
+    void shouldLeaveCredentialFailoverOffAndBackupKeysEmptyByDefault() {
+        runner.withPropertyValues(modelAndAgent()).run(context -> {
+            assertThat(context).hasNotFailed();
+            HoldfastProperties.ModelProperties model =
+                    context.getBean(HoldfastProperties.class).models().get("default");
+            assertThat(model.credentialFailover()).as("未配置时为空，装配按关闭处理").isNull();
+            assertThat(model.apiKeys()).isEmpty();
+        });
+    }
+
+    @Test
     void shouldEnableBlobStoreByDefaultAndKeepSinkAndQuotaOff() {
         runner.withPropertyValues(modelAndAgent()).run(context -> {
             assertThat(context).hasNotFailed();

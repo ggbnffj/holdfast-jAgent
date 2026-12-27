@@ -6,6 +6,7 @@ import io.github.ggbnffj.holdfast.model.openai.internal.ModelCallTracker;
 import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChannelRuntime;
 import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChatRequestFactory;
 import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiChatSubscription;
+import io.github.ggbnffj.holdfast.model.openai.internal.OpenAiCredentialFailover;
 import io.github.ggbnffj.holdfast.port.CredentialProvider;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelChunk;
@@ -176,13 +177,36 @@ public final class OpenAiCompatibleModel implements ModelPort {
         return subscriber -> {
             String apiKey = resolveCredential();
             String body = OpenAiChatRequestFactory.encodeBody(config, codec, request);
-            List<HttpRequest> requests = new ArrayList<>(config.endpoints().size());
-            for (URI endpoint : config.endpoints()) {
-                requests.add(OpenAiChatRequestFactory.build(endpoint, body, apiKey));
+            OpenAiChatSubscription subscription;
+            if (failoverActive()) {
+                OpenAiCredentialFailover failover = new OpenAiCredentialFailover(config.channel(), credentials,
+                        config.endpoints(), body, diagnostics, apiKey);
+                subscription = new OpenAiChatSubscription(runtime, failover, apiKey, subscriber);
+            } else {
+                List<HttpRequest> requests = new ArrayList<>(config.endpoints().size());
+                for (URI endpoint : config.endpoints()) {
+                    requests.add(OpenAiChatRequestFactory.build(endpoint, body, apiKey));
+                }
+                subscription = new OpenAiChatSubscription(runtime, requests, subscriber);
             }
-            OpenAiChatSubscription subscription = new OpenAiChatSubscription(runtime, requests, subscriber);
             subscriber.onSubscribe(subscription);
         };
+    }
+
+    /**
+     * 是否启用同渠道多凭据故障切换：宿主显式开启且渠道有多个凭据。
+     *
+     * @return 启用时为 true
+     */
+    private boolean failoverActive() {
+        if (!policy.credentialFailover()) {
+            return false;
+        }
+        try {
+            return credentials.multiple(config.channel());
+        } catch (RuntimeException exception) {
+            throw new ModelException(ModelErrorCategory.AUTHENTICATION_FAILED, "凭据提供者解析失败", exception);
+        }
     }
 
     /**

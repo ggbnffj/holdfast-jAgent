@@ -1,1 +1,5 @@
 # holdfast-core 公开签名兼容增量：只登记新增的类型、成员或方法。
+# ticket 09：凭据提供者新增三个默认方法，供同渠道多凭据故障切换声明多凭据并报告失败与成功；旧实现无需修改。
+method io.github.ggbnffj.holdfast.port.CredentialProvider.multiple(java.lang.String):boolean public default
+method io.github.ggbnffj.holdfast.port.CredentialProvider.reportFailure(java.lang.String,java.lang.String):void public default
+method io.github.ggbnffj.holdfast.port.CredentialProvider.reportSuccess(java.lang.String,java.lang.String):void public default

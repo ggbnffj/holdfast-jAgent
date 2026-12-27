@@ -1,3 +1,5 @@
 property holdfast.models.*.max-output-tokens
 property holdfast.models.*.reasoning-effort
 property holdfast.models.*.temperature
+property holdfast.models.*.api-keys
+property holdfast.models.*.credential-failover

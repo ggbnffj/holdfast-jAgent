@@ -1,3 +1,5 @@
 holdfast.models.*.max-output-tokens=(none)
 holdfast.models.*.reasoning-effort=(none)
 holdfast.models.*.temperature=(none)
+holdfast.models.*.api-keys=[]
+holdfast.models.*.credential-failover=false

@@ -87,6 +87,13 @@ holdfast:
 模型输入按字符计、生成上限按 token 计，二者不互换。单条工具结果进入模型输入时，输入预算不超过 32,000 字符取 4,000 字符上限，
 更大时取输入预算的八分之一向下取整且至多 32,000 字符，保留头尾与截断标识，不改写条目或拆散工具调用与结果。
 
+同渠道多凭据故障切换默认关闭（`credential-failover` 缺省为 false，`api-keys` 缺省为空）。在渠道下配置 `api-key`、
+`api-keys`（备用密钥列表）与 `credential-failover: true` 后，starter 把主密钥与备用密钥去重后组成
+`KeyPoolCredentialProvider`；未开启、或去重后只有一把密钥时仍走原有单密钥路径，备用密钥不参与。
+starter 不接受自定义 `CredentialProvider` Bean；需要自定义凭据来源的宿主自行构造 `OpenAiCompatibleModel`
+并传入实现：覆盖 `multiple` 声明渠道有多个凭据，并在 `reportSuccess`、`reportFailure` 里维护健康状态，
+不覆盖这三个默认方法的旧实现不参与切换。凭据池在装配时固定密钥列表，不支持运行时轮换。
+
 二期配置组（默认值见公开面清单与 starter 的配置测试）：
 
 | 前缀 | 作用 |

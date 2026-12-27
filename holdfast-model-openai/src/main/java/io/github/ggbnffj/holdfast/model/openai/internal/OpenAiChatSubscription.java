@@ -16,6 +16,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
 import java.util.concurrent.ThreadLocalRandom;
@@ -27,12 +28,14 @@ import java.util.concurrent.ThreadLocalRandom;
  * 下游申请多少片段，才向响应体申请一个字节片；一个字节片可能解析出多个片段，多出来的留在本地，
  * 等下游继续申请。首次申请先过渠道并发闸门，取不到许可就排队，等待超时按渠道限流失败。
  * 限流按供应商给的等待时间或指数退避加抖动重试；服务不可用、连接失败与超时换下一个健康端点，
- * 端点连续失败达到阈值后熔断。一旦已经解析出片段，任何失败都不再重试，因为用户已经看到了输出。
+ * 端点连续失败达到阈值后熔断。宿主开启凭据故障切换且渠道有多个凭据时，鉴权失败与限流改为切换到
+ * 下一个未尝试的凭据，端点、限流与凭据三类重试共享重试上限；每次尝试只重建鉴权头，正文不变。
+ * 一旦已经解析出片段，任何失败都不再重试，因为用户已经看到了输出。
  *
  * 约束说明：
- * 属于内核内部，不在公开面上。终端信号只发一次；取消之后不再推送任何片段。
+ * 属于内核内部，不在公开面上。终端信号只发一次；取消之后不再推送任何片段，也不再开始新的尝试。
  * 取消发生在响应头之前时，遗留判定由在途计数负责，渠道许可留到响应真正退出；响应头之后取消的，
- * 取消响应体并立即归还许可。
+ * 取消响应体并立即归还许可。一次逻辑调用只取一次渠道许可，跨凭据尝试不重复取。
  *
  * @author liushuo
  * @date 2026/12/06
@@ -68,6 +71,9 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
 
     /** 按端点顺序排列的请求。 */
     private final List<HttpRequest> requests;
+
+    /** 凭据故障切换上下文；未开启时为空。 */
+    private final OpenAiCredentialFailover failover;
 
     /** 下游订阅者。 */
     private final Flow.Subscriber<? super ModelChunk> subscriber;
@@ -141,8 +147,17 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     /** 已经因为限流重试过几次。 */
     private int rateLimitRetries;
 
+    /** 已经切换过几次凭据。 */
+    private int credentialSwitches;
+
+    /** 本次逻辑调用累计的重试次数，开启凭据故障切换时与共享预算比较。 */
+    private int totalRetries;
+
+    /** 当前尝试使用的密钥；未开启故障切换时为空。 */
+    private String currentKey;
+
     /**
-     * 用渠道运行时、按端点排列的请求与下游订阅者构造。
+     * 用渠道运行时、按端点排列的请求与下游订阅者构造，不开启凭据故障切换。
      *
      * @param runtime    渠道运行时
      * @param requests   按端点顺序排列的请求，至少一个
@@ -150,9 +165,39 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
      */
     public OpenAiChatSubscription(OpenAiChannelRuntime runtime, List<HttpRequest> requests,
             Flow.Subscriber<? super ModelChunk> subscriber) {
+        this(runtime, requests, null, null, subscriber);
+    }
+
+    /**
+     * 用渠道运行时、凭据故障切换上下文、初始密钥与下游订阅者构造。
+     *
+     * @param runtime    渠道运行时
+     * @param failover   凭据故障切换上下文
+     * @param initialKey 初始密钥，可以为空
+     * @param subscriber 下游订阅者
+     */
+    public OpenAiChatSubscription(OpenAiChannelRuntime runtime, OpenAiCredentialFailover failover,
+            String initialKey, Flow.Subscriber<? super ModelChunk> subscriber) {
+        this(runtime, List.of(), Objects.requireNonNull(failover, "凭据故障切换上下文不能为空"), initialKey,
+                subscriber);
+    }
+
+    /**
+     * 完整构造：未开启故障切换时校验请求列表，开启时按端点与当前密钥现建请求。
+     *
+     * @param runtime    渠道运行时
+     * @param requests   按端点顺序排列的请求
+     * @param failover   凭据故障切换上下文，可以为空
+     * @param initialKey 初始密钥，可以为空
+     * @param subscriber 下游订阅者
+     */
+    private OpenAiChatSubscription(OpenAiChannelRuntime runtime, List<HttpRequest> requests,
+            OpenAiCredentialFailover failover, String initialKey, Flow.Subscriber<? super ModelChunk> subscriber) {
         this.runtime = Objects.requireNonNull(runtime, "渠道运行时不能为空");
+        this.failover = failover;
+        this.currentKey = initialKey;
         this.requests = List.copyOf(Objects.requireNonNull(requests, "请求列表不能为空"));
-        if (this.requests.isEmpty()) {
+        if (failover == null && this.requests.isEmpty()) {
             throw new IllegalArgumentException("至少需要一个端点请求");
         }
         this.subscriber = Objects.requireNonNull(subscriber, "下游订阅者不能为空");
@@ -299,7 +344,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             responseObserved = false;
             attemptActive = true;
             pending.clear();
-            request = requests.get(endpoint);
+            request = requestFor(endpoint);
             call = runtime.calls.start();
         }
         try {
@@ -359,7 +404,24 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
     }
 
     /**
-     * 处理一次在首个增量之前的失败：更新端点健康、决定限流重试或换端点，或者终止。
+     * 按端点与当前密钥构造请求；未开启故障切换时直接取预建的请求。
+     *
+     * @param endpoint 端点下标
+     * @return HTTP 请求
+     */
+    private HttpRequest requestFor(int endpoint) {
+        if (failover == null) {
+            return requests.get(endpoint);
+        }
+        return failover.request(endpoint, currentKey);
+    }
+
+    /**
+     * 处理一次在首个增量之前的失败：更新端点健康、按错误类别决定切换凭据、限流重试或换端点，或者终止。
+     *
+     * 开启凭据故障切换时，鉴权失败与限流属于凭据类故障：鉴权失败立即切换下一个未尝试凭据；
+     * 限流按供应商等待时间或指数退避后切换。服务不可用、连接失败与超时仍换端点，不切换凭据。
+     * 所有重试共享重试上限，上限为端点切换次数与限流重试次数之和。
      *
      * @param failure          失败
      * @param retryAfterMillis 供应商要求的等待毫秒数，没有时为零
@@ -384,9 +446,33 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             fail(failure);
             return;
         }
+        if (failover != null && category == ModelErrorCategory.AUTHENTICATION_FAILED) {
+            failover.reportFailure(currentKey());
+            if (!switchCredentialImmediately(category)) {
+                fail(failure);
+            }
+            return;
+        }
+        if (failover != null && category == ModelErrorCategory.RATE_LIMITED) {
+            failover.reportFailure(currentKey());
+            if (rateLimitRetries < runtime.policy.maxRateLimitRetries() && sharedBudgetAllowsRetry()) {
+                rateLimitRetries++;
+                totalRetries++;
+                long delay = retryAfterMillis > 0L
+                        ? Math.min(retryAfterMillis, MAX_RETRY_AFTER_MILLIS)
+                        : backoffMillis();
+                runtime.diagnostics.retryScheduled(runtime.channel, rateLimitRetries, delay, category);
+                runtime.delays.schedule(delay, () -> switchCredentialAndStart(failure));
+                return;
+            }
+            fail(failure);
+            return;
+        }
         if (category == ModelErrorCategory.RATE_LIMITED
-                && rateLimitRetries < runtime.policy.maxRateLimitRetries()) {
+                && rateLimitRetries < runtime.policy.maxRateLimitRetries()
+                && sharedBudgetAllowsRetry()) {
             rateLimitRetries++;
+            totalRetries++;
             long delay = retryAfterMillis > 0L
                     ? Math.min(retryAfterMillis, MAX_RETRY_AFTER_MILLIS)
                     : backoffMillis();
@@ -394,16 +480,120 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             runtime.delays.schedule(delay, () -> startAttempt(endpointIndex));
             return;
         }
-        if (endpointFailure && endpointSwitches < runtime.policy.maxEndpointSwitches()) {
+        if (endpointFailure && endpointSwitches < runtime.policy.maxEndpointSwitches()
+                && sharedBudgetAllowsRetry()) {
             int next = runtime.endpoints.next(endpointIndex + 1);
             if (next >= 0) {
                 endpointSwitches++;
+                totalRetries++;
                 runtime.diagnostics.retryScheduled(runtime.channel, endpointSwitches, 0L, category);
                 startAttempt(next);
                 return;
             }
         }
         fail(failure);
+    }
+
+    /**
+     * 鉴权失败后立即切换下一个未尝试凭据并重试当前端点。
+     *
+     * @param category 错误类别
+     * @return 已经切换或已经以新错误终止时为 true；没有可用凭据或预算时为 false
+     */
+    private boolean switchCredentialImmediately(ModelErrorCategory category) {
+        if (!sharedBudgetAllowsRetry()) {
+            return false;
+        }
+        Optional<String> next;
+        try {
+            next = failover.nextCredential();
+        } catch (ModelException exception) {
+            fail(exception);
+            return true;
+        }
+        if (next.isEmpty()) {
+            return false;
+        }
+        int endpoint;
+        int attempt;
+        synchronized (lock) {
+            if (cancelled || terminal || logicalFinished) {
+                return true;
+            }
+            credentialSwitches++;
+            totalRetries++;
+            currentKey = next.get();
+            endpoint = endpointIndex;
+            attempt = credentialSwitches;
+        }
+        runtime.diagnostics.retryScheduled(runtime.channel, attempt, 0L, category);
+        startAttempt(endpoint);
+        return true;
+    }
+
+    /**
+     * 限流退避到期后切换下一个未尝试凭据并重试当前端点；取消或已经停止时不再解析或派发。
+     *
+     * @param failure 原始失败
+     */
+    private void switchCredentialAndStart(ModelException failure) {
+        if (isStopped()) {
+            return;
+        }
+        Optional<String> next;
+        try {
+            next = failover.nextCredential();
+        } catch (ModelException exception) {
+            fail(exception);
+            return;
+        }
+        if (next.isEmpty()) {
+            fail(failure);
+            return;
+        }
+        int endpoint;
+        synchronized (lock) {
+            if (cancelled || terminal || logicalFinished) {
+                return;
+            }
+            credentialSwitches++;
+            currentKey = next.get();
+            endpoint = endpointIndex;
+        }
+        startAttempt(endpoint);
+    }
+
+    /**
+     * 开启凭据故障切换时，检查共享重试预算是否还有剩余；未开启时不受此上限约束。
+     *
+     * @return 还能重试时为 true
+     */
+    private boolean sharedBudgetAllowsRetry() {
+        if (failover == null) {
+            return true;
+        }
+        return totalRetries < runtime.policy.maxEndpointSwitches() + runtime.policy.maxRateLimitRetries();
+    }
+
+    /**
+     * 当前尝试使用的密钥。
+     *
+     * @return 密钥；未开启故障切换时为空
+     */
+    private String currentKey() {
+        synchronized (lock) {
+            return currentKey;
+        }
+    }
+
+    /**
+     * 当前尝试正常完成时报告凭据成功。
+     */
+    private void reportCredentialSuccess() {
+        if (failover == null) {
+            return;
+        }
+        failover.reportSuccess(currentKey());
     }
 
     /**
@@ -573,6 +763,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
         if (body != null) {
             body.cancel();
         }
+        reportCredentialSuccess();
         finishAttempt();
         finishLogical();
         subscriber.onComplete();
@@ -750,6 +941,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
             finishAttempt();
             if (normalizer.canCompleteAfterBreak()) {
                 runtime.endpoints.recordSuccess(endpointIndex);
+                reportCredentialSuccess();
                 queue(normalizer.finishAfterBreak());
                 drain();
                 return;
@@ -790,6 +982,7 @@ public final class OpenAiChatSubscription implements Flow.Subscription {
                 return;
             }
             runtime.endpoints.recordSuccess(endpointIndex);
+            reportCredentialSuccess();
             queue(chunks);
             drain();
         }
