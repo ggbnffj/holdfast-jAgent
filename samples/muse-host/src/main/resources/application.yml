@@ -6,7 +6,7 @@ spring:
   application:
     name: muse-host
   config:
-    import: nacos:muse-host-dev.yaml?group=MUSE_SAMPLE&refreshEnabled=false
+    import: nacos:muse-pilot-t12-host.yaml?group=MUSE_PILOT_T12&refreshEnabled=false
   cloud:
     nacos:
       config:

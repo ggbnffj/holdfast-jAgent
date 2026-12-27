@@ -16,6 +16,7 @@ import io.github.ggbnffj.holdfast.TaskHandle;
 import io.github.ggbnffj.holdfast.TaskReplay;
 import io.github.ggbnffj.holdfast.TaskSpec;
 import io.github.ggbnffj.holdfast.internal.runtime.Kernel;
+import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
@@ -47,10 +48,12 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -91,11 +94,11 @@ class MusePilotIntegrationTest {
     /** 宿主审批入口，经网关 /muse/approval/decide 到达。 */
     private static final String APPROVAL_DECIDE_PATH = "/muse/approval/decide";
 
-    /** Nacos 配置标识。 */
-    private static final String DATA_ID = "muse-host-dev.yaml";
+    /** Nacos 配置标识，带票号与样板标识，只读写本测试专用的配置。 */
+    private static final String DATA_ID = "muse-pilot-t12-host.yaml";
 
-    /** Nacos 分组。 */
-    private static final String GROUP = "MUSE_SAMPLE";
+    /** Nacos 分组，与配置标识一起隔离测试配置。 */
+    private static final String GROUP = "MUSE_PILOT_T12";
 
     /** Sa-Token 的令牌请求头。 */
     private static final String TOKEN_HEADER = "satoken";
@@ -344,6 +347,8 @@ class MusePilotIntegrationTest {
         RunOutcome outcome = run.outcome().toCompletableFuture().get(30L, TimeUnit.SECONDS);
         assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(noteCount("MUSE 写入备注")).as("写工具只执行一次").isEqualTo(1L);
+        assertThat(toolCallCount(run.runId().value(), "writeNote", "FINISHED"))
+                .as("写工具台账恰好一行成功").isEqualTo(1L);
         assertThat(entryTypes(run.runId().value())).contains("approval.requested", "approval.decided",
                 "tool.result");
         assertThat(approvalStatus(run.runId().value())).isEqualTo("APPROVED");
@@ -354,6 +359,8 @@ class MusePilotIntegrationTest {
         assertThat(report.entriesMatch()).isTrue();
         assertThat(report.status()).isEqualTo(RunStatus.COMPLETED);
         assertThat(noteCount("MUSE 写入备注")).as("回放不重放写工具副作用").isEqualTo(1L);
+        assertThat(toolCallCount(run.runId().value(), "writeNote", "FINISHED"))
+                .as("回放不新增写工具台账").isEqualTo(1L);
     }
 
     @Test
@@ -399,6 +406,7 @@ class MusePilotIntegrationTest {
         JsonNode approval = awaitApproval(token, "tenant-a", run.runId().value());
         String path = APPROVAL_DECIDE_PATH + "?runId=" + run.runId().value()
                 + "&callId=" + approval.path("callId").asText();
+        long notesBefore = noteCount("MUSE 写入备注");
 
         HttpResponse<String> anonymous = post(path, "{\"decision\":\"approve\"}", null, null);
         assertThat(anonymous.statusCode()).as("匿名不能裁决审批").isEqualTo(401);
@@ -412,6 +420,7 @@ class MusePilotIntegrationTest {
         run.cancel("越权审批用例结束");
         assertThat(run.outcome().toCompletableFuture().get(30L, TimeUnit.SECONDS).status())
                 .isEqualTo(RunStatus.CANCELLED);
+        assertThat(noteCount("MUSE 写入备注")).as("越权审批不产生业务写").isEqualTo(notesBefore);
     }
 
     @Test
@@ -431,6 +440,8 @@ class MusePilotIntegrationTest {
         assertThat(outcome.status()).as("拒绝后运行结束").isEqualTo(RunStatus.FAILED);
         assertThat(approvalStatus(run.runId().value())).isEqualTo("REJECTED");
         assertThat(noteCount("MUSE-DAG-拒绝")).as("拒绝后写工具不执行").isEqualTo(0L);
+        assertThat(toolCallCount(run.runId().value(), "writeNote", "FINISHED"))
+                .as("拒绝后不产生写工具台账").isEqualTo(0L);
         assertThat(nodeEntryCount(run.runId().value(), "node.finished", "write")).isEqualTo(1L);
     }
 
@@ -522,6 +533,124 @@ class MusePilotIntegrationTest {
         HttpResponse<String> reconciliations = get("/muse/holdfast/reconciliations?scopeRef=tenant-b", token);
         assertThat(reconciliations.statusCode()).isEqualTo(200);
         assertThat(json.readTree(reconciliations.body()).path("items").size()).as("tenant-b 没有待对账").isZero();
+    }
+
+    @Test
+    void shouldKeepCrossScopeReadsAndWritesAtZero() throws Exception {
+        String token = login();
+        TaskClient tasks = host.getBean(TaskClient.class);
+        TaskHandle task = tasks.open(new TaskSpec(DAG_AGENT, CALLER, "跨作用域写备注", "跨作用域零读写", "tenant-a"));
+        RunHandle run = task.send(Message.of("MUSE-DAG-跨作用域"));
+
+        HttpResponse<String> otherPending = get("/muse/holdfast/approvals?scopeRef=tenant-b", token);
+        assertThat(otherPending.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(otherPending.body()).path("items").size())
+                .as("tenant-b 看不到 tenant-a 的待审批").isZero();
+        assertThat(tasks.views("tenant-b", 10)).as("tenant-b 查不到 tenant-a 的任务").isEmpty();
+        assertThat(tasks.views("tenant-a", 10)).extracting(view -> view.task().taskId())
+                .as("tenant-a 能查到本作用域任务").contains(task.taskId());
+
+        JsonNode approval = awaitApproval(token, "tenant-a", run.runId().value());
+        HttpResponse<String> decided = post(APPROVAL_DECIDE_PATH + "?runId=" + run.runId().value()
+                + "&callId=" + approval.path("callId").asText(),
+                "{\"decision\":\"approve\",\"reason\":\"同意\"}", token, null);
+        assertThat(decided.statusCode()).isEqualTo(200);
+        RunOutcome outcome = run.outcome().toCompletableFuture().get(30L, TimeUnit.SECONDS);
+        assertThat(outcome.status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(noteCount("MUSE-DAG-跨作用域")).as("本作用域获批写恰好一次").isEqualTo(1L);
+
+        HttpResponse<String> otherApproved = get("/muse/holdfast/approvals?scopeRef=tenant-b&status=APPROVED",
+                token);
+        assertThat(otherApproved.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(otherApproved.body()).path("items").size())
+                .as("tenant-b 看不到 tenant-a 的已批准审批").isZero();
+        HttpResponse<String> otherReconciliations = get("/muse/holdfast/reconciliations?scopeRef=tenant-b", token);
+        assertThat(otherReconciliations.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(otherReconciliations.body()).path("items").size()).isZero();
+
+        long runsBefore = count("SELECT COUNT(*) FROM muse_run");
+        HttpResponse<String> crossReplay = post("/muse/holdfast/runs/" + run.runId().value() + "/replay",
+                "{\"mode\":\"FULL\",\"scopeRef\":\"tenant-b\"}", token, null);
+        assertThat(crossReplay.statusCode()).as("跨作用域回放被拒绝").isEqualTo(403);
+        assertThat(noteCount("MUSE-DAG-跨作用域")).as("跨作用域回放不新增业务写").isEqualTo(1L);
+        assertThat(count("SELECT COUNT(*) FROM muse_run")).as("跨作用域回放不新增运行").isEqualTo(runsBefore);
+
+        OperationsClient operations = host.getBean(OperationsClient.class);
+        assertThatThrownBy(() -> operations.replay(run.runId(), ReplayMode.FULL, "tenant-b", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(noteCount("MUSE-DAG-跨作用域")).as("门面层跨作用域回放不新增业务写").isEqualTo(1L);
+        assertThat(count("SELECT COUNT(*) FROM muse_run")).as("门面层跨作用域回放不新增运行").isEqualTo(runsBefore);
+
+        ReplayReport report = operations.replay(run.runId(), ReplayMode.FULL, "tenant-a", null);
+        assertThat(report.completed()).isTrue();
+        assertThat(report.entriesMatch()).isTrue();
+        assertThat(noteCount("MUSE-DAG-跨作用域")).as("同作用域回放不新增业务写").isEqualTo(1L);
+    }
+
+    @Test
+    void shouldResumePersistedSequenceAfterReconnectWithLastEventId() throws Exception {
+        String token = login();
+        HttpResponse<String> created = post("/muse/holdfast/sessions", "{\"agentKey\":\"assistant\"}", token,
+                null);
+        assertThat(created.statusCode()).isEqualTo(201);
+        String sessionId = json.readTree(created.body()).get("sessionId").asText();
+
+        HttpResponse<String> admitted = post("/muse/holdfast/sessions/" + sessionId + "/messages",
+                "{\"text\":\"断线重连\"}", token, "muse-resume-" + System.nanoTime());
+        assertThat(admitted.statusCode()).isEqualTo(202);
+        String runId = json.readTree(admitted.body()).get("runId").asText();
+
+        HttpRequest first = HttpRequest.newBuilder(uri("/muse/holdfast/runs/" + runId + "/events"))
+                .header(TOKEN_HEADER, token)
+                .timeout(Duration.ofSeconds(60L))
+                .GET().build();
+        HttpResponse<InputStream> firstResponse = http.send(first, HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(firstResponse.statusCode()).isEqualTo(200);
+        List<String> firstLines;
+        SseReader firstReader = new SseReader(firstResponse.body());
+        try {
+            firstLines = firstReader.collectUntil(line -> line.startsWith("id: "), WAIT);
+        } finally {
+            firstReader.close();
+        }
+        String cursorLine = firstLines.stream().filter(line -> line.startsWith("id: "))
+                .findFirst().orElseThrow();
+        String cursor = cursorLine.substring("id: ".length()).trim();
+        assertThat(cursor).startsWith(sessionId + ":");
+        long cursorSeq = Long.parseLong(cursor.substring(cursor.lastIndexOf(':') + 1));
+        assertThat(cursorSeq).isPositive();
+
+        HttpRequest resumed = HttpRequest.newBuilder(uri("/muse/holdfast/runs/" + runId + "/events"))
+                .header(TOKEN_HEADER, token)
+                .header("Last-Event-ID", cursor)
+                .timeout(Duration.ofSeconds(60L))
+                .GET().build();
+        HttpResponse<InputStream> resumedResponse = http.send(resumed, HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(resumedResponse.statusCode()).as("带 Last-Event-ID 经网关重连成功").isEqualTo(200);
+        List<String> resumedLines;
+        SseReader resumedReader = new SseReader(resumedResponse.body());
+        try {
+            resumedLines = resumedReader.collectAll(Duration.ofSeconds(30L));
+        } finally {
+            resumedReader.close();
+        }
+        List<Long> resumedSeqs = resumedLines.stream().filter(line -> line.startsWith("id: "))
+                .map(line -> Long.parseLong(line.substring(line.lastIndexOf(':') + 1).trim())).toList();
+        assertThat(resumedSeqs).as("重连后只续传游标之后的持久事件").isNotEmpty()
+                .allMatch(seq -> seq > cursorSeq);
+        assertThat(resumedSeqs).as("续传顺序号递增且不重复").isSorted().doesNotHaveDuplicates();
+        assertThat(resumedLines).as("重连后收到终态事件").contains("event: RunCompleted");
+        assertThat(resumedLines).as("重连后不重发已收到的游标事件").doesNotContain(cursorLine);
+
+        List<Long> persistedAfterCursor = entrySeqs(sessionId, cursorSeq);
+        assertThat(persistedAfterCursor).isNotEmpty();
+        assertThat(resumedSeqs).isSubsetOf(persistedAfterCursor);
+        assertThat(resumedSeqs.get(resumedSeqs.size() - 1))
+                .as("续传覆盖到持久条目的最大顺序号")
+                .isEqualTo(persistedAfterCursor.get(persistedAfterCursor.size() - 1));
+
+        AgentClient client = host.getBean(AgentClient.class);
+        assertThat(client.run(new RunId(runId)).status()).isEqualTo(RunStatus.COMPLETED);
     }
 
     /**
@@ -724,6 +853,67 @@ class MusePilotIntegrationTest {
                 return result.next() ? result.getLong(1) : 0L;
             }
         }
+    }
+
+    /**
+     * 查一个不带参数的计数。
+     *
+     * @param sql 查询语句
+     * @return 结果
+     * @throws Exception 查询失败
+     */
+    private static long count(String sql) throws Exception {
+        try (Connection connection = DriverManager.getConnection(mysqlUrl, mysqlUser, mysqlPassword);
+                Statement statement = connection.createStatement();
+                ResultSet result = statement.executeQuery(sql)) {
+            return result.next() ? result.getLong(1) : 0L;
+        }
+    }
+
+    /**
+     * 统计一次运行里某个工具处于某种状态的台账条数。
+     *
+     * @param runId    运行标识
+     * @param toolName 工具名
+     * @param status   台账状态
+     * @return 条数
+     * @throws Exception 查询失败
+     */
+    private static long toolCallCount(String runId, String toolName, String status) throws Exception {
+        try (Connection connection = DriverManager.getConnection(mysqlUrl, mysqlUser, mysqlPassword);
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT COUNT(*) FROM muse_tool_call WHERE run_id = ? AND tool_name = ? AND status = ?")) {
+            statement.setLong(1, Long.parseLong(runId));
+            statement.setString(2, toolName);
+            statement.setString(3, status);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getLong(1) : 0L;
+            }
+        }
+    }
+
+    /**
+     * 读取一个会话里顺序号大于游标的持久条目顺序号。
+     *
+     * @param sessionId 会话标识
+     * @param afterSeq  游标顺序号
+     * @return 顺序号列表，按顺序号升序
+     * @throws Exception 查询失败
+     */
+    private static List<Long> entrySeqs(String sessionId, long afterSeq) throws Exception {
+        List<Long> seqs = new ArrayList<>();
+        try (Connection connection = DriverManager.getConnection(mysqlUrl, mysqlUser, mysqlPassword);
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT seq FROM muse_entry WHERE session_id = ? AND seq > ? ORDER BY seq")) {
+            statement.setLong(1, Long.parseLong(sessionId));
+            statement.setLong(2, afterSeq);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    seqs.add(result.getLong(1));
+                }
+            }
+        }
+        return seqs;
     }
 
     /**

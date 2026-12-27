@@ -247,12 +247,16 @@ mvn -B -f samples/muse-host/pom.xml verify `
   -Dholdfast.test.mysql.user=holdfast -Dholdfast.test.mysql.password=holdfast
 ```
 
-本地需要 Nacos 2.5.3（默认 `127.0.0.1:8848`）；测试会先发布配置再启动宿主，结束时删除配置。
-预期：14 个集成用例通过。其中写场景用 `TaskClient` 以 `scopeRef` 打开任务，模型先调只读 `readNote`，
+本地需要 Nacos 2.5.3（默认 `127.0.0.1:8848`，可用 `-Dmuse.nacos.server-addr` 指向隔离实例）；测试只发布/删除
+测试专用配置 `muse-pilot-t12-host.yaml`（分组 `MUSE_PILOT_T12`），结束时删除配置，不要指向真实 MUSE 环境。
+预期：16 个集成用例通过。其中写场景用 `TaskClient` 以 `scopeRef` 打开任务，模型先调只读 `readNote`，
 再调写 `writeNote`；宿主经网关在 `/muse/approval/decide` 批准后写工具只执行一次，随后从该运行一键全量回放，
 回放不重放写副作用；DAG 智能体用模型节点加写节点经同一审批入口验证节点审批、恢复不重跑已完成节点与
-`node.started/finished` 条目；另有拒绝、审批超时、等待审批时取消、写后失败的失败回放，以及匿名 401、
-无审批角色 403 与 `tenant-b` 负向用例；失败运行经 `TaskHandle.replay` 生成可读报告。
+`node.started/finished` 条目；另有拒绝、审批超时、等待审批时取消、写后失败的失败回放、跨作用域零读写
+（`tenant-b` 列表为空、跨作用域回放 403 且不新增运行与业务写）、经网关带 `Last-Event-ID` 重连后的持久序号
+续传，以及匿名 401、无审批角色 403 与 `tenant-b` 负向用例；失败运行经 `TaskHandle.replay` 生成可读报告。
+1.0 的 T8a 证据与 T8b 可交接验收表见 [`muse-and-staging-acceptance.md`](muse-and-staging-acceptance.md)；
+T8b 没有授权预发环境时保留未跑并判 No-Go，样板通过不代替真实业务宿主预发。
 
 ## 6. 请求路由、配置版本与技能
 

@@ -432,7 +432,7 @@ mvn -B -f samples/muse-host/pom.xml verify \
 
 当前最终验证：JDK 21 双库与 JDK 17 全量均 `BUILD SUCCESS`；core 683、store-jdbc 280、model-openai 47、
 metrics 6、starter 39、store-redis 10、web 70，全部 0 失败；core 慢测试 13、store-jdbc 接管慢测试 4；
-MUSE 样板 14 个用例。日志在 `.scratch/final-review2-verify-jdk21.log`、`final-review2-verify-jdk17.log`、
+MUSE 样板 14 个用例（二期；1.0 ticket 12 扩为 16 个，见验收表）。日志在 `.scratch/final-review2-verify-jdk21.log`、`final-review2-verify-jdk17.log`、
 `final-review2-slow-jdk21.log`、`final-review2-muse.log`。
 慢测试与二期回归套件用 `-Pslow` 单独运行。基准结果写入 `holdfast-core/target/benchmark-*.json`。
 
@@ -441,10 +441,14 @@ MUSE 样板 14 个用例。日志在 `.scratch/final-review2-verify-jdk21.log`�
 [`samples/muse-host`](samples/muse-host) 是一个独立的 Maven 工程，复刻试行宿主 MUSE 的技术栈：
 Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Token 与 Spring Cloud Gateway。
 它经本地仓库依赖 holdfast，验证外部配置、表前缀、受理提交时机、调用者解析与经网关的流式输出。
-样板当前有 14 个集成用例，覆盖 Nacos 配置、Druid/MyBatis-Plus 表前缀、宿主事务隔离、网关 SSE 不缓冲、
+样板当前有 16 个集成用例，覆盖 Nacos 配置、Druid/MyBatis-Plus 表前缀、宿主事务隔离、网关 SSE 不缓冲、
 内核先于网关超时、读 → 审批 → 写一次 → 审计 → 回放、DAG 写节点审批与恢复不重跑、宿主审批入口
-`/approval/decide`（匿名 401、无审批角色 403）、拒绝与超时、等待审批时取消、失败回放，以及 `tenant-b` 负向用例。
+`/approval/decide`（匿名 401、无审批角色 403）、拒绝与超时、等待审批时取消、失败回放、跨作用域零读写，
+以及经网关带 `Last-Event-ID` 重连后的持久序号续传。
 接入阻力汇总在 [`接入记录.md`](samples/muse-host/接入记录.md)。样板只用于测试，不进入发布制品。
+1.0 的 T8a 证据与 T8b 真实业务宿主预发交接表见
+[`agent-runtime/muse-and-staging-acceptance.md`](agent-runtime/muse-and-staging-acceptance.md)；
+T8b 未跑时结论为 No-Go，样板通过不代替真实宿主预发。
 
 ## 兼容性
 

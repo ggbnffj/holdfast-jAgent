@@ -31,8 +31,8 @@ public final class GatewayProcess implements AutoCloseable {
     /** 端口文件等待间隔。 */
     private static final long PORT_POLL_MILLIS = 25L;
 
-    /** 网关进程就绪上限。 */
-    private static final Duration START_TIMEOUT = Duration.ofSeconds(30L);
+    /** 网关进程就绪上限，给慢磁盘或高负载环境留出类加载与启动时间。 */
+    private static final Duration START_TIMEOUT = Duration.ofSeconds(120L);
 
     /** 类路径过滤：网关进程里不能出现 Spring MVC。 */
     private static final String SPRING_MVC = "spring-webmvc";
