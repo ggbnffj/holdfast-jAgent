@@ -5,8 +5,17 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ResumeCause;
+import io.github.ggbnffj.holdfast.port.RunId;
+import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayChannelConfig;
+import io.github.ggbnffj.holdfast.replay.ReplayConfigSource;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
+import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import io.github.ggbnffj.holdfast.testing.PhaseTwoConfigSnapshotJson;
 import org.junit.jupiter.api.Test;
 
@@ -97,6 +106,43 @@ class JacksonJsonCodecTest {
         assertThat(decoded.maxWallClock()).isEqualTo(Duration.ofMinutes(5));
         assertThat(decoded.toolSchemaHashes()).containsEntry("lookupOrder", "schema-lookup-1");
         assertThat(codec.decode(codec.encode(decoded), ConfigSnapshot.class)).isEqualTo(decoded);
+    }
+
+    @Test
+    void shouldRoundTripAReplayReportWithConfigSourcesAndLimitations() {
+        ReplayReport report = new ReplayReport(new RunId("2002"), new RunId("replay-9001"),
+                new SessionId("replay-session-9001"), ReplayMode.HALF, RunStatus.COMPLETED, FinishCause.GOAL_REACHED,
+                new Usage(80, 0), true, true, false, List.of(), List.of(), 25L, null,
+                List.of(new ReplayChannelConfig("default", ReplayConfigSource.CANDIDATE,
+                        new ModelChannelConfig("default", "model-c", "low", 0.7, 2000, 40_000, 80_000, "1"))),
+                List.of("渠道有效配置未知"));
+
+        ReplayReport decoded = codec.decode(codec.encode(report), ReplayReport.class);
+
+        assertThat(decoded).isEqualTo(report);
+        assertThat(decoded.channelConfigs()).singleElement().satisfies(config -> {
+            assertThat(config.source()).isEqualTo(ReplayConfigSource.CANDIDATE);
+            assertThat(config.config().model()).isEqualTo("model-c");
+            assertThat(config.config().temperature()).isEqualTo(0.7);
+        });
+    }
+
+    @Test
+    void shouldDecodeAPhaseTwoReplayReportWithoutConfigSources() {
+        String legacy = "{\"originalRunId\":{\"value\":\"2002\"},\"replayRunId\":{\"value\":\"replay-9001\"},"
+                + "\"replaySessionId\":{\"value\":\"replay-session-9001\"},\"mode\":\"FULL\","
+                + "\"status\":\"COMPLETED\",\"finishCause\":\"GOAL_REACHED\","
+                + "\"usage\":{\"inputTokens\":80,\"outputTokens\":0},\"configHashMatched\":true,"
+                + "\"skillHashMatched\":true,\"entriesMatch\":true,\"entryDifferences\":[],\"toolCalls\":[],"
+                + "\"elapsedMillis\":25}";
+
+        ReplayReport decoded = codec.decode(legacy, ReplayReport.class);
+
+        assertThat(decoded.originalRunId()).isEqualTo(new RunId("2002"));
+        assertThat(decoded.mode()).isEqualTo(ReplayMode.FULL);
+        assertThat(decoded.entriesMatch()).isTrue();
+        assertThat(decoded.channelConfigs()).isEmpty();
+        assertThat(decoded.limitations()).isEmpty();
     }
 
     private static ConfigSnapshot snapshotWith(ModelChannelConfig config) {

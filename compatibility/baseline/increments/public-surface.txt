@@ -12,3 +12,6 @@ class io.github.ggbnffj.holdfast.port.ModelChannelConfig
 class io.github.ggbnffj.holdfast.port.ModelChannelFactory
 # ticket 10：DAG 节点预算开关，默认关闭；开启后节点预算只能收紧 Run 剩余预算。
 property holdfast.dag.node-budget-enabled
+# ticket 07：回放报告的配置来源类别与按渠道列出的来源条目，均为加法。
+class io.github.ggbnffj.holdfast.replay.ReplayChannelConfig
+class io.github.ggbnffj.holdfast.replay.ReplayConfigSource

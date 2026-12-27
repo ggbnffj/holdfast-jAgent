@@ -2,6 +2,7 @@ package io.github.ggbnffj.holdfast;
 
 import io.github.ggbnffj.holdfast.port.ApprovalRecord;
 import io.github.ggbnffj.holdfast.port.ApprovalStatus;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -14,6 +15,7 @@ import io.github.ggbnffj.holdfast.replay.ReplayReport;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -122,6 +124,30 @@ public interface OperationsClient {
      * @throws java.util.NoSuchElementException 原运行不存在
      */
     ReplayReport replay(RunId runId, ReplayMode mode, String scopeRef, String idempotencyKey);
+
+    /**
+     * 从一次已结束的运行生成回放，并允许为半量回放与只读实跑显式指定候选渠道配置。
+     *
+     * 半量回放与只读实跑需要实时调用模型：运行钉住的渠道配置可还原时按历史值还原，宿主传入的候选渠道配置
+     * 优先于钉住值并作为显式候选使用；无法判定时预检拒绝，不创建回放运行。全量回放只使用录制的模型与工具
+     * 结果，忽略候选配置。报告按渠道列出实际使用的配置来源与限制说明。
+     *
+     * @param runId             原运行标识
+     * @param mode              回放模式
+     * @param scopeRef          调用方作用域，可空；非空时必须与原运行一致
+     * @param idempotencyKey    可选幂等键，空或空白表示不去重
+     * @param candidateChannels 候选渠道配置，按渠道名索引；空映射表示不使用候选值
+     * @return 回放报告
+     * @throws IllegalArgumentException 作用域不匹配，或候选渠道配置的键与描述符渠道名不一致
+     * @throws java.util.NoSuchElementException 原运行不存在
+     */
+    default ReplayReport replay(RunId runId, ReplayMode mode, String scopeRef, String idempotencyKey,
+            Map<String, ModelChannelConfig> candidateChannels) {
+        if (candidateChannels == null || candidateChannels.isEmpty()) {
+            return replay(runId, mode, scopeRef, idempotencyKey);
+        }
+        throw new UnsupportedOperationException("当前实现不支持显式指定候选渠道配置的回放");
+    }
 
     /**
      * 按回放运行标识取回放报告，供报告下载或审计查看。

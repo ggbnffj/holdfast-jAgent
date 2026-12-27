@@ -390,8 +390,10 @@ public final class StarterAssembler {
             if (window != null && window > 0) {
                 builder.contextWindow(entry.getKey(), window);
             }
-            builder.channelConfig(entry.getKey(), modelProperties.model(), modelProperties.reasoningEffort(),
-                    modelProperties.temperature(), modelProperties.maxOutputTokens(), effectiveWindow);
+            builder.channelConfig(new ModelChannelConfig(entry.getKey(), modelProperties.model(),
+                    modelProperties.reasoningEffort(), modelProperties.temperature(),
+                    modelProperties.maxOutputTokens(), effectiveWindow, ModelChannelConfig.charBudget(effectiveWindow),
+                    ModelChannelConfig.CURRENT_PROJECTION_STRATEGY_VERSION));
         }
         for (Map.Entry<String, HoldfastProperties.AgentProperties> entry : properties.agents().entrySet()) {
             builder.agent(agent(entry.getKey(), entry.getValue(), properties, resources));

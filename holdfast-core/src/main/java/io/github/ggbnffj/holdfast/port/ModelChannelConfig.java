@@ -33,6 +33,12 @@ public record ModelChannelConfig(String channel, String model, String reasoningE
         Integer maxOutputTokens, Integer contextWindowTokens, Integer inputCharBudget,
         String projectionStrategyVersion) {
 
+    /** 当前输入投影策略版本，投影规则变化时递增，配置快照哈希据此区分行为变化。 */
+    public static final String CURRENT_PROJECTION_STRATEGY_VERSION = "1";
+
+    /** 每个上下文窗口 token 对应的模型输入字符数，中文场景按两字符一个 token 估算。 */
+    private static final double CHARS_PER_TOKEN = 2.0D;
+
     /** 渠道名缺失或为空白时报告的原因。 */
     private static final String CHANNEL_REQUIRED = "模型渠道名不能为空白";
 
@@ -130,6 +136,20 @@ public record ModelChannelConfig(String channel, String model, String reasoningE
      */
     public static ModelChannelConfig unknown(String channel) {
         return new ModelChannelConfig(channel, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * 按上下文窗口的 token 数换算模型输入的初始字符预算。
+     *
+     * @param contextWindowTokens 上下文窗口的 token 数
+     * @return 字符预算
+     * @throws IllegalArgumentException token 数不是正数
+     */
+    public static int charBudget(int contextWindowTokens) {
+        if (contextWindowTokens <= 0) {
+            throw new IllegalArgumentException("上下文窗口必须是正数，实际是 " + contextWindowTokens);
+        }
+        return (int) (contextWindowTokens * CHARS_PER_TOKEN);
     }
 
     /**
