@@ -102,6 +102,9 @@ public final class ModelInputAssembler {
     /** 截断标记的后半段。 */
     private static final String TRUNCATED_TAIL = " 字符，保留头尾】\n";
 
+    /** 输入投影策略的版本：投影规则变化时递增，配置快照哈希据此区分行为变化。 */
+    public static final String PROJECTION_STRATEGY_VERSION = "1";
+
     /** 一期默认的模型输入字符预算，后续由模型渠道的上下文窗口校准。 */
     public static final int DEFAULT_INPUT_CHAR_BUDGET = 32_000;
 

@@ -13,6 +13,7 @@ import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
 import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.testing.FakeTools;
@@ -20,10 +21,15 @@ import io.github.ggbnffj.holdfast.testing.SimpleJsonCodec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.reflect.RecordComponent;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,6 +59,10 @@ class ConfigSnapshotTest {
     private static final int MAX_TOOL_CALLS = 40;
     private static final String HEX = "0123456789abcdef";
     private static final int HEX_LENGTH = 64;
+
+    /** 凭据、授权头与端点地址一类的字段名；配置快照的词汇里不允许出现。 */
+    private static final Pattern SENSITIVE_COMPONENT =
+            Pattern.compile("(?i).*(api.?key|password|secret|authorization|credential|base.?url|endpoint).*");
 
     private final VirtualClock clock = new VirtualClock();
     private final ManualExecutor executor = new ManualExecutor();
@@ -115,6 +125,100 @@ class ConfigSnapshotTest {
         assertThat(secondKernel.definition(ConfigSnapshots.hash(second))).isEqualTo(second);
     }
 
+    @Test
+    void shouldStoreChannelEffectiveConfigInNewFormatSnapshotWithoutSecrets() {
+        ModelChannelConfig config = new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40_000, 80_000,
+                "1");
+        AgentDefinition definition = definition(PROMPT);
+        kernel(definition, config);
+
+        ConfigSnapshotHash hash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, config));
+        ConfigSnapshot snapshot = store.configSnapshot(hash).orElseThrow();
+        String json = new SimpleJsonCodec().encode(snapshot);
+
+        assertThat(snapshot.formatVersion()).isEqualTo(ConfigSnapshot.CURRENT_FORMAT_VERSION);
+        assertThat(snapshot.channelConfigs()).containsOnlyKeys(CHANNEL);
+        assertThat(snapshot.channelConfigs().get(CHANNEL)).isEqualTo(config);
+        assertThat(snapshot.hash()).isEqualTo(hash);
+        assertThat(ConfigSnapshots.definition(snapshot)).isEqualTo(definition);
+        Map<String, Object> encoded = new SimpleJsonCodec().decode(json, Map.class);
+        assertThat(encoded).containsOnlyKeys("hash", "agentKey", "systemPrompt", "modelChannel", "tools", "mode",
+                "maxTurns", "maxToolCalls", "maxTokens", "maxWallClock", "defaultBusyPolicy", "noProgressTurns",
+                "parallelism", "toolSchemaHashes", "skillHashes", "chainedPlan", "dagPlan", "formatVersion",
+                "channelConfigs");
+        assertThat(encoded.get("formatVersion")).isEqualTo(2L);
+        Map<String, Object> channelConfigs = castMap(encoded.get("channelConfigs"));
+        assertThat(channelConfigs).containsOnlyKeys(CHANNEL);
+        assertThat(channelConfigs.get(CHANNEL)).isEqualTo(Map.of(
+                "channel", CHANNEL, "model", "model-a", "reasoningEffort", "high", "temperature", 0.3,
+                "maxOutputTokens", 1000L, "contextWindowTokens", 40_000L, "inputCharBudget", 80_000L,
+                "projectionStrategyVersion", "1"));
+    }
+
+    /**
+     * 把解码出来的对象当作映射。
+     *
+     * @param value 解码出来的对象
+     * @return 映射
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castMap(Object value) {
+        return (Map<String, Object>) value;
+    }
+
+    @Test
+    void shouldKeepCredentialsAndEndpointsOutOfTheSnapshotVocabulary() {
+        assertThat(recordComponents(ConfigSnapshot.class)).containsExactly("hash", "agentKey", "systemPrompt",
+                "modelChannel", "tools", "mode", "maxTurns", "maxToolCalls", "maxTokens", "maxWallClock",
+                "defaultBusyPolicy", "noProgressTurns", "parallelism", "toolSchemaHashes", "skillHashes",
+                "chainedPlan", "dagPlan", "formatVersion", "channelConfigs");
+        assertThat(recordComponents(ModelChannelConfig.class)).containsExactly("channel", "model", "reasoningEffort",
+                "temperature", "maxOutputTokens", "contextWindowTokens", "inputCharBudget",
+                "projectionStrategyVersion");
+        assertThat(recordComponents(ConfigSnapshot.class)).noneMatch(ConfigSnapshotTest::looksSensitive);
+        assertThat(recordComponents(ModelChannelConfig.class)).noneMatch(ConfigSnapshotTest::looksSensitive);
+    }
+
+    @Test
+    void shouldKeepTheSameHashWhenChannelConfigIsUnchanged() {
+        ModelChannelConfig config = new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40_000, 80_000,
+                "1");
+        AgentDefinition definition = definition(PROMPT);
+        kernel(definition, config);
+        ConfigSnapshotHash first = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, config));
+
+        Kernel restarted = kernel(definition, new ModelChannelConfig(CHANNEL, "model-a", " HIGH ", 0.30, 1000, 40000,
+                80000, " 1 "));
+        ConfigSnapshotHash second = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, config));
+
+        assertThat(second).isEqualTo(first);
+        assertThat(restarted.definition(first)).isEqualTo(definition);
+        assertThat(store.configSnapshot(first).orElseThrow().channelConfigs().get(CHANNEL)).isEqualTo(config);
+    }
+
+    @Test
+    void shouldGiveDifferentHashesWhenChannelConfigChangesAndKeepBothSnapshots() {
+        ModelChannelConfig firstConfig = new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40_000, 80_000,
+                "1");
+        ModelChannelConfig secondConfig = new ModelChannelConfig(CHANNEL, "model-b", null, 0.0, 500, 8_000, 16_000,
+                "1");
+        AgentDefinition definition = definition(PROMPT);
+        kernel(definition, firstConfig);
+        ConfigSnapshotHash firstHash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, firstConfig));
+
+        Kernel secondKernel = kernel(definition, secondConfig);
+        ConfigSnapshotHash secondHash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, secondConfig));
+
+        assertThat(secondHash).isNotEqualTo(firstHash);
+        assertThat(store.configSnapshot(firstHash)).isPresent();
+        assertThat(store.configSnapshot(secondHash)).isPresent();
+        assertThat(secondKernel.definition(firstHash)).isEqualTo(definition);
+        assertThat(secondKernel.definition(secondHash)).isEqualTo(definition);
+        assertThat(store.configSnapshot(firstHash).orElseThrow().channelConfigs().get(CHANNEL)).isEqualTo(firstConfig);
+        assertThat(store.configSnapshot(secondHash).orElseThrow().channelConfigs().get(CHANNEL))
+                .isEqualTo(secondConfig);
+    }
+
     /**
      * 造一个内核；智能体、渠道、工具与执行器由用例字段提供。
      *
@@ -122,7 +226,18 @@ class ConfigSnapshotTest {
      * @return 内核
      */
     private Kernel kernel(AgentDefinition definition) {
-        return Kernel.builder()
+        return kernel(definition, null);
+    }
+
+    /**
+     * 造一个带渠道有效配置的内核。
+     *
+     * @param definition 智能体定义
+     * @param config     渠道有效配置，为空时不登记描述符
+     * @return 内核
+     */
+    private Kernel kernel(AgentDefinition definition, ModelChannelConfig config) {
+        Kernel.Builder builder = Kernel.builder()
                 .executionStore(store)
                 .clock(clock)
                 .executor(executor)
@@ -130,8 +245,11 @@ class ConfigSnapshotTest {
                 .jsonCodec(new SimpleJsonCodec())
                 .tools(tools)
                 .model(CHANNEL, model)
-                .agent(definition)
-                .build();
+                .agent(definition);
+        if (config != null) {
+            builder.channelConfig(config);
+        }
+        return builder.build();
     }
 
     /**
@@ -148,6 +266,26 @@ class ConfigSnapshotTest {
                 .tools("echo")
                 .budget(new Budget(MAX_TURNS, MAX_TOOL_CALLS, TOKEN_BUDGET, WALL_CLOCK))
                 .build();
+    }
+
+    /**
+     * 一个记录类型的组件名，按声明顺序。
+     *
+     * @param type 记录类型
+     * @return 组件名列表
+     */
+    private static List<String> recordComponents(Class<? extends Record> type) {
+        return Arrays.stream(type.getRecordComponents()).map(RecordComponent::getName).toList();
+    }
+
+    /**
+     * 组件名看起来像凭据、授权头或端点地址：这些内容不允许出现在配置快照的词汇里。
+     *
+     * @param component 组件名
+     * @return 像敏感字段时为 true
+     */
+    private static boolean looksSensitive(String component) {
+        return SENSITIVE_COMPONENT.matcher(component).matches();
     }
 
     /**

@@ -58,6 +58,8 @@ import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
+import io.github.ggbnffj.holdfast.port.ModelChannelFactory;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
@@ -482,6 +484,12 @@ public final class Kernel implements AgentClient {
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
 
+    /** 模型渠道到当前有效配置描述符的映射，用于生成新配置快照与比对是否可复用当前端口。 */
+    private final Map<String, ModelChannelConfig> channelConfigs;
+
+    /** 按钉住的渠道配置还原模型端口的工厂，没有登记时为空。 */
+    private final ModelChannelFactory modelChannelFactory;
+
     /** 模型渠道到上下文窗口的映射，按 token 计；没有配置的渠道取默认值。 */
     private final Map<String, Integer> contextWindows;
 
@@ -551,6 +559,8 @@ public final class Kernel implements AgentClient {
      * @param approvalTimeout 审批等待的默认超时
      * @param replayRetention 回放材料保留期
      * @param channels 模型渠道到模型端口的映射
+     * @param channelConfigs 模型渠道到有效配置描述符的映射
+     * @param modelChannelFactory 按钉住的渠道配置还原模型端口的工厂，可以为空
      * @param contextWindows 模型渠道到上下文窗口的映射
      * @param agents   智能体键到定义的映射
      * @param predicates 宿主登记的命名规则谓词
@@ -574,6 +584,7 @@ public final class Kernel implements AgentClient {
             Executor toolBatchExecutor,
             JsonCodec jsonCodec, int maxConcurrentRuns, ApprovalService approvals, ApprovalPolicy approvalPolicy,
             Duration approvalTimeout, Duration replayRetention, Map<String, ModelPort> channels,
+            Map<String, ModelChannelConfig> channelConfigs, ModelChannelFactory modelChannelFactory,
             Map<String, Integer> contextWindows, Map<String, AgentDefinition> agents,
             Map<String, Predicate<DagPredicateInput>> predicates, RequestRouter requestRouter,
             Map<String, ConfigVersion> configVersions, SkillCatalog skillCatalog, SkillPolicy skillPolicy,
@@ -611,6 +622,8 @@ public final class Kernel implements AgentClient {
         this.approvalTimeout = approvalTimeout;
         this.replayRetention = new ReplayRetention(store, clock, replayRetention);
         this.channels = channels;
+        this.channelConfigs = channelConfigs;
+        this.modelChannelFactory = modelChannelFactory;
         this.contextWindows = contextWindows;
         this.agents = agents;
         this.predicates = predicates;
@@ -628,8 +641,7 @@ public final class Kernel implements AgentClient {
         this.skillHash = skillHashes.isEmpty() ? null : ConfigSnapshots.hashSkills(skillHashes).value();
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
         for (AgentDefinition definition : agents.values()) {
-            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()),
-                    this.skillHashes);
+            ConfigSnapshot snapshot = snapshotFor(definition);
             computed.put(definition.key(), snapshot.hash());
             storeSnapshot(snapshot);
             snapshots.put(snapshot.hash(), definition);
@@ -637,8 +649,7 @@ public final class Kernel implements AgentClient {
         Map<String, ConfigSnapshotHash> versions = new HashMap<>(configVersions.size());
         for (Map.Entry<String, ConfigVersion> entry : configVersions.entrySet()) {
             AgentDefinition versionDefinition = entry.getValue().definition();
-            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(versionDefinition,
-                    tools.specs(versionDefinition.tools()), this.skillHashes);
+            ConfigSnapshot snapshot = snapshotFor(versionDefinition);
             versions.put(entry.getKey(), snapshot.hash());
             storeSnapshot(snapshot);
             snapshots.put(snapshot.hash(), versionDefinition);
@@ -1769,7 +1780,7 @@ public final class Kernel implements AgentClient {
         if (known == null) {
             return null;
         }
-        return ConfigSnapshots.snapshot(known, tools.specs(known.tools()), skillHashes);
+        return snapshotFor(known);
     }
 
     /**
@@ -1810,6 +1821,55 @@ public final class Kernel implements AgentClient {
     int contextWindow(String channel) {
         Integer tokens = contextWindows.get(channel);
         return tokens == null ? DEFAULT_CONTEXT_WINDOW_TOKENS : tokens;
+    }
+
+    /**
+     * 一个渠道在当前实例上的有效配置描述符；渠道没有登记时为空。
+     *
+     * @param channel 渠道名
+     * @return 渠道配置，没有登记时为空
+     */
+    ModelChannelConfig currentChannelConfig(String channel) {
+        return channelConfigs.get(channel);
+    }
+
+    /**
+     * 按钉住的渠道配置还原模型端口的工厂，没有登记时为空。
+     *
+     * @return 渠道工厂
+     */
+    ModelChannelFactory channelFactory() {
+        return modelChannelFactory;
+    }
+
+    /**
+     * 为一个运行构造按快照还原模型与输入预算的解析器。
+     *
+     * @param hash 运行钉住的配置快照哈希
+     * @return 钉住的渠道解析器
+     * @throws IllegalStateException 配置快照取不回
+     */
+    PinnedChannels pinnedChannels(ConfigSnapshotHash hash) {
+        ConfigSnapshot snapshot = configSnapshot(hash);
+        if (snapshot == null) {
+            throw new IllegalStateException(SNAPSHOT_ABSENT + hash.value());
+        }
+        return new PinnedChannels(this, snapshot);
+    }
+
+    /**
+     * 按定义引用的渠道生成一份当前格式的配置快照：每个引用渠道取当前有效配置，没有登记时标为未知。
+     *
+     * @param definition 智能体定义
+     * @return 配置快照
+     */
+    private ConfigSnapshot snapshotFor(AgentDefinition definition) {
+        Map<String, ModelChannelConfig> configs = new LinkedHashMap<>();
+        for (String channel : ConfigSnapshots.referencedChannels(definition)) {
+            ModelChannelConfig config = channelConfigs.get(channel);
+            configs.put(channel, config == null ? ModelChannelConfig.unknown(channel) : config);
+        }
+        return ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()), skillHashes, configs);
     }
 
     /**
@@ -1902,7 +1962,7 @@ public final class Kernel implements AgentClient {
                         definition.tools(), definition.mode(), definition.budget(), definition.defaultBusyPolicy(),
                         definition.noProgressTurns(), null, (DagDefinition) plan, definition.parallelism());
         requireImplementedMode(planned);
-        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(planned, tools.specs(planned.tools()), skillHashes);
+        ConfigSnapshot snapshot = snapshotFor(planned);
         storeSnapshot(snapshot);
         snapshots.put(snapshot.hash(), planned);
         return snapshot.hash();
@@ -2201,7 +2261,7 @@ public final class Kernel implements AgentClient {
      * @return 配置快照
      */
     ConfigSnapshot snapshot(AgentDefinition definition) {
-        return ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()), skillHashes);
+        return snapshotFor(definition);
     }
 
     /**
@@ -2256,6 +2316,12 @@ public final class Kernel implements AgentClient {
 
         /** 模型渠道到模型端口的映射，按登记顺序。 */
         private final Map<String, ModelPort> channels = new LinkedHashMap<>(INITIAL_CAPACITY);
+
+        /** 模型渠道到有效配置描述符的映射，按登记顺序。 */
+        private final Map<String, ModelChannelConfig> channelConfigs = new LinkedHashMap<>(INITIAL_CAPACITY);
+
+        /** 按钉住的渠道配置还原模型端口的工厂，可以为空。 */
+        private ModelChannelFactory modelChannelFactory;
 
         /** 模型渠道到上下文窗口的映射，按登记顺序。 */
         private final Map<String, Integer> contextWindows = new LinkedHashMap<>(INITIAL_CAPACITY);
@@ -2526,6 +2592,32 @@ public final class Kernel implements AgentClient {
                 throw new IllegalArgumentException(CONTEXT_WINDOW_INVALID);
             }
             contextWindows.put(channel, tokens);
+            return this;
+        }
+
+        /**
+         * 登记一个模型渠道的有效配置描述符，进入新配置快照的规范化哈希；不含凭据与端点。
+         *
+         * @param config 渠道有效配置
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 渠道重复登记或渠道名与已登记的不一致
+         */
+        public Builder channelConfig(ModelChannelConfig config) {
+            Objects.requireNonNull(config, "渠道配置不能为空");
+            if (channelConfigs.putIfAbsent(config.channel(), config) != null) {
+                throw new IllegalArgumentException("模型渠道配置重复登记：" + config.channel());
+            }
+            return this;
+        }
+
+        /**
+         * 登记按钉住的渠道配置还原模型端口的工厂；跨实例接管时内核按快照里的配置向它要模型端口。
+         *
+         * @param factory 渠道工厂
+         * @return 自身，便于链式调用
+         */
+        public Builder modelChannelFactory(ModelChannelFactory factory) {
+            this.modelChannelFactory = Objects.requireNonNull(factory, "模型渠道工厂不能为空");
             return this;
         }
 
@@ -3046,6 +3138,25 @@ public final class Kernel implements AgentClient {
                     throw new IllegalStateException(CHANNEL_WINDOW_UNKNOWN + channel);
                 }
             }
+            for (String channel : channelConfigs.keySet()) {
+                if (!channels.containsKey(channel)) {
+                    throw new IllegalStateException("渠道配置引用了没有注册的模型渠道：" + channel);
+                }
+            }
+            Map<String, ModelChannelConfig> effectiveChannelConfigs = new LinkedHashMap<>();
+            for (String channel : channels.keySet()) {
+                ModelChannelConfig configured = channelConfigs.get(channel);
+                if (configured != null) {
+                    effectiveChannelConfigs.put(channel, configured);
+                } else {
+                    Integer window = contextWindows.get(channel);
+                    effectiveChannelConfigs.put(channel, window == null
+                            ? ModelChannelConfig.unknown(channel)
+                            : new ModelChannelConfig(channel, null, null, null, null, window,
+                                    ModelInputAssembler.charBudget(window),
+                                    ModelInputAssembler.PROJECTION_STRATEGY_VERSION));
+                }
+            }
             SkillCatalog scanned = SkillCatalog.scan(skillSources);
             SkillPolicy effectivePolicy = skillPolicy == null
                     ? (scanned.isEmpty() ? SkillPolicy.none()
@@ -3089,7 +3200,8 @@ public final class Kernel implements AgentClient {
                     sessionQueueLimit, scanInterval, recoveryEnabled, restartLimit, tools, toolParallelism,
                     dagParallelism, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
                     effectiveApprovalPolicy,
-                    approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(contextWindows),
+                    approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(effectiveChannelConfigs),
+                    modelChannelFactory, Map.copyOf(contextWindows),
                     Map.copyOf(agents), Map.copyOf(predicates), requestRouter, Map.copyOf(configVersions), scanned,
                     effectivePolicy, effectiveSkillHashes, quotaPolicy, quotaStore, blobStore, eventBroadcast,
                     replayReportStore, traceSource);

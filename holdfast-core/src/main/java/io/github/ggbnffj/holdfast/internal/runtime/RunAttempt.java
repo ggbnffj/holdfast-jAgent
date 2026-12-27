@@ -39,6 +39,7 @@ import io.github.ggbnffj.holdfast.port.ApprovalRecord;
 import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
+import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
@@ -48,6 +49,7 @@ import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelMessage;
+import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
@@ -219,6 +221,9 @@ final class RunAttempt {
     /** 恢复失败时记录的说明。 */
     private static final String RECOVERY_FAILED_LOG = "恢复失败，运行以恢复失败结束：{}";
 
+    /** 解析钉住的配置时出现没有归类的异常，运行同样以恢复失败结束。 */
+    private static final String PINNED_UNRESOLVED = "钉住的配置无法解析，运行以恢复失败结束，不发起外部模型调用";
+
     /** 上下文窗口里为下一回合预留空间的比例分母。 */
     private static final int RESERVE_DIVISOR = 4;
 
@@ -365,6 +370,9 @@ final class RunAttempt {
 
     /** 存储错误后是否保留执行权租约，交给租约过期后的接管路径。 */
     private boolean leaseKept;
+
+    /** 按运行钉住的配置快照还原模型与输入预算的解析器。 */
+    private PinnedChannels pinned;
 
     /**
      * 用内核、运行记录与信号构造。
@@ -1103,7 +1111,8 @@ final class RunAttempt {
         try {
             // 优先用本实例登记的完整定义，链式定义不会丢；本实例没有时才从持久化快照重建。
             definition = kernel.definition(current.configHash());
-            kernel.model(definition.modelChannel());
+            pinned = kernel.pinnedChannels(current.configHash());
+            pinned.requireRestorable(definition);
             currentSnapshot = kernel.snapshot(definition);
         } catch (RuntimeException exception) {
             failRecovery(recovering, state, holder, String.valueOf(exception.getMessage()));
@@ -1217,8 +1226,8 @@ final class RunAttempt {
             return;
         }
 
-        int contextWindow = kernel.contextWindow(definition.modelChannel());
-        ModelInputAssembler assembler = kernel.newAssembler(definition);
+        int contextWindow = pinned.contextWindow(definition.modelChannel());
+        ModelInputAssembler assembler = pinned.assembler(definition);
         RunBudget budget = RunBudget.restore(running.record(), definition, state.entries());
         loop(running, state, holder, definition, assembler, budget, turnNo, replay.rejectedWrite());
     }
@@ -1771,9 +1780,13 @@ final class RunAttempt {
         Run run = Run.acquire(queued);
         SessionState state = SessionState.load(sessionId, stored);
         AgentDefinition definition = kernel.definition(queued.configHash());
-        ModelInputAssembler assembler = kernel.newAssembler(definition);
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()), kernel.commitObserver());
+        if (!requirePinned(queued.configHash(), definition)) {
+            settle(run, state, holder, FinishCause.RECOVERY_FAILED, "");
+            return;
+        }
+        ModelInputAssembler assembler = pinned.assembler(definition);
         RunBudget budget = RunBudget.restore(queued, definition, state.entries());
         RunId originalRunId = queued.resumeFromRunId();
         List<ReconciliationRecord> decisions = kernel.store().reconciliations(originalRunId);
@@ -1968,6 +1981,28 @@ final class RunAttempt {
     }
 
     /**
+     * 按运行钉住的配置快照解析模型渠道，并预检定义引用的全部渠道都能还原；还原不了时记一条带固定原因的告警。
+     * 调用方以恢复失败结束运行：不发起任何外部模型调用，也不改用当前实例的默认值。
+     *
+     * @param hash       运行钉住的配置快照哈希
+     * @param definition 运行钉住的智能体定义
+     * @return 可以继续执行时为 true；钉住的配置无法还原时为 false
+     */
+    private boolean requirePinned(ConfigSnapshotHash hash, AgentDefinition definition) {
+        try {
+            pinned = kernel.pinnedChannels(hash);
+            pinned.requireRestorable(definition);
+            return true;
+        } catch (PinnedConfigException exception) {
+            LOGGER.warn(RECOVERY_FAILED_LOG, exception.getMessage());
+            return false;
+        } catch (RuntimeException exception) {
+            LOGGER.error(PINNED_UNRESOLVED, exception);
+            return false;
+        }
+    }
+
+    /**
      * 以持有者的身份走完一问一答。
      *
      * @param queued 获权后复核到的排队中的运行记录
@@ -1980,6 +2015,10 @@ final class RunAttempt {
         AgentDefinition definition = kernel.definition(queued.configHash());
         Holder holder = new Holder(kernel.store(), sessionId, runId, token, kernel.lease(),
                 reason -> cancellation.cancel(reason, kernel.clock().now()), kernel.commitObserver());
+        if (!requirePinned(queued.configHash(), definition)) {
+            settle(run, state, holder, FinishCause.RECOVERY_FAILED, "");
+            return;
+        }
 
         List<ExecutionStore.Write> opening = new ArrayList<>(OPENING_CAPACITY);
         if (!state.sessionCreated()) {
@@ -2030,8 +2069,8 @@ final class RunAttempt {
             runDag(run, state, holder, definition, dagPlan, DagCursor.initial(dagPlan));
             return;
         }
-        int contextWindow = kernel.contextWindow(definition.modelChannel());
-        ModelInputAssembler assembler = kernel.newAssembler(definition);
+        int contextWindow = pinned.contextWindow(definition.modelChannel());
+        ModelInputAssembler assembler = pinned.assembler(definition);
         RunBudget budget = RunBudget.restore(queued, definition, state.entries());
         loop(run, state, holder, definition, assembler, budget, FIRST_TURN, false);
     }
@@ -2327,8 +2366,14 @@ final class RunAttempt {
             return new DagPrepared(() -> runDagToolNode(node, plan, token), null);
         }
         if (node.type() == DagDefinition.NodeType.MODEL) {
+            ModelPort port;
+            try {
+                port = pinned.model(node.reference());
+            } catch (RuntimeException exception) {
+                return new DagPrepared(null, DAG_MODEL_FAILED + exception.getMessage());
+            }
             ModelRequest request = dagModelRequest(definition, inputs, goal);
-            return new DagPrepared(() -> runDagModelNode(node, request, token), null);
+            return new DagPrepared(() -> runDagModelNode(node, port, request, token), null);
         }
         Predicate<DagPredicateInput> predicate = kernel.predicate(node.reference());
         if (predicate == null) {
@@ -2445,12 +2490,12 @@ final class RunAttempt {
      * @param token   节点取消令牌
      * @return 节点结果
      */
-    private DagNodeResult runDagModelNode(ExecutionPlan.NodePlan node, ModelRequest request,
+    private DagNodeResult runDagModelNode(ExecutionPlan.NodePlan node, ModelPort port, ModelRequest request,
             DagNodeCancellation token) {
         long started = kernel.clock().nanoTime();
         DagNodeObserver observer = new DagNodeObserver(token, dagModelLimits(node), kernel.clock(),
                 monitor(node.reference()));
-        TurnResult result = BlockingModelCall.call(kernel.model(node.reference()), request, observer);
+        TurnResult result = BlockingModelCall.call(port, request, observer);
         long durationMillis = elapsedMillis(started);
         if (result instanceof TurnResult.Replied replied) {
             return DagNodeResult.succeeded(node.id(), replied.text(), replied.usage(), durationMillis);
@@ -3060,8 +3105,8 @@ final class RunAttempt {
             ChainedPlan plan, ChainedCursor cursor, int turnNo, boolean rejectedWrite, boolean[] invalidStayUsed) {
         ExecutionPlan.StagePlan stage = plan.stage(cursor.currentIndex());
         AgentDefinition stageDefinition = stageDefinition(definition, stage);
-        int contextWindow = kernel.contextWindow(stage.modelChannel());
-        ModelInputAssembler assembler = kernel.newAssembler(stageDefinition);
+        int contextWindow = pinned.contextWindow(stage.modelChannel());
+        ModelInputAssembler assembler = pinned.assembler(stageDefinition);
         int triggerTokens = contextWindow - Math.max(MIN_BUDGET_TOKENS, contextWindow / RESERVE_DIVISOR);
         int retentionTokens = Math.max(MIN_BUDGET_TOKENS, triggerTokens / RETENTION_DIVISOR);
         RunBudget budget = RunBudget.restore(run.record(), stageDefinition, state.entries());
@@ -3087,7 +3132,7 @@ final class RunAttempt {
             RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation,
                     monitor(stage.modelChannel()), attempt);
             TurnResult turn = kernel.strategy(OrchestrationMode.REACT)
-                    .run(stageDefinition, sessionId, state.entries(), kernel.model(stage.modelChannel()), observer,
+                    .run(stageDefinition, sessionId, state.entries(), pinned.model(stage.modelChannel()), observer,
                             kernel.toolSpecs(stageDefinition), assembler);
             progress.stop();
             if (rightLost()) {
@@ -3279,7 +3324,7 @@ final class RunAttempt {
         AgentDefinition gateDefinition = new AgentDefinition(definition.key(), gatePrompt(stage),
                 stage.modelChannel(), Set.of(), OrchestrationMode.REACT, definition.budget(),
                 definition.defaultBusyPolicy(), definition.noProgressTurns());
-        ModelInputAssembler assembler = kernel.newAssembler(gateDefinition);
+        ModelInputAssembler assembler = pinned.assembler(gateDefinition);
         ModelRequest assembled = assembler.assemble(gateDefinition, sessionId, state.entries(), List.of(), null);
         ModelRequest request = assembled;
         if (error != null) {
@@ -3290,7 +3335,7 @@ final class RunAttempt {
         RunAttemptRecorder.Attempt attempt = attempts.begin(stage.modelChannel(),
                 run.record().configHash().value(), kernel.skillHash());
         QuietObserver observer = new QuietObserver(cancellation, monitor(stage.modelChannel()), attempt);
-        TurnResult result = BlockingModelCall.call(kernel.model(stage.modelChannel()), request, observer);
+        TurnResult result = BlockingModelCall.call(pinned.model(stage.modelChannel()), request, observer);
         attempts.flush();
         if (result instanceof TurnResult.Replied replied) {
             Run counted = run.recordUsage(replied.usage());
@@ -3410,7 +3455,7 @@ final class RunAttempt {
      */
     private void loop(Run run, SessionState state, Holder holder, AgentDefinition definition,
             ModelInputAssembler assembler, RunBudget budget, int turnNo, boolean rejectedWrite) {
-        int contextWindow = kernel.contextWindow(definition.modelChannel());
+        int contextWindow = pinned.contextWindow(definition.modelChannel());
         int triggerTokens = contextWindow - Math.max(MIN_BUDGET_TOKENS, contextWindow / RESERVE_DIVISOR);
         int retentionTokens = Math.max(MIN_BUDGET_TOKENS, triggerTokens / RETENTION_DIVISOR);
         boolean overflowRetried = false;
@@ -3434,7 +3479,7 @@ final class RunAttempt {
             RunStreamObserver observer = new RunStreamObserver(signals, sessionId, runId, progress, cancellation,
                     monitor(definition), attempt);
             TurnResult turn = kernel.strategy(definition.mode())
-                    .run(definition, sessionId, state.entries(), kernel.model(definition.modelChannel()), observer,
+                    .run(definition, sessionId, state.entries(), pinned.model(definition.modelChannel()), observer,
                             kernel.toolSpecs(definition), assembler);
             progress.stop();
             if (rightLost()) {
@@ -3647,7 +3692,7 @@ final class RunAttempt {
      */
     private CompactResult compact(Run run, SessionState state, Holder holder, AgentDefinition definition,
             ModelInputAssembler assembler, int retentionTokens) {
-        ContextCompactor.Outcome outcome = ContextCompactor.compact(kernel.model(definition.modelChannel()),
+        ContextCompactor.Outcome outcome = ContextCompactor.compact(pinned.model(definition.modelChannel()),
                 assembler, definition, sessionId, state.entries(), kernel.toolSpecs(definition), retentionTokens,
                 () -> new QuietObserver(cancellation, monitor(definition), attempts.begin(definition.modelChannel(),
                         run.record().configHash().value(), kernel.skillHash())));

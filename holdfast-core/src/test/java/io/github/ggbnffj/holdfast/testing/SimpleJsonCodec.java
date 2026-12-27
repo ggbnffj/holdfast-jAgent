@@ -8,6 +8,7 @@ import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -351,7 +352,33 @@ public final class SimpleJsonCodec implements JsonCodec {
         fields.add("\"skillHashes\":" + encodeStringMap(snapshot.skillHashes()));
         fields.add(field("chainedPlan", snapshot.chainedPlan()));
         fields.add(field("dagPlan", snapshot.dagPlan()));
+        fields.add("\"formatVersion\":" + snapshot.formatVersion());
+        fields.add("\"channelConfigs\":" + encodeChannelConfigs(snapshot.channelConfigs()));
         return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码渠道名到有效配置描述符的映射。
+     *
+     * @param configs 渠道配置映射
+     * @return JSON 对象文本
+     */
+    private static String encodeChannelConfigs(Map<String, ModelChannelConfig> configs) {
+        List<String> items = new ArrayList<>(configs.size());
+        for (Map.Entry<String, ModelChannelConfig> entry : configs.entrySet()) {
+            ModelChannelConfig config = entry.getValue();
+            List<String> fields = new ArrayList<>(OBJECT_CAPACITY);
+            fields.add(field("channel", config.channel()));
+            fields.add(optionalField("model", config.model()));
+            fields.add(optionalField("reasoningEffort", config.reasoningEffort()));
+            fields.add(optionalField("temperature", config.temperature()));
+            fields.add(optionalField("maxOutputTokens", config.maxOutputTokens()));
+            fields.add(optionalField("contextWindowTokens", config.contextWindowTokens()));
+            fields.add(optionalField("inputCharBudget", config.inputCharBudget()));
+            fields.add(optionalField("projectionStrategyVersion", config.projectionStrategyVersion()));
+            items.add(quote(entry.getKey()) + ":{" + String.join(",", fields) + "}");
+        }
+        return "{" + String.join(",", items) + "}";
     }
 
     /**
@@ -524,7 +551,7 @@ public final class SimpleJsonCodec implements JsonCodec {
      * @param key    字段名
      * @return 字段值
      */
-    private static String text(Map<String, Object> object, String key) {
+    private static String text(Map<?, ?> object, String key) {
         Object value = object.get(key);
         if (value instanceof String string) {
             return string;
@@ -550,7 +577,7 @@ public final class SimpleJsonCodec implements JsonCodec {
      * @param key    字段名
      * @return 字段值，缺失或为 null 时为空
      */
-    private static String optionalText(Map<String, Object> object, String key) {
+    private static String optionalText(Map<?, ?> object, String key) {
         Object value = object.get(key);
         return value instanceof String string ? string : null;
     }
@@ -725,13 +752,73 @@ public final class SimpleJsonCodec implements JsonCodec {
             }
             hashes.put(name, hash);
         }
+        int formatVersion = object.containsKey("formatVersion")
+                ? number(object, "formatVersion")
+                : ConfigSnapshot.LEGACY_FORMAT_VERSION;
         return new ConfigSnapshot(new ConfigSnapshotHash(text(object, "hash")), text(object, "agentKey"),
                 text(object, "systemPrompt"), text(object, "modelChannel"), tools, text(object, "mode"),
                 number(object, "maxTurns"), number(object, "maxToolCalls"), longNumber(object, "maxTokens"),
                 Duration.parse(text(object, "maxWallClock")), text(object, "defaultBusyPolicy"),
                 number(object, "noProgressTurns"), parallelism(object), hashes,
                 optionalStringMap(object.get("skillHashes")), optionalText(object, "chainedPlan"),
-                optionalText(object, "dagPlan"));
+                optionalText(object, "dagPlan"), formatVersion, channelConfigs(object.get("channelConfigs")));
+    }
+
+    /**
+     * 解析渠道配置映射；旧快照没有这个字段时为空映射。
+     *
+     * @param value 字段值
+     * @return 渠道名到有效配置的映射
+     */
+    private static Map<String, ModelChannelConfig> channelConfigs(Object value) {
+        if (value == null) {
+            return Map.of();
+        }
+        if (!(value instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(INVALID + "channelConfigs 必须是对象");
+        }
+        Map<String, ModelChannelConfig> configs = new LinkedHashMap<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (!(entry.getKey() instanceof String channel) || !(entry.getValue() instanceof Map<?, ?> fields)) {
+                throw new IllegalArgumentException(INVALID + "channelConfigs 的键与值必须是对象");
+            }
+            configs.put(channel, new ModelChannelConfig(text(fields, "channel"),
+                    optionalText(fields, "model"), optionalText(fields, "reasoningEffort"),
+                    optionalDouble(fields, "temperature"), optionalInt(fields, "maxOutputTokens"),
+                    optionalInt(fields, "contextWindowTokens"), optionalInt(fields, "inputCharBudget"),
+                    optionalText(fields, "projectionStrategyVersion")));
+        }
+        return configs;
+    }
+
+    /**
+     * 从对象里取可能为空的浮点字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 浮点值，缺失或为 null 时为空
+     */
+    private static Double optionalDouble(Map<?, ?> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        return null;
+    }
+
+    /**
+     * 从对象里取可能为空的整数字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 整数值，缺失或为 null 时为空
+     */
+    private static Integer optionalInt(Map<?, ?> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Number number) {
+            return Math.toIntExact(number.longValue());
+        }
+        return null;
     }
 
     /**

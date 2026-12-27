@@ -98,6 +98,8 @@ class io.github.ggbnffj.holdfast.port.HolderToken
 class io.github.ggbnffj.holdfast.port.IdempotencyKey
 class io.github.ggbnffj.holdfast.port.JsonCodec
 class io.github.ggbnffj.holdfast.port.KeyPoolCredentialProvider
+class io.github.ggbnffj.holdfast.port.ModelChannelConfig
+class io.github.ggbnffj.holdfast.port.ModelChannelFactory
 class io.github.ggbnffj.holdfast.port.ModelChunk
 class io.github.ggbnffj.holdfast.port.ModelErrorCategory
 class io.github.ggbnffj.holdfast.port.ModelException

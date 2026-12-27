@@ -11,6 +11,7 @@ import io.github.ggbnffj.holdfast.TelemetryEmitter;
 import io.github.ggbnffj.holdfast.ToolPermissionPolicy;
 import io.github.ggbnffj.holdfast.approval.ApprovalNotifier;
 import io.github.ggbnffj.holdfast.approval.ApprovalPolicy;
+import io.github.ggbnffj.holdfast.internal.context.ModelInputAssembler;
 import io.github.ggbnffj.holdfast.internal.runtime.Kernel;
 import io.github.ggbnffj.holdfast.internal.runtime.RunTelemetry;
 import io.github.ggbnffj.holdfast.internal.runtime.ThreadMode;
@@ -18,6 +19,7 @@ import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -95,6 +98,9 @@ public final class StarterAssembler {
 
     /** 默认回放材料保留期。 */
     private static final Duration DEFAULT_REPLAY_RETENTION = Duration.ofDays(30);
+
+    /** 渠道没有配置上下文窗口时的默认 token 数，与内核默认值一致。 */
+    private static final int DEFAULT_CONTEXT_WINDOW_TOKENS = 16_000;
 
     /** 超时结束运行的配置值。 */
     private static final String APPROVAL_FAIL_RUN = "fail_run";
@@ -373,19 +379,50 @@ public final class StarterAssembler {
         if (effective.replayReportStore() != null) {
             builder.replayReportStore(effective.replayReportStore());
         }
+        builder.modelChannelFactory(config -> pinnedModel(properties, config, codec, cancelGrace, emitter));
         for (Map.Entry<String, HoldfastProperties.ModelProperties> entry : properties.models().entrySet()) {
-            ModelPort port = AdapterFactory.openAiModel(entry.getKey(), entry.getValue(), codec, cancelGrace,
+            HoldfastProperties.ModelProperties modelProperties = entry.getValue();
+            ModelPort port = AdapterFactory.openAiModel(entry.getKey(), modelProperties, codec, cancelGrace,
                     emitter == null ? TelemetryEmitter.NONE : emitter);
             builder.model(entry.getKey(), port);
-            Integer window = entry.getValue().contextWindow();
+            Integer window = modelProperties.contextWindow();
+            int effectiveWindow = window != null && window > 0 ? window : DEFAULT_CONTEXT_WINDOW_TOKENS;
             if (window != null && window > 0) {
                 builder.contextWindow(entry.getKey(), window);
             }
+            builder.channelConfig(new ModelChannelConfig(entry.getKey(), modelProperties.model(),
+                    modelProperties.reasoningEffort(), modelProperties.temperature(),
+                    modelProperties.maxOutputTokens(), effectiveWindow, ModelInputAssembler.charBudget(effectiveWindow),
+                    ModelInputAssembler.PROJECTION_STRATEGY_VERSION));
         }
         for (Map.Entry<String, HoldfastProperties.AgentProperties> entry : properties.agents().entrySet()) {
             builder.agent(agent(entry.getKey(), entry.getValue(), properties, resources));
         }
         return builder.build();
+    }
+
+    /**
+     * 按钉住的渠道配置还原模型端口：渠道仍在当前配置里时用当前端点与凭据提供者，模型名与生成参数取钉住值。
+     *
+     * @param properties     当前配置
+     * @param config         钉住的渠道配置
+     * @param codec          JSON 编解码端口
+     * @param cancelGrace    取消宽限
+     * @param emitter        遥测发射器，可以为空
+     * @return 模型端口；渠道已不在配置里或无法按钉住值创建时为空
+     */
+    private static Optional<ModelPort> pinnedModel(HoldfastProperties properties, ModelChannelConfig config,
+            JsonCodec codec, Duration cancelGrace, TelemetryEmitter emitter) {
+        HoldfastProperties.ModelProperties current = properties.models().get(config.channel());
+        if (current == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(AdapterFactory.openAiModelPinned(config.channel(), current, config, codec, cancelGrace,
+                    emitter == null ? TelemetryEmitter.NONE : emitter));
+        } catch (RuntimeException exception) {
+            return Optional.empty();
+        }
     }
 
     /**
