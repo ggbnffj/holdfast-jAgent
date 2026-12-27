@@ -64,8 +64,14 @@ abstract class AbstractQuotaBindingSchemaTest {
     /** 本票的升级脚本。 */
     private static final String V10 = "V10__quota_binding.sql";
 
+    /** 待补绑扫描索引的升级脚本。 */
+    private static final String V11 = "V11__quota_binding_recovery.sql";
+
     /** 中断模拟里必须跳过的两张表：改租约表的语句与写版本表的语句。 */
     private static final List<String> SKIPPED_WHEN_INTERRUPTED = List.of("_quota_lease", "_schema_version");
+
+    /** 模拟 V11 在写版本记录之前中断时跳过的语句特征。 */
+    private static final List<String> SKIPPED_BEFORE_VERSION = List.of("_schema_version");
 
     /** 运行表。 */
     private static final String RUN_TABLE = PREFIX + "_run";
@@ -75,6 +81,9 @@ abstract class AbstractQuotaBindingSchemaTest {
 
     /** 运行行上临时预占凭据的唯一索引。 */
     private static final String RUN_RESERVATION_INDEX = PREFIX + "_run_quota_res_idx";
+
+    /** 运行行上按等待绑定态扫描的索引。 */
+    private static final String RUN_BIND_INDEX = PREFIX + "_run_quota_bind_idx";
 
     /** 配额租约表上的过期扫描索引。 */
     private static final String LEASE_EXPIRY_INDEX = PREFIX + "_quota_lease_expiry_idx";
@@ -141,7 +150,7 @@ abstract class AbstractQuotaBindingSchemaTest {
     void shouldCreateTheQuotaBindingColumnsAndIndexesOnAnEmptyDatabase() throws SQLException {
         assertThat(database.store(PREFIX, true).supportsQuotaBinding()).isTrue();
 
-        assertThat(database.schemaVersion(PREFIX)).isEqualTo(10);
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(11);
         assertQuotaBindingSchema();
     }
 
@@ -158,7 +167,7 @@ abstract class AbstractQuotaBindingSchemaTest {
         assertThat(count(LEASE_TABLE)).isZero();
         assertThat(count(RUN_TABLE)).isZero();
         assertThat(columns(LEASE_TABLE)).as("reset 只清数据，不动模式").contains("is_temporary", "expires_at");
-        assertThat(database.schemaVersion(PREFIX)).isEqualTo(10);
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(11);
     }
 
     @Test
@@ -172,7 +181,7 @@ abstract class AbstractQuotaBindingSchemaTest {
         assertThat(applyScript(V10)).as("第一遍重跑").isPositive();
         assertThat(applyScript(V10)).as("第二遍重跑").isPositive();
 
-        assertThat(database.schemaVersion(PREFIX)).isEqualTo(10);
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(11);
         assertThat(versionRows(10)).as("版本记录不重复").isEqualTo(1);
         assertThat(columns(RUN_TABLE)).isEqualTo(runColumns);
         assertThat(columns(LEASE_TABLE)).isEqualTo(leaseColumns);
@@ -202,10 +211,10 @@ abstract class AbstractQuotaBindingSchemaTest {
 
         assertThat(database.store(PREFIX, true)).isNotNull();
 
-        assertThat(database.schemaVersion(PREFIX)).isEqualTo(10);
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(11);
         assertQuotaBindingSchema();
         applyScript(V10);
-        assertThat(database.schemaVersion(PREFIX)).as("续迁后再重跑一遍也不报错").isEqualTo(10);
+        assertThat(database.schemaVersion(PREFIX)).as("续迁后再重跑一遍也不报错").isEqualTo(11);
 
         QuotaStore quota = new JdbcQuotaStore(database.dataSource(), PREFIX);
         assertThat(quota.supportsTemporaryExpiry()).isTrue();
@@ -214,6 +223,30 @@ abstract class AbstractQuotaBindingSchemaTest {
         assertThat(quota.releaseExpiredTemporary("legacy-2003", FAR_FUTURE)).isFalse();
         quota.settle("legacy-2003", "tenant-a", LEGACY_PERIOD, 30L);
         assertThat(count(LEASE_TABLE)).as("存量凭据仍按二期契约结算").isZero();
+    }
+
+    @Test
+    void shouldResumeTheRecoveryIndexUpgradeAfterAnInterruption() throws SQLException {
+        for (String script : SCRIPTS_BEFORE_V10) {
+            applyScript(script);
+        }
+        applyScript(V10);
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(10);
+        assertThat(indexColumns(RUN_TABLE)).doesNotContainKey(RUN_BIND_INDEX);
+
+        int applied = applyScriptSkipping(V11, SKIPPED_BEFORE_VERSION);
+
+        assertThat(applied).as("索引块已经执行").isPositive();
+        assertThat(database.schemaVersion(PREFIX)).as("中断后版本仍停在 10").isEqualTo(10);
+        assertThat(indexColumns(RUN_TABLE)).containsKey(RUN_BIND_INDEX);
+
+        assertThat(database.store(PREFIX, true)).isNotNull();
+
+        assertThat(database.schemaVersion(PREFIX)).isEqualTo(11);
+        assertQuotaBindingSchema();
+        assertThat(applyScript(V11)).isPositive();
+        assertThat(database.schemaVersion(PREFIX)).as("续迁后再重跑一遍也不报错").isEqualTo(11);
+        assertThat(versionRows(11)).as("版本记录不重复").isEqualTo(1);
     }
 
     @Test
@@ -285,6 +318,8 @@ abstract class AbstractQuotaBindingSchemaTest {
         assertThat(columns(RUN_TABLE)).contains("quota_reservation_id", "quota_bind_state");
         assertThat(columns(LEASE_TABLE)).contains("is_temporary", "expires_at");
         assertThat(indexColumns(RUN_TABLE)).containsEntry(RUN_RESERVATION_INDEX, List.of("quota_reservation_id"));
+        assertThat(indexColumns(RUN_TABLE)).containsEntry(RUN_BIND_INDEX,
+                List.of("quota_bind_state", "created_at", "id"));
         assertThat(uniqueIndexes(RUN_TABLE)).as("凭据在运行行上唯一").contains(RUN_RESERVATION_INDEX);
         assertThat(indexColumns(LEASE_TABLE)).containsEntry(LEASE_EXPIRY_INDEX, List.of("is_temporary", "expires_at"));
     }

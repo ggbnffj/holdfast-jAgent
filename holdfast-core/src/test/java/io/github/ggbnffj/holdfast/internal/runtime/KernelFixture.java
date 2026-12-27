@@ -5,6 +5,8 @@ import io.github.ggbnffj.holdfast.AgentDefinition;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.ModelPort;
+import io.github.ggbnffj.holdfast.port.QuotaPolicy;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
 
 import java.time.Duration;
 
@@ -72,6 +74,40 @@ public final class KernelFixture {
                 .model(definition.modelChannel(), model)
                 .agent(definition)
                 .build();
+    }
+
+    /**
+     * 构造一个启用配额、关闭心跳并按给定周期巡检的内核。
+     *
+     * @param store        执行存储
+     * @param quotaStore   配额存储
+     * @param quotaPolicy  配额策略
+     * @param model        模型端口
+     * @param definition   智能体定义
+     * @param leaseTtl     租约时长
+     * @param scanInterval 巡检周期，零表示不巡检
+     * @return 门面
+     */
+    public static AgentClient client(ExecutionStore store, QuotaStore quotaStore, QuotaPolicy quotaPolicy,
+            ModelPort model, AgentDefinition definition, Duration leaseTtl, Duration scanInterval) {
+        return Kernel.builder()
+                .executionStore(store)
+                .quota(quotaPolicy, quotaStore)
+                .scanInterval(scanInterval)
+                .leaseTtl(leaseTtl)
+                .leaseRenewInterval(Duration.ZERO)
+                .model(definition.modelChannel(), model)
+                .agent(definition)
+                .build();
+    }
+
+    /**
+     * 让门面所在实例立即执行一次巡检：补绑等待配额绑定的运行、推进排队运行并接管过期租约。
+     *
+     * @param client 由本夹具创建的门面
+     */
+    public static void sweep(AgentClient client) {
+        ((Kernel) client).sweepQueuedRuns();
     }
 
     /**

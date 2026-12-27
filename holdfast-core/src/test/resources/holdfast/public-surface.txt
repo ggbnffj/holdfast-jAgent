@@ -240,6 +240,7 @@ property holdfast.telemetry.enabled
 
 # 配额：默认关闭；受理写库前原子预占，写库后绑定到运行标识，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
 # 存储故障默认拒绝。临时预占有效期 T 默认 120 秒、过期扫描间隔 S 默认 30 秒，都独立于历史保留期，必须为正数。
+# 等待绑定的运行不参与调度、巡检与接管；已受理但绑定未确认的运行由恢复巡检补绑后才调度，无法绑定且确未执行时安全收口。
 property holdfast.quota.enabled
 property holdfast.quota.period
 property holdfast.quota.default-tokens

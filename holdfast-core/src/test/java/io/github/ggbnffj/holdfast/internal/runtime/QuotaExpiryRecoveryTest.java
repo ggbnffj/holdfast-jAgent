@@ -177,12 +177,19 @@ class QuotaExpiryRecoveryTest {
     void shouldNotReclaimAReservationThatAlreadyHasARunEvenWithoutRequestId() {
         ExecutionStore crashing = wrap(ExecutionStore.class, store, (method, args) -> {
             if ("admitRun".equals(method.getName())) {
-                Object result = delegate(store, method, args);
+                delegate(store, method, args);
                 throw new SimulatedCrash();
             }
             return UNHANDLED;
         });
-        Kernel kernel = kernel(defaultPolicy(), quota, crashing);
+        AtomicBoolean markFailing = new AtomicBoolean(true);
+        ExecutionStore guarded = wrap(ExecutionStore.class, crashing, (method, args) -> {
+            if ("markQuotaBound".equals(method.getName()) && markFailing.get()) {
+                throw new StorageException("模拟确认绑定失败");
+            }
+            return UNHANDLED;
+        });
+        Kernel kernel = kernel(defaultPolicy(), quota, guarded);
         model.willReply(ANSWER, USAGE);
         AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
 
@@ -201,7 +208,8 @@ class QuotaExpiryRecoveryTest {
         assertThat(store.acquire(session.sessionId(), pending.runId(), HolderToken.issue(), LEASE)).isFalse();
         kernel.sweepQueuedRuns();
         executor.runAll();
-        assertThat(model.requests()).isEmpty();
+        assertThat(model.requests()).as("绑定未确认前不派发").isEmpty();
+        assertThat(store.run(pending.runId()).orElseThrow().quotaBinding()).isEqualTo(QuotaBindingState.PENDING);
 
         clock.advance(TTL.plus(SCAN));
         kernel.sweepQueuedRuns();
@@ -210,12 +218,12 @@ class QuotaExpiryRecoveryTest {
         assertThat(kept.tokens()).isEqualTo(ESTIMATE);
         assertThat(model.requests()).isEmpty();
 
-        quota.bind(pending.quotaReservationId(), pending.runId().value());
-        assertThat(store.markQuotaBound(pending.runId())).isTrue();
+        markFailing.set(false);
         kernel.sweepQueuedRuns();
         executor.runAll();
         assertThat(model.requests()).hasSize(1);
         assertThat(store.run(pending.runId()).orElseThrow().status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(store.run(pending.runId()).orElseThrow().quotaBinding()).isEqualTo(QuotaBindingState.BOUND);
         assertThat(quota.usage(SCOPE, PERIOD).orElseThrow().tokens()).isEqualTo(8L);
     }
 
@@ -634,6 +642,10 @@ class QuotaExpiryRecoveryTest {
         assertThatThrownBy(() -> oldExecution.markQuotaBound(new RunId("1")))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> oldExecution.clearQuotaBinding(new RunId("1")))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> oldExecution.runsPendingQuotaBinding(10))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> oldExecution.closeUnboundQuotaRun(new RunId("1"), PERIOD))
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 

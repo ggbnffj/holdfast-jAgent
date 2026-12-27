@@ -672,6 +672,61 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     }
 
     /**
+     * 列出等待配额绑定的运行，按受理时间与运行标识升序，最多 limit 条。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> runsPendingQuotaBinding(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<RunRecord> pending = new ArrayList<>();
+            for (RunRecord run : state.runs.values()) {
+                if (run.quotaBinding() == QuotaBindingState.PENDING) {
+                    pending.add(run);
+                }
+            }
+            pending.sort(RUN_ORDER);
+            return pending.size() <= limit ? List.copyOf(pending) : List.copyOf(pending.subList(0, limit));
+        }
+    }
+
+    /**
+     * 收口一个无法建立配额绑定的等待绑定运行：只对仍在排队、仍为等待绑定、没有条目、也没有持有者的运行生效。
+     * 接口说明见执行存储端口。
+     */
+    @Override
+    public boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(finishedAt, "结束时间不能为空");
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status() != RunStatus.QUEUED
+                    || current.quotaBinding() != QuotaBindingState.PENDING) {
+                return false;
+            }
+            SessionRow row = state.sessions.get(current.sessionId());
+            if (row != null && runId.equals(row.activeRun()) && row.leaseActiveAt(clock.now())) {
+                return false;
+            }
+            List<Entry> stream = state.entries.get(current.sessionId());
+            if (stream != null && stream.stream().anyMatch(entry -> entry.runId().equals(runId))) {
+                return false;
+            }
+            boolean cancelled = state.cancelRequests.containsKey(runId);
+            RunStatus terminal = cancelled ? RunStatus.CANCELLED : RunStatus.FAILED;
+            FinishCause cause = cancelled ? FinishCause.CANCELLED : FinishCause.QUOTA_BINDING_FAILED;
+            RunRecord closed = new RunRecord(current.runId(), current.sessionId(), terminal, current.callerRef(),
+                    current.requestId(), current.configHash(), current.input(), cause, current.turnCount(),
+                    current.interruptions(), current.usage(), current.createdAt(), finishedAt, current.scopeRef(),
+                    current.resumeFromRunId(), current.resumeSeq(), null, QuotaBindingState.NONE);
+            state.runs.put(runId, closed);
+            state.progress.remove(runId);
+            return true;
+        }
+    }
+
+    /**
      * 取租约已经过期的会话，按到期时间升序。接口说明见执行存储端口。
      */
     @Override
