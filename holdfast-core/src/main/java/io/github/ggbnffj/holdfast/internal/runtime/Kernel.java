@@ -419,6 +419,24 @@ public final class Kernel implements AgentClient {
     /** 等待绑定运行的证据与状态矛盾时记录的说明；不打印正文或凭据。 */
     private static final String QUOTA_RECOVERY_CONTRADICTION = "等待配额绑定的运行证据矛盾，保留待核对";
 
+    /** 终态补结扫描的批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_SETTLE_BATCH = 100;
+
+    /** 扫描待结算配额凭据失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_SCAN_FAILED = "扫描待补结配额凭据失败，保留待核对：";
+
+    /** 核对终态运行配额用量失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_LOOKUP_FAILED = "核对终态运行配额用量失败，保留待核对：";
+
+    /** 终态运行的配额凭据找不到对应运行时记录的说明；不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_CONTRADICTION = "终态运行的配额凭据找不到对应运行，保留待核对";
+
+    /** 终态运行已执行回合但用量缺失时记录的说明；不擅自记零，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_USAGE_MISSING = "终态运行已执行回合但用量缺失，保留待核对";
+
+    /** 终态补结或退还失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_RECONCILE_FAILED = "终态补结配额失败，保留待核对：";
+
     /** 执行存储。 */
     private final ExecutionStore store;
 
@@ -1411,7 +1429,8 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 运行进入终态后按实际用量结算配额。结算失败只记日志，不改变已经写下的运行事实。
+     * 运行进入终态后按实际用量结算配额。结算失败只记日志，不改变已经写下的运行事实；
+     * 已执行回合但物化用量为零时视为用量缺失，不擅自记零，保留预占待终态对账与人工处置。
      *
      * @param runId 运行标识
      */
@@ -1423,18 +1442,35 @@ public final class Kernel implements AgentClient {
         try {
             record = store.run(runId).orElse(null);
         } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_LOOKUP_FAILED + exception.getClass().getSimpleName());
             return;
         }
         if (record == null || !record.status().terminal() || ReplayEngine.isReplayMarked(record.scopeRef())) {
             return;
         }
         long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
+        if (usageMissing(record, actualTokens)) {
+            LOGGER.warn(QUOTA_SETTLE_USAGE_MISSING);
+            return;
+        }
         try {
             quotaStore.settle(runId.value(), quotaKey(record.scopeRef(), record.callerRef()),
                     quotaPolicy.periodStart(record.createdAt()), actualTokens);
         } catch (RuntimeException exception) {
-            LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getMessage());
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 判断终态运行的物化用量是否缺失：已经执行过回合却记到零 token，说明用量事实没有落下来。
+     * 从未执行回合的运行零用量是合法的，例如排队中取消按既有约定结算零 token。
+     *
+     * @param record       终态运行记录
+     * @param actualTokens 物化的输入加输出 token
+     * @return 用量缺失时为 true
+     */
+    private static boolean usageMissing(RunRecord record, long actualTokens) {
+        return record.turnCount() > 0 && actualTokens == 0L;
     }
 
     /**
@@ -1496,7 +1532,7 @@ public final class Kernel implements AgentClient {
         if (!quotaPolicy.enabled() || quotaStore == null) {
             return;
         }
-        long now = System.nanoTime();
+        long now = clock.nanoTime();
         long last = lastQuotaSweep.get();
         long interval = Duration.ofHours(1).toNanos();
         if (last != 0L && now - last < interval) {
@@ -1513,8 +1549,8 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 巡检：先按等待绑定态补绑已受理但绑定未确认的运行，再取一批排队中的运行交给执行器尝试推进；
-     * 自动接管打开时，再取一批租约过期的会话尝试抢占；最后扫描到期的等待，唤醒挂起中的运行。
+     * 巡检：先按等待绑定态补绑已受理但绑定未确认的运行，再对账终态补结的配额凭据，再取一批排队中的运行交给
+     * 执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占；最后扫描到期的等待，唤醒挂起中的运行。
      * 取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
@@ -1525,6 +1561,11 @@ public final class Kernel implements AgentClient {
             recoverPendingQuotaBindings();
         } catch (RuntimeException exception) {
             LOGGER.warn(QUOTA_RECOVERY_SCAN_FAILED + exception.getClass().getSimpleName());
+        }
+        try {
+            reconcileTerminalQuotaSettlements();
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_RECONCILE_FAILED + exception.getClass().getSimpleName());
         }
         try {
             for (RunRecord queued : store.queuedRuns(runs.capacity())) {
@@ -1764,6 +1805,82 @@ public final class Kernel implements AgentClient {
             LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
             return false;
         }
+        return true;
+    }
+
+    /**
+     * 对账一批已经绑定、还没有结算或释放的配额凭据：按凭据查运行事实，运行尚未进入终态时不触碰；
+     * 已终态且绑定未确认的运行按从未执行的释放语义退还，已绑定的运行按实际用量结算一次。
+     * 用量缺失、运行读不到、证据矛盾或存储异常时保留待核对并记低基数诊断，下一轮重试；单项异常不阻塞其他项。
+     * 结算按凭据自己保存的原作用域与原周期调整，不重跑模型与工具。
+     *
+     * @return 本次完成补结或退还的凭据数
+     */
+    int reconcileTerminalQuotaSettlements() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        List<String> leases;
+        try {
+            leases = quotaStore.unsettledBoundLeases(QUOTA_SETTLE_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (leases == null || leases.isEmpty()) {
+            return 0;
+        }
+        int reconciled = 0;
+        for (String leaseId : leases) {
+            if (leaseId == null) {
+                continue;
+            }
+            try {
+                if (reconcileTerminalQuotaLease(leaseId)) {
+                    reconciled++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_SETTLE_RECONCILE_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return reconciled;
+    }
+
+    /**
+     * 核对并处理一条已经绑定、还没有结算或释放的配额凭据：运行尚未进入终态时保留不动；
+     * 终态且绑定未确认的运行按未执行路径释放一次；终态已绑定的运行按运行事实里的实际用量结算一次。
+     * 运行不存在或用量缺失时保留凭据待核对，不擅自记零；存储异常向上抛出，由调用方保留待核对并在下一轮重试。
+     *
+     * @param leaseId 已经绑定到运行标识的预占凭据
+     * @return 本次完成补结或退还时为 true
+     */
+    private boolean reconcileTerminalQuotaLease(String leaseId) {
+        RunRecord record;
+        try {
+            record = store.run(new RunId(leaseId)).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_LOOKUP_FAILED + exception.getClass().getSimpleName());
+            return false;
+        }
+        if (record == null) {
+            LOGGER.warn(QUOTA_SETTLE_CONTRADICTION);
+            return false;
+        }
+        if (!record.status().terminal() || ReplayEngine.isReplayMarked(record.scopeRef())) {
+            return false;
+        }
+        if (record.quotaBinding() == QuotaBindingState.PENDING) {
+            quotaStore.release(leaseId, quotaKey(record.scopeRef(), record.callerRef()),
+                    quotaPolicy.periodStart(record.createdAt()));
+            return true;
+        }
+        long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
+        if (usageMissing(record, actualTokens)) {
+            LOGGER.warn(QUOTA_SETTLE_USAGE_MISSING);
+            return false;
+        }
+        quotaStore.settle(leaseId, quotaKey(record.scopeRef(), record.callerRef()),
+                quotaPolicy.periodStart(record.createdAt()), actualTokens);
         return true;
     }
 

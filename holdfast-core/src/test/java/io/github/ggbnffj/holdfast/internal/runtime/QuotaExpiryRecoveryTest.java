@@ -634,6 +634,7 @@ class QuotaExpiryRecoveryTest {
         assertThat(oldQuota.supportsTemporaryExpiry()).isFalse();
         assertThat(oldQuota.expiredTemporaryReservations(PERIOD, 10)).isEmpty();
         assertThat(oldQuota.releaseExpiredTemporary("old", PERIOD)).isFalse();
+        assertThat(oldQuota.unsettledBoundLeases(10)).as("旧适配器不做终态补结").isEmpty();
         assertThatThrownBy(() -> oldQuota.bindIfPresent("old", "run-old"))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThat(oldExecution.supportsQuotaBinding()).isFalse();

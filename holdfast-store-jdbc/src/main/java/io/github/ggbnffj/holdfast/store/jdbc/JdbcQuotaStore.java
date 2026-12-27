@@ -326,6 +326,36 @@ public final class JdbcQuotaStore implements QuotaStore {
     }
 
     /**
+     * 列出已经绑定到运行标识、还没有结算或释放的凭据，按创建时刻与凭据升序，最多 limit 条。
+     * 终态对账用它找出运行已经进入终态、结算应答未确认的凭据；临时凭据与已经结算或释放的凭据不在结果里。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 已经绑定、尚未结算或释放的凭据
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public List<String> unsettledBoundLeases(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT reservation_id FROM " + leaseTable
+                + " WHERE is_temporary = FALSE ORDER BY created_at, reservation_id LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<String> leases = new ArrayList<>(Math.min(limit, 16));
+                while (result.next()) {
+                    leases.add(result.getString("reservation_id"));
+                }
+                return leases;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取待结算配额凭据失败", exception);
+        }
+    }
+
+    /**
      * 读一个作用域在某个周期的配额用量。
      *
      * @param scopeRef    作用域引用

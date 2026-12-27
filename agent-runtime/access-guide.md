@@ -102,7 +102,7 @@ starter 不接受自定义 `CredentialProvider` Bean；需要自定义凭据来�
 | `holdfast.approval.*` | 审批超时与超时后的默认策略 |
 | `holdfast.replay.*` | 回放材料保留期 |
 | `holdfast.dag.*` | DAG 只读节点并行度；节点预算开关（默认关闭，开启后节点预算只能收紧 Run 剩余） |
-| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期、fail-open 与临时预占有效期（默认 120 秒）、过期扫描间隔（默认 30 秒）；等待绑定的运行不调度，已受理未绑定按持久关联补绑，无法绑定且未执行时安全收口 |
+| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期、fail-open 与临时预占有效期（默认 120 秒）、过期扫描间隔（默认 30 秒）；等待绑定的运行不调度，已受理未绑定按持久关联补绑，无法绑定且未执行时安全收口，终态提交后按运行事实补结，缺失用量保留待核对 |
 | `holdfast.redis.*` | SSE 唤醒的地址、密钥、超时、重连与频道 |
 | `holdfast.tracing.*` | 链路追踪开关 |
 | `holdfast.sink.*` | 遥测 sink 开关与保留期 |

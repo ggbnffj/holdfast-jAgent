@@ -37,6 +37,9 @@ public final class InMemoryQuotaStore implements QuotaStore {
     /** 未结算的预占凭据，含临时标记与到期时刻。 */
     private final Map<String, LeaseRow> leases = new LinkedHashMap<>();
 
+    /** 下一条预占凭据的创建序号，用来保持与 JDBC 适配器一致的创建顺序。 */
+    private long nextLeaseSequence;
+
     /** 是否模拟存储故障。 */
     private boolean failing;
 
@@ -73,7 +76,8 @@ public final class InMemoryQuotaStore implements QuotaStore {
         }
         Reservation reservation = new Reservation(request.reservationId(), request.scopeRef(),
                 request.callerRef(), request.periodStart(), request.estimatedTokens());
-        leases.put(request.reservationId(), new LeaseRow(reservation, true, request.expiresAt()));
+        leases.put(request.reservationId(), new LeaseRow(reservation, true, request.expiresAt(),
+                nextLeaseSequence++));
         usage.runs++;
         usage.tokens += request.estimatedTokens();
         usage.callerRef = request.callerRef();
@@ -108,7 +112,7 @@ public final class InMemoryQuotaStore implements QuotaStore {
         leases.remove(reservationId);
         Reservation reservation = row.reservation();
         leases.put(runId, new LeaseRow(new Reservation(runId, reservation.scopeRef(), reservation.callerRef(),
-                reservation.periodStart(), reservation.reservedTokens()), false, null));
+                reservation.periodStart(), reservation.reservedTokens()), false, null, row.sequence()));
     }
 
     /**
@@ -249,6 +253,33 @@ public final class InMemoryQuotaStore implements QuotaStore {
     }
 
     /**
+     * 列出已经绑定到运行标识、还没有结算或释放的凭据，按创建序号升序，最多 limit 条。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 已经绑定、尚未结算或释放的凭据
+     */
+    @Override
+    public synchronized List<String> unsettledBoundLeases(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        failIfNeeded();
+        List<Map.Entry<String, LeaseRow>> bound = new ArrayList<>();
+        for (Map.Entry<String, LeaseRow> entry : leases.entrySet()) {
+            if (!entry.getValue().temporary()) {
+                bound.add(entry);
+            }
+        }
+        bound.sort(Comparator.comparingLong((Map.Entry<String, LeaseRow> entry) -> entry.getValue().sequence())
+                .thenComparing(Map.Entry::getKey));
+        List<String> ids = new ArrayList<>(Math.min(limit, bound.size()));
+        for (int index = 0; index < bound.size() && index < limit; index++) {
+            ids.add(bound.get(index).getKey());
+        }
+        return ids;
+    }
+
+    /**
      * 读一个作用域在一个周期的用量。
      *
      * @param scopeRef    作用域引用
@@ -339,13 +370,14 @@ public final class InMemoryQuotaStore implements QuotaStore {
     }
 
     /**
-     * 一条预占凭据：临时标记与到期时刻。
+     * 一条预占凭据：临时标记、到期时刻与创建序号。
      *
      * @param reservation 预占内容
      * @param temporary   是否仍为临时凭据
      * @param expiresAt   到期时刻，空表示不自动过期
+     * @param sequence    创建序号，绑定后保持不变
      */
-    private record LeaseRow(Reservation reservation, boolean temporary, Instant expiresAt) {
+    private record LeaseRow(Reservation reservation, boolean temporary, Instant expiresAt, long sequence) {
     }
 
     /**

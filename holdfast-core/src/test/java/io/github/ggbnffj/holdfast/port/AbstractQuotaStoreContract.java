@@ -294,6 +294,40 @@ public abstract class AbstractQuotaStoreContract {
     }
 
     @Test
+    void shouldListOnlyUnsettledBoundLeasesAndForgetThemAfterSettleOrRelease() {
+        QuotaStore store = store();
+        Instant expires = PERIOD.plusSeconds(120);
+        store.reserve(request("temp-unsettled", 100L, 10, 1000L, 5, expires));
+        assertThat(store.unsettledBoundLeases(10)).as("临时凭据不在待补结列表里").isEmpty();
+
+        store.bind("temp-unsettled", "run-unsettled-1");
+        assertThat(store.unsettledBoundLeases(10)).containsExactly("run-unsettled-1");
+        store.settle("run-unsettled-1", SCOPE, PERIOD, 30L);
+        assertThat(store.unsettledBoundLeases(10)).as("结算后不再出现").isEmpty();
+
+        store.reserve(request("temp-unsettled-2", 50L, 10, 1000L, 5, expires));
+        store.bind("temp-unsettled-2", "run-unsettled-2");
+        assertThat(store.unsettledBoundLeases(10)).containsExactly("run-unsettled-2");
+        store.release("run-unsettled-2", SCOPE, PERIOD);
+        assertThat(store.unsettledBoundLeases(10)).as("释放后不再出现").isEmpty();
+    }
+
+    @Test
+    void shouldBoundUnsettledBoundLeasesAndRejectANonPositiveLimit() {
+        QuotaStore store = store();
+        Instant expires = PERIOD.plusSeconds(120);
+        for (int index = 0; index < 3; index++) {
+            store.reserve(request("temp-order-" + index, 10L, 10, 1000L, 5, expires));
+            store.bind("temp-order-" + index, "run-order-" + index);
+        }
+
+        assertThat(store.unsettledBoundLeases(2)).hasSize(2);
+        assertThat(store.unsettledBoundLeases(10))
+                .containsExactlyInAnyOrder("run-order-0", "run-order-1", "run-order-2");
+        assertThatThrownBy(() -> store.unsettledBoundLeases(0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void shouldBindOnlyWhileTheTemporaryReservationIsStillValid() {
         QuotaStore store = store();
         store.reserve(request("temp-valid", 100L, 10, 1000L, 5));

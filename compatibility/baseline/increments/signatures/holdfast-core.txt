@@ -73,3 +73,6 @@ method io.github.ggbnffj.holdfast.port.ModelChannelFactory.create(io.github.ggbn
 constant io.github.ggbnffj.holdfast.port.FinishCause QUOTA_BINDING_FAILED
 method io.github.ggbnffj.holdfast.port.ExecutionStore.closeUnboundQuotaRun(io.github.ggbnffj.holdfast.port.RunId,java.time.Instant):boolean public default
 method io.github.ggbnffj.holdfast.port.ExecutionStore.runsPendingQuotaBinding(int):java.util.List<io.github.ggbnffj.holdfast.port.RunRecord> public default
+
+# ticket 04：全部是加法。配额存储端口新增一个默认方法，分页列出已绑定、尚未结算或释放的凭据，旧适配器不用改源码。
+method io.github.ggbnffj.holdfast.port.QuotaStore.unsettledBoundLeases(int):java.util.List<java.lang.String> public default

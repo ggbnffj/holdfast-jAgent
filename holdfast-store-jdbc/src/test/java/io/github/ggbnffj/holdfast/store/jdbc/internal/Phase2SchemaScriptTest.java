@@ -49,6 +49,9 @@ class Phase2SchemaScriptTest {
     /** 待补绑扫描索引升级脚本文件名。 */
     private static final String QUOTA_RECOVERY_SCRIPT = "V11__quota_binding_recovery.sql";
 
+    /** 终态补结扫描索引升级脚本文件名。 */
+    private static final String QUOTA_SETTLEMENT_SCRIPT = "V12__quota_settlement_recovery.sql";
+
     /** 两个方言的脚本目录。 */
     private static final String[] DIALECTS = {"mysql", "postgresql"};
 
@@ -159,6 +162,18 @@ class Phase2SchemaScriptTest {
                     .contains("_run_quota_bind_idx").contains("quota_bind_state").contains("created_at");
             assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
                     .contains("VALUES (11");
+        }
+    }
+
+    @Test
+    void shouldCoverTheTerminalSettlementIndexInBothDialects() {
+        for (String dialect : DIALECTS) {
+            String content = read(dialect, QUOTA_SETTLEMENT_SCRIPT);
+            assertThat(content).as(dialect + " 脚本缺少待补结扫描索引").contains("_quota_lease")
+                    .contains("_quota_lease_settle_idx").contains("is_temporary").contains("created_at")
+                    .contains("reservation_id");
+            assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
+                    .contains("VALUES (12");
         }
     }
 

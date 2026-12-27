@@ -12,3 +12,5 @@ class io.github.ggbnffj.holdfast.port.ModelChannelConfig
 class io.github.ggbnffj.holdfast.port.ModelChannelFactory
 # ticket 10：DAG 节点预算开关，默认关闭；开启后节点预算只能收紧 Run 剩余预算。
 property holdfast.dag.node-budget-enabled
+
+# ticket 04：终态补结没有新增公开类型、配置键、端点、条目类型或错误原因；公开面增量只在签名文件里。
