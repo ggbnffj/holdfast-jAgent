@@ -613,6 +613,8 @@ final class RunAttempt {
         Instant now = kernel.clock().now();
         Run waiting = Run.restore(current).suspend();
         RunWaitRecord wait = new RunWaitRecord(runId, signalKeys, deadline, checkpoint, reason, "OPEN", now, null);
+        // 先注销心跳再提交释放执行权：避免释放与在途续租并发时把已释放当成失权，误取消挂起运行的内存令牌。
+        kernel.heartbeat().release(runId);
         if (!holder.commit(List.of(new ExecutionStore.UpdateRun(waiting.record()),
                 new ExecutionStore.OpenRunWait(wait), new ExecutionStore.ReleaseExecutionRight()))) {
             lost();
@@ -4596,6 +4598,7 @@ final class RunAttempt {
         Run waiting = Run.restore(current).suspend();
         RunWaitRecord wait = new RunWaitRecord(runId, List.of(ApprovalService.signalKey(request.callId())),
                 request.deadline(), null, APPROVAL_REASON, OPEN_STATUS, now, null);
+        kernel.heartbeat().release(runId);
         try {
             kernel.approvals().requestRequired(holder, state, request, turnNo,
                     List.of(new ExecutionStore.UpdateRun(waiting.record()),
@@ -4626,6 +4629,7 @@ final class RunAttempt {
         Run waiting = Run.restore(current).suspend();
         RunWaitRecord wait = new RunWaitRecord(runId, List.of(ApprovalService.signalKey(callId)), deadline, null,
                 APPROVAL_REASON, OPEN_STATUS, now, null);
+        kernel.heartbeat().release(runId);
         if (!holder.commit(List.of(new ExecutionStore.UpdateRun(waiting.record()),
                 new ExecutionStore.OpenRunWait(wait), new ExecutionStore.ReleaseExecutionRight()))) {
             lost();

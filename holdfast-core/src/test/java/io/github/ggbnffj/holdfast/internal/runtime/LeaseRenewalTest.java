@@ -30,6 +30,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -130,6 +131,26 @@ class LeaseRenewalTest {
         kernel.shutdown();
     }
 
+    @Test
+    void shouldNotReportLostWhenTheHoldWasReleasedBeforeRenewReturned() throws Exception {
+        BlockingRenewStore blocking = new BlockingRenewStore(store);
+        LeaseHeartbeat heartbeat = new LeaseHeartbeat(blocking, clock, LEASE, Duration.ZERO, telemetry);
+        RunId runId = new RunId("1");
+        AtomicInteger lost = new AtomicInteger();
+        heartbeat.hold(runId, new SessionId("1"), HolderToken.issue(), lost::incrementAndGet);
+
+        Thread thread = new Thread(heartbeat::renewHeld, "lease-renew-release-race");
+        thread.start();
+        assertThat(blocking.awaitEntered(WAIT)).as("续租已经进入存储调用").isTrue();
+        heartbeat.release(runId);
+        blocking.release();
+        thread.join(WAIT.toMillis());
+
+        assertThat(thread.isAlive()).as("续租线程已经结束").isFalse();
+        assertThat(lost.get()).as("已经注销的持有关系续租失败不应触发失权回调").isZero();
+        assertThat(telemetry.leaseFailures()).as("过期的续租结果不记失败").isZero();
+    }
+
     private Kernel kernel(ExecutionStore executionStore, Duration renewInterval) {
         return Kernel.builder()
                 .executionStore(executionStore)
@@ -178,7 +199,7 @@ class LeaseRenewalTest {
     /**
      * 只统计续租次数的存储包装，其余操作原样交给内存适配器。
      */
-    private static final class RenewCountingStore extends AbstractForwardingExecutionStore {
+    private static class RenewCountingStore extends AbstractForwardingExecutionStore {
 
         private final AtomicInteger renews = new AtomicInteger();
 
@@ -382,6 +403,52 @@ class LeaseRenewalTest {
         @Override
         public Optional<ConfigSnapshot> configSnapshot(ConfigSnapshotHash hash) {
             return delegate.configSnapshot(hash);
+        }
+    }
+
+    /**
+     * 让一次续租停在存储调用里，供测试在返回前注销持有关系，复现过期续租结果与释放并发的窗口。
+     */
+    private static final class BlockingRenewStore extends RenewCountingStore {
+
+        private final CountDownLatch entered = new CountDownLatch(1);
+
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        BlockingRenewStore(ExecutionStore delegate) {
+            super(delegate);
+        }
+
+        /**
+         * 等续租进入存储调用。
+         *
+         * @param wait 最长等待
+         * @return 在等待时间内进入时为 true
+         * @throws InterruptedException 等待被中断
+         */
+        boolean awaitEntered(Duration wait) throws InterruptedException {
+            return entered.await(wait.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        /**
+         * 放行续租调用。
+         */
+        void release() {
+            release.countDown();
+        }
+
+        /**
+         * 先停在闸门再转发续租。接口说明见执行存储端口。
+         */
+        @Override
+        public boolean renew(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
+            entered.countDown();
+            try {
+                release.await(WAIT.toSeconds(), TimeUnit.SECONDS);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+            return delegate.renew(sessionId, runId, token, lease);
         }
     }
 }
