@@ -6,6 +6,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -82,6 +84,44 @@ public final class SseReader implements AutoCloseable {
                 return true;
             }
         }
+    }
+
+    /**
+     * 逐行收集直到满足结束条件、流结束或超时。
+     *
+     * @param stop    结束条件，匹配到的那一行也会被收集
+     * @param timeout 最长等待时间
+     * @return 收集到的行，按到达顺序
+     * @throws InterruptedException 等待被中断
+     */
+    public List<String> collectUntil(Predicate<String> stop, Duration timeout) throws InterruptedException {
+        List<String> collected = new ArrayList<>();
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (true) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0L) {
+                return collected;
+            }
+            String line = lines.poll(remaining, TimeUnit.NANOSECONDS);
+            if (line == null || line == END) {
+                return collected;
+            }
+            collected.add(line);
+            if (stop.test(line)) {
+                return collected;
+            }
+        }
+    }
+
+    /**
+     * 逐行收集直到流结束或超时。
+     *
+     * @param timeout 最长等待时间
+     * @return 收集到的行，按到达顺序
+     * @throws InterruptedException 等待被中断
+     */
+    public List<String> collectAll(Duration timeout) throws InterruptedException {
+        return collectUntil(line -> false, timeout);
     }
 
     /**
