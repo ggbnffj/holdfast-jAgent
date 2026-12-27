@@ -32,7 +32,7 @@ import java.util.List;
 final class JdbcSchema {
 
     /** 内核支持的模式版本。 */
-    static final int CURRENT_VERSION = 10;
+    static final int CURRENT_VERSION = 11;
 
     /** 脚本所在的类路径根目录。 */
     private static final String RESOURCE_ROOT = "holdfast/store/";
@@ -52,7 +52,8 @@ final class JdbcSchema {
             new Migration(4, "V4__run_signal.sql"), new Migration(5, "V5__approval_policy.sql"),
             new Migration(6, "V6__reconciliation.sql"), new Migration(7, "V7__run_attempt_output.sql"),
             new Migration(8, "V8__quota_lease_and_telemetry.sql"), new Migration(9, "V9__replay_report.sql"),
-            new Migration(10, "V10__quota_binding.sql"));
+            new Migration(10, "V10__quota_binding.sql"),
+            new Migration(11, "V11__quota_binding_recovery.sql"));
 
     /** 数据源。 */
     private final DataSource dataSource;

@@ -46,6 +46,9 @@ class Phase2SchemaScriptTest {
     /** 配额绑定与临时预占过期升级脚本文件名。 */
     private static final String QUOTA_BINDING_SCRIPT = "V10__quota_binding.sql";
 
+    /** 待补绑扫描索引升级脚本文件名。 */
+    private static final String QUOTA_RECOVERY_SCRIPT = "V11__quota_binding_recovery.sql";
+
     /** 两个方言的脚本目录。 */
     private static final String[] DIALECTS = {"mysql", "postgresql"};
 
@@ -145,6 +148,17 @@ class Phase2SchemaScriptTest {
             assertThat(content).as(dialect + " 脚本缺少过期扫描索引").contains("_quota_lease_expiry_idx");
             assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
                     .contains("VALUES (10");
+        }
+    }
+
+    @Test
+    void shouldCoverThePendingBindingRecoveryIndexInBothDialects() {
+        for (String dialect : DIALECTS) {
+            String content = read(dialect, QUOTA_RECOVERY_SCRIPT);
+            assertThat(content).as(dialect + " 脚本缺少待补绑扫描索引").contains("_run")
+                    .contains("_run_quota_bind_idx").contains("quota_bind_state").contains("created_at");
+            assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
+                    .contains("VALUES (11");
         }
     }
 

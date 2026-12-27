@@ -31,7 +31,7 @@ class PortVocabularyTest {
     private static final String INPUT = "你好";
     private static final String REQUEST_ID = "req-1";
     private static final int NO_TURNS = 0;
-    private static final int FINISH_CAUSES = 12;
+    private static final int FINISH_CAUSES = 13;
     private static final int MODEL_ERROR_CATEGORIES = 9;
     private static final int RUN_STATUSES = 8;
     private static final int OUTSIDE_TURNS = 0;

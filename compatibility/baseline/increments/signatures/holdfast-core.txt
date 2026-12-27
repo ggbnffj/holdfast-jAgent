@@ -68,3 +68,8 @@ method io.github.ggbnffj.holdfast.port.ModelChannelConfig.temperature():java.lan
 method io.github.ggbnffj.holdfast.port.ModelChannelConfig.toString():java.lang.String public final
 method io.github.ggbnffj.holdfast.port.ModelChannelConfig.unknown(java.lang.String):io.github.ggbnffj.holdfast.port.ModelChannelConfig public static
 method io.github.ggbnffj.holdfast.port.ModelChannelFactory.create(io.github.ggbnffj.holdfast.port.ModelChannelConfig):java.util.Optional<io.github.ggbnffj.holdfast.port.ModelPort> public abstract
+# ticket 03：全部是加法。结束原因新增配额绑定失败，用于无法建立绑定的未执行运行安全收口；
+# 执行存储端口新增两个默认方法，分别按等待绑定态分页扫描与收口无法绑定的运行，旧适配器不用改源码。
+constant io.github.ggbnffj.holdfast.port.FinishCause QUOTA_BINDING_FAILED
+method io.github.ggbnffj.holdfast.port.ExecutionStore.closeUnboundQuotaRun(io.github.ggbnffj.holdfast.port.RunId,java.time.Instant):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.runsPendingQuotaBinding(int):java.util.List<io.github.ggbnffj.holdfast.port.RunRecord> public default

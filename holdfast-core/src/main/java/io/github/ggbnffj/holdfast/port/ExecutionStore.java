@@ -64,7 +64,8 @@ public interface ExecutionStore {
 
     /**
      * 是否具备配额绑定确认能力：受理写库时能区分等待绑定与可执行，能按临时预占凭据持久查到运行，
-     * 并让等待绑定的运行不参与调度、巡检与接管。下面三个配额绑定方法与这个能力一起出现。
+     * 能让等待绑定的运行不参与调度、巡检与接管，并能按等待绑定态分页扫描、收口无法绑定的运行。
+     * 下面五个配额绑定方法与这个能力一起出现。
      *
      * 约束说明：
      * 这是加法式的默认方法，旧适配器不用改源码就能加载，默认为不具备。配额启用时内核要求它为 true，
@@ -113,6 +114,35 @@ public interface ExecutionStore {
      */
     default boolean clearQuotaBinding(RunId runId) {
         throw new UnsupportedOperationException("当前执行存储不支持清除配额等待绑定态");
+    }
+
+    /**
+     * 列出等待配额绑定的运行，按受理时间升序，同一受理时间按运行标识升序，最多 limit 条。
+     * 恢复巡检用它找出已经落库、绑定未确认的运行，再按运行行上的临时预占凭据核对并补绑。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 等待配额绑定的运行记录
+     * @throws IllegalArgumentException 返回条数不是正数
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default List<RunRecord> runsPendingQuotaBinding(int limit) {
+        throw new UnsupportedOperationException("当前执行存储不支持列出等待配额绑定的运行");
+    }
+
+    /**
+     * 收口一个无法建立配额绑定的等待绑定运行：只对仍在排队、仍为等待绑定、还没有任何条目、
+     * 也没有持有者握着执行权的运行生效。已经登记取消请求的进入已取消，否则以配额绑定失败结束；
+     * 同时清掉等待绑定态与临时预占凭据，使它不再被恢复巡检选中，幂等键仍指向这条原运行。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时间
+     * @return 本次调用把运行安全收口时为 true；已经结束、已经绑定、已有条目、被持有或不存在时为 false
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        throw new UnsupportedOperationException("当前执行存储不支持收口无法建立配额绑定的运行");
     }
 
     /**

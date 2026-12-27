@@ -62,6 +62,7 @@ import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelChannelFactory;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
+import io.github.ggbnffj.holdfast.port.QuotaBindingState;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
@@ -405,6 +406,18 @@ public final class Kernel implements AgentClient {
 
     /** 还没有扫描过过期配额预占的标记。 */
     private static final long NEVER_SCANNED = -1L;
+
+    /** 等待配额绑定的运行扫描批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_RECOVERY_BATCH = 100;
+
+    /** 扫描等待配额绑定的运行失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_SCAN_FAILED = "扫描等待配额绑定的运行失败，保留待核对：";
+
+    /** 补绑或收口等待绑定运行失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_FAILED = "补绑或收口等待配额绑定的运行失败，保留待核对：";
+
+    /** 等待绑定运行的证据与状态矛盾时记录的说明；不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_CONTRADICTION = "等待配额绑定的运行证据矛盾，保留待核对";
 
     /** 执行存储。 */
     private final ExecutionStore store;
@@ -1232,7 +1245,11 @@ public final class Kernel implements AgentClient {
         try {
             bound = quotaStore.bindIfPresent(reservationId, record.runId().value());
         } catch (RuntimeException exception) {
+            if (bindingSettledElsewhere(record)) {
+                return;
+            }
             releaseQuotaReservation(reservationId, record.callerRef(), record.scopeRef(), record.createdAt());
+            releaseQuota(record);
             if (quotaPolicy.failOpen()) {
                 LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续："
                         + exception.getClass().getSimpleName());
@@ -1252,6 +1269,9 @@ public final class Kernel implements AgentClient {
                 throw new StorageException("确认配额绑定失败：运行不在等待绑定态");
             }
         } catch (RuntimeException exception) {
+            if (bindingSettledElsewhere(record)) {
+                return;
+            }
             releaseQuota(record);
             if (quotaPolicy.failOpen()) {
                 LOGGER.warn(QUOTA_UNAVAILABLE + "，确认配额绑定失败，按放行继续："
@@ -1260,6 +1280,24 @@ public final class Kernel implements AgentClient {
                 return;
             }
             rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+        }
+    }
+
+    /**
+     * 绑定调用出错之后核对运行行：另一个实例可能已经按持久关联补绑并确认，或已经按显式放行清掉等待绑定。
+     * 读取失败时按仍待处理对待，交给故障姿态收口。
+     *
+     * @param record 刚写入的运行记录
+     * @return 运行已经离开等待绑定态时为 true
+     */
+    private boolean bindingSettledElsewhere(RunRecord record) {
+        try {
+            RunRecord current = store.run(record.runId()).orElse(null);
+            return current != null && current.quotaBinding() != QuotaBindingState.PENDING;
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，核对运行绑定态失败，按故障姿态处理："
+                    + exception.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -1470,13 +1508,18 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 巡检：取一批排队中的运行交给执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占；
-     * 最后扫描到期的等待，唤醒挂起中的运行。取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。
-     * 释放方的接力是主路径，这里是兜底。
+     * 巡检：先按等待绑定态补绑已受理但绑定未确认的运行，再取一批排队中的运行交给执行器尝试推进；
+     * 自动接管打开时，再取一批租约过期的会话尝试抢占；最后扫描到期的等待，唤醒挂起中的运行。
+     * 取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
         if (shuttingDown.get()) {
             return;
+        }
+        try {
+            recoverPendingQuotaBindings();
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_SCAN_FAILED + exception.getClass().getSimpleName());
         }
         try {
             for (RunRecord queued : store.queuedRuns(runs.capacity())) {
@@ -1563,6 +1606,160 @@ public final class Kernel implements AgentClient {
             }
         }
         return released;
+    }
+
+    /**
+     * 恢复一批已经受理、配额绑定未确认的运行：按运行行上的临时预占凭据核对并补绑，绑定前不调度；
+     * 凭据已失效且确未执行时安全收口，存储异常或证据矛盾时保留待核对并记低基数诊断，不冒险退还。
+     * 两个存储不具备配额绑定确认或临时预占过期能力时什么都不做，不触碰旧行为。
+     *
+     * @return 本次补绑或安全收口成功的运行数
+     */
+    int recoverPendingQuotaBindings() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        if (!store.supportsQuotaBinding() || !quotaStore.supportsTemporaryExpiry()) {
+            return 0;
+        }
+        List<RunRecord> pending;
+        try {
+            pending = store.runsPendingQuotaBinding(QUOTA_RECOVERY_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (pending == null || pending.isEmpty()) {
+            return 0;
+        }
+        int recovered = 0;
+        for (RunRecord run : pending) {
+            if (run == null) {
+                continue;
+            }
+            try {
+                if (recoverPendingQuotaBinding(run)) {
+                    recovered++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return recovered;
+    }
+
+    /**
+     * 核对并处理一个等待绑定的运行：终态运行按从未执行释放预占并清掉等待绑定；排队中的运行先用持久关联的
+     * 临时凭据绑定到运行标识，再确认运行行的绑定态；凭据已经失效时按未执行路径安全收口。
+     * 任何存储异常都向上抛出，由调用方保留待核对并在下一轮重试，不冒险退还。
+     *
+     * @param run 等待绑定的运行
+     * @return 本次补绑或安全收口成功时为 true
+     */
+    private boolean recoverPendingQuotaBinding(RunRecord run) {
+        String reservationId = run.quotaReservationId();
+        if (reservationId == null || reservationId.isBlank()) {
+            LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            return false;
+        }
+        if (run.status().terminal()) {
+            return closeTerminalUnboundRun(run, reservationId);
+        }
+        boolean bound = quotaStore.bindIfPresent(reservationId, run.runId().value());
+        if (!bound) {
+            return safelyExitUnboundRun(run);
+        }
+        if (!store.markQuotaBound(run.runId())) {
+            if (store.run(run.runId()).isEmpty()) {
+                releaseQuota(run);
+            }
+            return false;
+        }
+        releaseIfTerminalAfterBinding(run);
+        return true;
+    }
+
+    /**
+     * 补绑确认之后运行可能已经被取消或失败：它从未执行，按释放语义归还预占，不按实际用量结算。
+     * 读取失败只记低基数诊断，运行已经是已绑定终态，留给终态对账重试。
+     *
+     * @param run 等待绑定的运行
+     */
+    private void releaseIfTerminalAfterBinding(RunRecord run) {
+        RunRecord current;
+        try {
+            current = store.run(run.runId()).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            return;
+        }
+        if (current == null || !current.status().terminal()) {
+            return;
+        }
+        releaseQuota(current);
+    }
+
+    /**
+     * 凭据已经失效时按未执行路径安全收口：把等待绑定的排队运行结束为失败或已取消并清掉等待绑定，
+     * 不退还任何额度，因为凭据已经被过期回收或释放。运行仍为等待绑定且无法收口时记证据矛盾诊断。
+     *
+     * @param run 等待绑定的运行
+     * @return 本次调用把运行安全收口时为 true
+     */
+    private boolean safelyExitUnboundRun(RunRecord run) {
+        Instant now = clock.now();
+        boolean closed = store.closeUnboundQuotaRun(run.runId(), now);
+        if (!closed) {
+            RunRecord current = store.run(run.runId()).orElse(null);
+            if (current != null && current.quotaBinding() == QuotaBindingState.PENDING
+                    && !current.status().terminal()) {
+                LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            }
+            return false;
+        }
+        RunRecord current;
+        try {
+            current = store.run(run.runId()).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            current = null;
+        }
+        RunRecord outcome = current == null ? run : current;
+        RunStatus status = current == null ? RunStatus.FAILED : current.status();
+        FinishCause cause = current == null || current.finishCause() == null
+                ? FinishCause.QUOTA_BINDING_FAILED : current.finishCause();
+        telemetry.runFinished(run.runId(), status, cause, outcome.usage(), 0L);
+        RunSignals signals = pending.remove(run.runId());
+        if (signals != null && !signals.terminal()) {
+            signals.complete(new RunOutcome(run.runId(), run.sessionId(), status, cause, "", outcome.usage()));
+        }
+        relay(run.sessionId());
+        return true;
+    }
+
+    /**
+     * 收口一个已经结束但绑定仍未确认的运行：运行从未执行，凭据仍然有效时先绑定到运行标识再按释放语义退还一次，
+     * 然后清掉等待绑定。任何存储异常都向上抛出，由调用方保留待核对并在下一轮重试；重复调用幂等，不会重复退还。
+     *
+     * @param run           已经结束的等待绑定运行
+     * @param reservationId 临时预占凭据
+     * @return 本次调用清掉等待绑定或确认它已经不在了时为 true
+     */
+    private boolean closeTerminalUnboundRun(RunRecord run, String reservationId) {
+        boolean bound = quotaStore.bindIfPresent(reservationId, run.runId().value());
+        if (bound) {
+            quotaStore.release(run.runId().value(), quotaKey(run.scopeRef(), run.callerRef()),
+                    quotaPolicy.periodStart(run.createdAt()));
+        }
+        if (store.clearQuotaBinding(run.runId())) {
+            return true;
+        }
+        RunRecord current = store.run(run.runId()).orElse(null);
+        if (current != null && current.quotaBinding() == QuotaBindingState.PENDING) {
+            LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            return false;
+        }
+        return true;
     }
 
     /**

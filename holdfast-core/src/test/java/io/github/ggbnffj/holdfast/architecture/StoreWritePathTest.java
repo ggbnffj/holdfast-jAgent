@@ -44,7 +44,8 @@ class StoreWritePathTest {
             "runsBySession", "successorOf", "reconciliations", "reconciliation", "pendingReconciliations",
             "queryReconciliations", "recordReconciliationDecision", "deleteRunAttemptsBefore", "quotaUsage",
             "addQuotaUsage", "saveBlob", "blob", "deleteBlob", "entriesByNode", "runByQuotaReservation",
-            "markQuotaBound", "clearQuotaBinding", "supportsQuotaBinding");
+            "markQuotaBound", "clearQuotaBinding", "supportsQuotaBinding", "runsPendingQuotaBinding",
+            "closeUnboundQuotaRun");
 
     /** 内存适配器在端口之外仅有的公开方法：两个只读探针与一个测试用的丢弃故障开关。 */
     private static final Set<String> ADAPTER_EXTRAS = Set.of("executionRightHeld", "configSaves", "failDiscard");
