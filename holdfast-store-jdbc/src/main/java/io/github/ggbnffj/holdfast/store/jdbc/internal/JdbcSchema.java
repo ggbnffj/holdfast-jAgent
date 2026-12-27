@@ -90,11 +90,14 @@ final class JdbcSchema {
                 applyMissing(0);
                 return;
             }
-            throw new IllegalStateException("库里的模式还没初始化，请执行脚本 " + script(1));
+            throw new IllegalStateException("库里的模式还没初始化，内核需要模式版本 " + CURRENT_VERSION
+                    + "；请从脚本 " + script(1) + " 开始按顺序执行到 " + script(CURRENT_VERSION)
+                    + "，或打开 holdfast.store.auto-upgrade 由内核补齐");
         }
         if (version > CURRENT_VERSION) {
             throw new IllegalStateException("库里的模式版本是 " + version + "，比内核支持的 " + CURRENT_VERSION
-                    + " 新；请升级内核，或把数据库回退到受支持的版本");
+                    + " 新；请升级内核到支持该模式版本的版本，或把数据库回退到受支持的版本 " + CURRENT_VERSION
+                    + "；版本一致前不要让新旧实例同时写入");
         }
         if (version < CURRENT_VERSION) {
             if (config.autoUpgrade()) {
@@ -102,7 +105,8 @@ final class JdbcSchema {
                 return;
             }
             throw new IllegalStateException("库里的模式版本是 " + version + "，内核需要 " + CURRENT_VERSION
-                    + "；请执行脚本 " + script(version + 1));
+                    + "；请从脚本 " + script(version + 1) + " 开始按顺序执行到 " + script(CURRENT_VERSION)
+                    + "，或打开 holdfast.store.auto-upgrade 由内核补齐");
         }
     }
 

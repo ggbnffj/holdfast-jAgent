@@ -5,10 +5,13 @@ import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.Entry;
+import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
+import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
@@ -19,8 +22,10 @@ import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.RunWaitRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
+import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
 import io.github.ggbnffj.holdfast.port.ToolLedgerStatus;
+import io.github.ggbnffj.holdfast.port.Usage;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import io.github.ggbnffj.holdfast.replay.ReplayReportStore;
@@ -44,6 +49,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -53,6 +59,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.logging.Logger;
@@ -63,6 +70,8 @@ import java.util.logging.Logger;
  * 职责说明：
  * generate 模式用基线 JDBC 存储执行 V1 到 V9 迁移脚本，再加载固定内容的 seed.sql 并推进 PostgreSQL 序列；
  * verify 模式用基线公开存储端口读取历史数据，与 expected-relations.txt 逐项核对；
+ * verify-upgraded、upgrade、startup-check、new-writes、list-tables 与 drop 模式供 ticket 08 的升级回退演练复用，
+ * 其中升级与有限写入只用基线已有的公开端口，所以同一份源码既能对基线编译也能对候选编译；
  * digest 模式输出除模式版本表外全部表内容的稳定摘要，用于确认两次生成结果一致。
  *
  * 约束说明：
@@ -78,6 +87,17 @@ public final class V9FixtureMain {
     private static final int EXPECTED_SCHEMA_VERSION = 9;
 
     private static final int EXPECTED_SCHEMA_ROWS = 9;
+
+    private static final int UPGRADED_SCHEMA_VERSION = 12;
+
+    private static final int UPGRADED_SCHEMA_ROWS = 12;
+
+    private static final Instant DRILL_NOW = Instant.parse("2026-12-02T00:00:00Z");
+
+    private static final Duration DRILL_LEASE = Duration.ofSeconds(30);
+
+    private static final ConfigSnapshotHash FIXTURE_CONFIG = new ConfigSnapshotHash(
+            "c0a1b2c3d4e5f60718293a4b5c6d7e8fc0a1b2c3d4e5f60718293a4b5c6d7e8f");
 
     private static final List<String> TABLE_SUFFIXES = List.of(
             "schema_version", "session", "run", "entry", "run_input", "tool_call", "config_version", "task",
@@ -110,8 +130,20 @@ public final class V9FixtureMain {
             case "generate" -> generate(dataSource, codec, dialect, prefix, Path.of(required(options, "seed")),
                     Path.of(required(options, "expected")));
             case "verify" -> verify(dataSource, codec, prefix, Path.of(required(options, "expected")));
+            case "verify-upgraded" -> verifyUpgraded(dataSource, codec, prefix,
+                    Path.of(required(options, "expected")));
+            case "upgrade" -> upgrade(dataSource, codec, dialect, prefix);
+            case "startup-check" -> startupCheck(dataSource, codec, dialect, prefix);
+            case "new-writes" -> newWrites(dataSource, codec, dialect, prefix);
+            case "list-tables" -> listTables(dataSource, prefix);
+            case "drop" -> {
+                dropTables(dataSource, prefix);
+                System.out.println("DROPPED prefix=" + prefix);
+            }
             case "digest" -> System.out.println("digest=" + digest(dataSource, prefix));
-            default -> throw new IllegalArgumentException("不认识的模式：" + mode + "，可选 generate、verify 或 digest");
+            default -> throw new IllegalArgumentException("不认识的模式：" + mode
+                    + "，可选 generate、verify、verify-upgraded、upgrade、startup-check、new-writes、list-tables、"
+                    + "drop 或 digest");
         }
     }
 
@@ -151,12 +183,47 @@ public final class V9FixtureMain {
      * @throws Exception 数据库或文件读写失败
      */
     private static void verify(DataSource dataSource, JsonCodec codec, String prefix, Path expected) throws Exception {
+        int checks = verify(dataSource, codec, prefix, expected, EXPECTED_SCHEMA_VERSION, EXPECTED_SCHEMA_ROWS);
+        System.out.println("VERIFIED prefix=" + prefix + " checks=" + checks);
+    }
+
+    /**
+     * 校验升级到当前模式版本后的数据：模式版本与版本行数按当前版本核对，其余历史关系与 V9 预期一致，
+     * 并核对 V10 新增的遗留凭据列保持惰性。
+     *
+     * @param dataSource 数据源
+     * @param codec      JSON 编解码端口
+     * @param prefix     表前缀
+     * @param expected   预期关系清单
+     * @throws Exception 数据库或文件读写失败
+     */
+    private static void verifyUpgraded(DataSource dataSource, JsonCodec codec, String prefix, Path expected)
+            throws Exception {
+        int checks = verify(dataSource, codec, prefix, expected, UPGRADED_SCHEMA_VERSION, UPGRADED_SCHEMA_ROWS);
+        checks += verifyUpgradedSchema(dataSource, prefix);
+        System.out.println("VERIFIED-UPGRADED prefix=" + prefix + " checks=" + checks);
+    }
+
+    /**
+     * 按指定模式版本与版本行数校验历史关系。
+     *
+     * @param dataSource     数据源
+     * @param codec          JSON 编解码端口
+     * @param prefix         表前缀
+     * @param expected       预期关系清单
+     * @param schemaVersion  预期模式版本
+     * @param schemaRows     预期版本行数
+     * @return 检查项数
+     * @throws Exception 数据库或文件读写失败
+     */
+    private static int verify(DataSource dataSource, JsonCodec codec, String prefix, Path expected, int schemaVersion,
+            int schemaRows) throws Exception {
         Map<String, String> relations = readRelations(expected);
         int checks = 0;
         int version = queryInt(dataSource, "SELECT MAX(version) FROM " + prefix + "_schema_version");
-        assertEquals(Integer.parseInt(required(relations, "schema.version")), version, "模式版本");
+        assertEquals(schemaVersion, version, "模式版本");
         int rows = queryInt(dataSource, "SELECT COUNT(DISTINCT version) FROM " + prefix + "_schema_version");
-        assertEquals(EXPECTED_SCHEMA_ROWS, rows, "模式版本行数");
+        assertEquals(schemaRows, rows, "模式版本行数");
         checks += 2;
 
         ExecutionStore store = JdbcStores.create(dataSource, codec, new JdbcStoreConfig(prefix, false));
@@ -168,7 +235,149 @@ public final class V9FixtureMain {
         checks += verifyReconcile(store, relations);
         checks += verifyQuota(dataSource, prefix, relations);
         checks += verifyReplay(dataSource, codec, prefix, relations);
-        System.out.println("VERIFIED prefix=" + prefix + " checks=" + checks);
+        return checks;
+    }
+
+    /**
+     * 校验 V10 新增列在升级后的 V9 存量上保持惰性：两条旧凭据为临时且无到期时刻，六条运行都是无配额态，
+     * 没有任何运行带预占凭据关联。
+     *
+     * @param dataSource 数据源
+     * @param prefix     表前缀
+     * @return 检查项数
+     * @throws SQLException 查询失败
+     */
+    private static int verifyUpgradedSchema(DataSource dataSource, String prefix) throws SQLException {
+        int legacyLeases = queryInt(dataSource, "SELECT COUNT(*) FROM " + prefix + "_quota_lease"
+                + " WHERE is_temporary = TRUE AND expires_at IS NULL");
+        assertEquals(2, legacyLeases, "升级后旧凭据保持临时且无到期时刻");
+        int unboundRuns = queryInt(dataSource, "SELECT COUNT(*) FROM " + prefix + "_run"
+                + " WHERE quota_bind_state = 'NONE'");
+        assertEquals(6, unboundRuns, "升级后历史运行保持无配额态");
+        int linkedRuns = queryInt(dataSource, "SELECT COUNT(*) FROM " + prefix + "_run"
+                + " WHERE quota_reservation_id IS NOT NULL");
+        assertEquals(0, linkedRuns, "升级后历史运行没有凭据关联");
+        return 3;
+    }
+
+    /**
+     * 用当前制品打开存储并自动升级到该制品支持的模式版本。
+     *
+     * @param dataSource 数据源
+     * @param codec      JSON 编解码端口
+     * @param dialect    数据库方言
+     * @param prefix     表前缀
+     * @throws SQLException 读取模式版本失败
+     */
+    private static void upgrade(DataSource dataSource, JsonCodec codec, String dialect, String prefix)
+            throws SQLException {
+        ExecutionStore store = JdbcStores.create(dataSource, codec, new JdbcStoreConfig(prefix, true));
+        Objects.requireNonNull(store, "执行存储不能为空");
+        System.out.println("UPGRADED dialect=" + dialect + " prefix=" + prefix + " schema="
+                + queryInt(dataSource, "SELECT MAX(version) FROM " + prefix + "_schema_version"));
+    }
+
+    /**
+     * 用不自动升级的配置尝试启动，打印接受或拒绝的结论与原因，供脚本核对默认关闭与版本提示。
+     *
+     * @param dataSource 数据源
+     * @param codec      JSON 编解码端口
+     * @param dialect    数据库方言
+     * @param prefix     表前缀
+     * @throws SQLException 读取模式版本失败
+     */
+    private static void startupCheck(DataSource dataSource, JsonCodec codec, String dialect, String prefix)
+            throws SQLException {
+        try {
+            JdbcStores.create(dataSource, codec, new JdbcStoreConfig(prefix, false));
+            System.out.println("STARTUP_ACCEPTED dialect=" + dialect + " prefix=" + prefix + " schema="
+                    + queryInt(dataSource, "SELECT MAX(version) FROM " + prefix + "_schema_version"));
+        } catch (IllegalStateException exception) {
+            System.out.println("STARTUP_REJECTED dialect=" + dialect + " prefix=" + prefix + " schema="
+                    + queryInt(dataSource, "SELECT MAX(version) FROM " + prefix + "_schema_version")
+                    + " message=" + exception.getMessage());
+        }
+    }
+
+    /**
+     * 在升级后的库上执行有限的新写入并读回：新会话与新运行、条目、历史审批裁决、新快照、配额预占绑定结算与回放报告。
+     *
+     * @param dataSource 数据源
+     * @param codec      JSON 编解码端口
+     * @param dialect    数据库方言
+     * @param prefix     表前缀
+     * @throws SQLException 查询失败
+     */
+    private static void newWrites(DataSource dataSource, JsonCodec codec, String dialect, String prefix)
+            throws SQLException {
+        ExecutionStore store = JdbcStores.create(dataSource, codec, new JdbcStoreConfig(prefix, false));
+        SessionRecord session = store.createSession("assistant", "drill", DRILL_NOW);
+        ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft("drill", "drill-req-1", FIXTURE_CONFIG,
+                "升级后有限验证写入", DRILL_NOW, "tenant-drill");
+        RunRecord run = store.admitRun(session.sessionId(), draft, 8).run();
+        HolderToken token = HolderToken.issue();
+        assertEquals(Boolean.TRUE, store.acquire(session.sessionId(), run.runId(), token, DRILL_LEASE), "获取执行权");
+        Entry entry = new Entry(session.sessionId(), run.runId(), 1L, 0, new EntryPayload.SessionCreated("assistant"));
+        assertEquals(Boolean.TRUE, store.commit(session.sessionId(), run.runId(), token, DRILL_LEASE,
+                List.of(new ExecutionStore.AppendEntry(entry))), "写入新条目");
+        assertEquals(1, store.entries(session.sessionId(), 0L).size(), "读回新条目");
+
+        assertEquals(Boolean.TRUE, store.recordApprovalDecision(new RunId("2003"), "call-w1",
+                ApprovalStatus.APPROVED, "drill-approver", "有限验证确认", DRILL_NOW), "记录审批裁决");
+        List<ApprovalRecord> approvals = store.approvals(new RunId("2003"));
+        assertEquals(1, approvals.size(), "读回审批记录条数");
+        assertEquals(ApprovalStatus.APPROVED.code(), approvals.get(0).status(), "读回审批状态");
+
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash("drill-snapshot-hash-1"), "assistant",
+                "有限验证快照", "default", List.of("lookupOrder"), "REACT", 4, 8, 2000L, Duration.ofSeconds(30),
+                "FOLLOW_UP", 3, Map.of("lookupOrder", "schema-1"));
+        assertEquals(Boolean.TRUE, store.saveConfigSnapshot(snapshot), "保存新快照");
+        assertEquals(Boolean.TRUE, store.configSnapshot(snapshot.hash()).isPresent(), "读回新快照");
+
+        JdbcQuotaStore quota = new JdbcQuotaStore(dataSource, prefix);
+        QuotaStore.Decision decision = quota.reserve(new QuotaStore.Request("quota-drill-1", "tenant-drill",
+                "drill", DRILL_NOW, 100L, 10, 10000L, 2));
+        assertEquals(Boolean.TRUE, decision.granted(), "新预占应被允许");
+        quota.bind("quota-drill-1", run.runId().value());
+        quota.settle(run.runId().value(), "tenant-drill", DRILL_NOW, 42L);
+        QuotaUsage usage = quota.usage("tenant-drill", DRILL_NOW)
+                .orElseThrow(() -> new IllegalStateException("读不到新配额用量"));
+        assertEquals(1, usage.runs(), "新配额运行次数");
+        assertEquals(42L, usage.tokens(), "新配额 token");
+
+        ReplayReportStore reports = new JdbcReplayReportStore(dataSource, prefix, codec);
+        ReplayReport report = new ReplayReport(new RunId("2001"), new RunId("replay-drill-1"),
+                new SessionId("replay-session-drill-1"), ReplayMode.FULL, RunStatus.COMPLETED, FinishCause.GOAL_REACHED,
+                new Usage(120, 45), true, true, true, List.of(), List.of(), 10L, null);
+        ReplayReport saved = reports.save(report, "replay-drill-key-1");
+        assertEquals("replay-drill-1", saved.replayRunId().value(), "新回放报告标识");
+        assertEquals(Boolean.TRUE, reports.findByIdempotencyKey("replay-drill-key-1").isPresent(), "读回新回放报告");
+        System.out.println("NEW WRITES OK dialect=" + dialect + " prefix=" + prefix + " run=" + run.runId().value());
+    }
+
+    /**
+     * 列出指定前缀下存在的表，供备份脚本传入表名。
+     *
+     * @param dataSource 数据源
+     * @param prefix     表前缀
+     * @throws SQLException 读取元数据失败
+     */
+    private static void listTables(DataSource dataSource, String prefix) throws SQLException {
+        Set<String> existing = new TreeSet<>();
+        try (Connection connection = dataSource.getConnection()) {
+            try (ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(),
+                    connection.getSchema(), null, new String[] {"TABLE"})) {
+                while (tables.next()) {
+                    String name = tables.getString("TABLE_NAME");
+                    if (name != null && name.toLowerCase().startsWith(prefix.toLowerCase() + "_")) {
+                        existing.add(name);
+                    }
+                }
+            }
+        }
+        for (String name : existing) {
+            System.out.println("TABLE " + name);
+        }
     }
 
     private static int verifyConfig(ExecutionStore store, Map<String, String> relations) {

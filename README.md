@@ -470,6 +470,15 @@ Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Tok
 旧快照缺少渠道有效配置在发起外部调用前以 `RECOVERY_FAILED` 停止，不会改用当前默认模型。旧快照本身、原会话条目与历史
 回放报告都不会被升级或回放改写。
 
+### 从 V9 升级、排空与隔离回退
+
+已发布的 V1 到 V9 迁移不改写，1.0 以 V10 到 V12 追加并保持两个方言幂等；`holdfast.store.auto-upgrade` 默认关闭，
+版本不一致时启动直接失败并指出当前版本、目标版本与需要执行的脚本，过新库提示升级内核或回退数据库，禁止未经验证的新旧实例混写。
+升级前先停写、排空或确认在途运行可恢复；旧配额凭据无法按标识关联到运行时不按时间猜测归属，按停机核查策略人工处置。
+完整路径（停写、核查、备份校验、迁移、试读、有限验证、放量）与回退决策（无新增写入才可恢复旧库与旧应用，放量后已有新增写入
+只能前向修复或人工对账）见 [`agent-runtime/upgrade-and-rollback.md`](agent-runtime/upgrade-and-rollback.md)，
+可复跑脚本与 V9 样例见 [`compatibility/README.md`](compatibility/README.md)。
+
 ## 项目结构
 
 ```
@@ -495,6 +504,7 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
 | [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md) | 领域术语 |
 | [`agent-runtime/adr/`](agent-runtime/adr) | 15 篇决策记录 |
 | [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md) | 三步接入、公开面、路由与技能配置及出口标准的复跑步骤 |
+| [`agent-runtime/upgrade-and-rollback.md`](agent-runtime/upgrade-and-rollback.md) | 从 V9 升级、停机核查、排空、备份与隔离回退 Runbook |
 | [`agent-runtime/scenario-coverage.md`](agent-runtime/scenario-coverage.md) | 一期 25 个回归场景、二期审批与回归场景到测试的映射 |
 | [`agent-runtime/invariant-coverage.md`](agent-runtime/invariant-coverage.md) | 一期十条不变量、二期新增不变量与错误影响范围三条规则 |
 | [`agent-runtime/phase-1-delivery-summary.md`](agent-runtime/phase-1-delivery-summary.md) | 一期交付总结 |
