@@ -2790,6 +2790,24 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 登记一个模型渠道的有效配置描述符：输入字符预算按上下文窗口换算，投影策略版本取当前实现版本。
+         *
+         * @param channel             渠道名
+         * @param model               实际模型名
+         * @param reasoningEffort     思考强度，未配置时为空
+         * @param temperature         采样温度，未配置时为空
+         * @param maxOutputTokens     最大输出 token 数，未配置时为空
+         * @param contextWindowTokens 上下文窗口 token 数
+         * @return 自身，便于链式调用
+         */
+        public Builder channelConfig(String channel, String model, String reasoningEffort, Double temperature,
+                Integer maxOutputTokens, int contextWindowTokens) {
+            return channelConfig(new ModelChannelConfig(channel, model, reasoningEffort, temperature, maxOutputTokens,
+                    contextWindowTokens, ModelInputAssembler.charBudget(contextWindowTokens),
+                    ModelInputAssembler.PROJECTION_STRATEGY_VERSION));
+        }
+
+        /**
          * 登记按钉住的渠道配置还原模型端口的工厂；跨实例接管时内核按快照里的配置向它要模型端口。
          *
          * @param factory 渠道工厂
