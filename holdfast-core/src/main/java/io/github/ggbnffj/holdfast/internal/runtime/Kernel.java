@@ -377,8 +377,32 @@ public final class Kernel implements AgentClient {
     /** 配额存储不可用时按失败关闭拒绝的说明。 */
     private static final String QUOTA_UNAVAILABLE = "配额存储不可用，按失败关闭拒绝受理";
 
+    /** 临时预占凭据已被过期回收或释放，拒绝受理的说明；与存储故障不同，失败放行也不放行。 */
+    private static final String QUOTA_RESERVATION_EXPIRED = "临时配额预占已失效，拒绝受理";
+
+    /** 执行存储不具备配额绑定确认能力、配额又启用时拒绝受理的说明。 */
+    private static final String QUOTA_BINDING_UNSUPPORTED = "启用了配额，但执行存储不具备配额绑定确认能力，拒绝受理";
+
+    /** 配额存储不具备临时预占过期回收能力、配额又启用时拒绝受理的说明。 */
+    private static final String QUOTA_EXPIRY_UNSUPPORTED = "启用了配额，但配额存储不具备临时预占过期回收能力，拒绝受理";
+
     /** 结算配额用量失败时记录的说明。 */
     private static final String QUOTA_SETTLE_FAILED = "结算配额用量失败，已记录的运行不受影响";
+
+    /** 过期配额预占扫描的批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_EXPIRY_BATCH = 100;
+
+    /** 扫描过期临时预占列表失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_SCAN_FAILED = "扫描过期配额预占失败，保留待核对：";
+
+    /** 核对过期临时预占关联失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_CHECK_FAILED = "核对过期配额预占关联失败，保留待核对：";
+
+    /** 释放过期临时预占失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_RELEASE_FAILED = "释放过期配额预占失败，保留待核对：";
+
+    /** 还没有扫描过过期配额预占的标记。 */
+    private static final long NEVER_SCANNED = -1L;
 
     /** 执行存储。 */
     private final ExecutionStore store;
@@ -442,6 +466,9 @@ public final class Kernel implements AgentClient {
 
     /** 上次清理旧配额数据的单调时钟读数，零表示还没清理过。 */
     private final AtomicLong lastQuotaSweep = new AtomicLong();
+
+    /** 上次扫描过期配额预占的单调时钟读数，负数表示还没扫描过。 */
+    private final AtomicLong lastQuotaExpiryScan = new AtomicLong(NEVER_SCANNED);
 
     /** 是否自动接管租约过期的运行。 */
     private final boolean recoveryEnabled;
@@ -936,7 +963,7 @@ public final class Kernel implements AgentClient {
         Instant now = clock.now();
         String reservationId = reserveQuotaBeforeAdmission(callerRef, scopeRef, now);
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
-                configHash, input, now, scopeRef);
+                configHash, input, now, scopeRef, null, 0L, reservationId);
         AdmissionResult result;
         try {
             result = store.admitRun(session.sessionId(), draft, queueLimit);
@@ -1123,12 +1150,13 @@ public final class Kernel implements AgentClient {
     /**
      * 受理写库前原子预占配额：先用临时凭据占住运行次数、估算 token 与并发名额，写库后再绑定到运行标识。
      * 超限或存储不可用且不允许放行时直接拒绝，不写任何运行行；存储故障允许放行时退回无预占。
+     * 两个存储不具备配额恢复要求的能力时同样在写库前拒绝并说明差距，不退回到没有绑定确认或临时预占永不回收的旧行为。
      *
      * @param callerRef 调用者标识
      * @param scopeRef  作用域引用
      * @param now       本次受理时刻，同时作为运行受理时间与周期折算依据
      * @return 临时预占凭据，没有预占时为空
-     * @throws AdmissionRejectedException 配额超限或存储不可用且不允许放行
+     * @throws AdmissionRejectedException 配额超限、存储不可用且不允许放行，或存储不具备配额能力
      */
     private String reserveQuotaBeforeAdmission(String callerRef, String scopeRef, Instant now) {
         if (!quotaPolicy.enabled() || ReplayEngine.isReplayMarked(scopeRef)) {
@@ -1138,10 +1166,18 @@ public final class Kernel implements AgentClient {
             rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
             return null;
         }
+        if (!store.supportsQuotaBinding()) {
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_BINDING_UNSUPPORTED);
+            return null;
+        }
+        if (!quotaStore.supportsTemporaryExpiry()) {
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_EXPIRY_UNSUPPORTED);
+            return null;
+        }
         String reservationId = "quota-" + UUID.randomUUID();
         QuotaStore.Request request = new QuotaStore.Request(reservationId, quotaKey(scopeRef, callerRef),
                 callerRef, quotaPolicy.periodStart(now), quotaPolicy.estimatedTokens(), quotaPolicy.maxRuns(),
-                quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency());
+                quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency(), now.plus(quotaPolicy.temporaryTtl()));
         QuotaStore.Decision decision;
         try {
             decision = quotaStore.reserve(request);
@@ -1161,29 +1197,75 @@ public final class Kernel implements AgentClient {
                     ? QUOTA_RATE_LIMITED : QUOTA_BUDGET_EXHAUSTED;
             rejectQuota(reason, message);
         }
-        return reservationId;
+        return decision.reservation() == null ? reservationId : decision.reservation().reservationId();
     }
 
     /**
-     * 把临时预占凭据绑定到刚写入的运行标识。绑定失败时先释放临时预占：失败放行只记日志继续，
-     * 失败关闭则丢弃刚写入的排队运行并拒绝受理。
+     * 把临时预占凭据绑定到刚写入的运行标识，并把运行的配额绑定态从等待绑定改为已绑定。
+     *
+     * 语义说明：
+     * 凭据已经被过期回收或释放时，不论失败关闭还是显式放行都拒绝受理并丢弃刚写入的排队运行：已失效的凭据
+     * 不得使运行获得派发资格，这不是存储故障，显式放行只针对存储故障。只有配额存储读写失败才按故障姿态处理：
+     * 失败放行记日志并把运行标记为无配额可执行；失败关闭丢弃刚写入的排队运行并拒绝受理。
+     * 绑定成功但确认绑定态失败时，失败关闭按已绑定的运行标识释放预占后丢弃并拒绝，失败放行则尝试清掉等待绑定态。
      *
      * @param reservationId 临时预占凭据，没有预占时为空
      * @param record        刚写入的运行记录
+     * @throws AdmissionRejectedException 凭据已失效，或存储故障且不允许放行
      */
     private void bindQuotaReservation(String reservationId, RunRecord record) {
         if (reservationId == null || quotaStore == null) {
             return;
         }
+        boolean bound;
         try {
-            quotaStore.bind(reservationId, record.runId().value());
+            bound = quotaStore.bindIfPresent(reservationId, record.runId().value());
         } catch (RuntimeException exception) {
             releaseQuotaReservation(reservationId, record.callerRef(), record.scopeRef(), record.createdAt());
             if (quotaPolicy.failOpen()) {
-                LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续：" + exception.getMessage());
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续："
+                        + exception.getClass().getSimpleName());
+                markQuotaExecutableWithoutQuota(record);
                 return;
             }
             rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            return;
+        }
+        if (!bound) {
+            LOGGER.warn(QUOTA_RESERVATION_EXPIRED + "：" + record.runId().value());
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_RESERVATION_EXPIRED);
+            return;
+        }
+        try {
+            if (!store.markQuotaBound(record.runId())) {
+                throw new StorageException("确认配额绑定失败：运行不在等待绑定态");
+            }
+        } catch (RuntimeException exception) {
+            releaseQuota(record);
+            if (quotaPolicy.failOpen()) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，确认配额绑定失败，按放行继续："
+                        + exception.getClass().getSimpleName());
+                markQuotaExecutableWithoutQuota(record);
+                return;
+            }
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+        }
+    }
+
+    /**
+     * 显式放行时把运行从等待绑定改为无配额可执行，避免等待绑定的运行被调度保护挡在队列里。
+     * 只在配额存储故障且策略为显式放行时调用；凭据已失效的运行在调用前已经被拒绝，不会走到这里。
+     *
+     * @param record 运行记录
+     */
+    private void markQuotaExecutableWithoutQuota(RunRecord record) {
+        try {
+            if (!store.clearQuotaBinding(record.runId())) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，清除等待绑定态未生效，运行不会被调度");
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，清除等待绑定态失败，运行不会被调度："
+                    + exception.getClass().getSimpleName());
         }
     }
 
@@ -1402,6 +1484,74 @@ public final class Kernel implements AgentClient {
         }
         sweepReplayMaterials();
         sweepQuotaUsage();
+        sweepExpiredQuotaIfDue();
+    }
+
+    /**
+     * 按扫描间隔 S 触发一次过期临时预占的核对与回收，最多每 S 一次。扫描失败或无法判断的凭据保留待核对，
+     * 下一个扫描周期重试。
+     */
+    private void sweepExpiredQuotaIfDue() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return;
+        }
+        long now = clock.nanoTime();
+        long interval = quotaPolicy.expiryScanInterval().toNanos();
+        long last = lastQuotaExpiryScan.get();
+        if (last != NEVER_SCANNED && now - last < interval) {
+            return;
+        }
+        if (!lastQuotaExpiryScan.compareAndSet(last, now)) {
+            return;
+        }
+        sweepExpiredQuotaReservations();
+    }
+
+    /**
+     * 扫描一批已经到期的临时预占凭据：先在运行存储按持久关联核对是否已经形成运行，有运行则不回收，留给恢复路径补绑；
+     * 确认没有运行后在配额存储按凭据自己保存的作用域与原周期条件释放，重复或并发扫描至多退还一次。
+     * 运行存储无法判断或两端存储异常时保留待核对，只记低基数诊断，不打印正文或凭据；单项异常不阻塞其他项。
+     *
+     * @return 本次实际退还的预占数
+     */
+    int sweepExpiredQuotaReservations() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        Instant now = clock.now();
+        List<String> expired;
+        try {
+            expired = quotaStore.expiredTemporaryReservations(now, QUOTA_EXPIRY_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_EXPIRY_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (expired == null || expired.isEmpty()) {
+            return 0;
+        }
+        int released = 0;
+        for (String reservationId : expired) {
+            if (reservationId == null) {
+                continue;
+            }
+            try {
+                Optional<RunRecord> linked = store.runByQuotaReservation(reservationId);
+                if (linked.isPresent()) {
+                    continue;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_EXPIRY_CHECK_FAILED + exception.getClass().getSimpleName());
+                continue;
+            }
+            try {
+                if (quotaStore.releaseExpiredTemporary(reservationId, now)) {
+                    released++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_EXPIRY_RELEASE_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return released;
     }
 
     /**

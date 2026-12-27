@@ -13,6 +13,7 @@ import io.github.ggbnffj.holdfast.internal.port.InMemoryQuotaStore;
 import io.github.ggbnffj.holdfast.internal.port.ManualExecutor;
 import io.github.ggbnffj.holdfast.internal.port.ScriptedFakeModel;
 import io.github.ggbnffj.holdfast.internal.port.VirtualClock;
+import io.github.ggbnffj.holdfast.port.QuotaBindingState;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 
@@ -310,6 +312,24 @@ class QuotaAdmissionTest {
     }
 
     @Test
+    void shouldFailOpenAndRunWithoutQuotaWhenTheStoreFailsWhileBinding() {
+        Kernel kernel = kernel(new QuotaPolicy(true, Duration.ofDays(1), 5, 1000L, 1, 100L,
+                QuotaPolicy.DEFAULT_RETENTION, true), executor, new BindFailingQuotaStore(quota));
+        model.willReply(ANSWER, USAGE);
+        AgentSession session = kernel.open(SessionSpec.of(AGENT_KEY, CALLER));
+
+        RunHandle handle = session.send(Message.of(QUESTION, "bind-open-1"));
+        executor.runAll();
+
+        assertThat(handle.outcome().toCompletableFuture().join().status()).isEqualTo(RunStatus.COMPLETED);
+        assertThat(model.requests()).hasSize(1);
+        assertThat(store.run(handle.runId()).orElseThrow().quotaBinding()).isEqualTo(QuotaBindingState.NONE);
+        QuotaUsage usage = quota.usage(CALLER, PERIOD).orElseThrow();
+        assertThat(usage.runs()).isZero();
+        assertThat(usage.tokens()).isZero();
+    }
+
+    @Test
     void shouldReleaseQuotaAndDiscardTheRunWhenSchedulingFails() {
         Executor failing = task -> {
             throw new IllegalStateException("调度器已停止");
@@ -385,7 +405,7 @@ class QuotaAdmissionTest {
         }
 
         /**
-         * 记录绑定的运行标识并委托。
+         * 记录绑定的运行标识并委托。接口说明见配额存储。
          *
          * @param reservationId 临时预占凭据
          * @param runId         运行标识
@@ -394,6 +414,53 @@ class QuotaAdmissionTest {
         public void bind(String reservationId, String runId) {
             boundRunId = runId;
             delegate.bind(reservationId, runId);
+        }
+
+        /**
+         * 记录绑定的运行标识并委托，内核受理走的是这条可区分凭据失效的绑定。
+         *
+         * @param reservationId 临时预占凭据
+         * @param runId         运行标识
+         * @return 被委托的结论
+         */
+        @Override
+        public boolean bindIfPresent(String reservationId, String runId) {
+            boundRunId = runId;
+            return delegate.bindIfPresent(reservationId, runId);
+        }
+
+        /**
+         * 委托能力探测。接口说明见配额存储。
+         *
+         * @return 被委托存储是否具备临时预占过期回收能力
+         */
+        @Override
+        public boolean supportsTemporaryExpiry() {
+            return delegate.supportsTemporaryExpiry();
+        }
+
+        /**
+         * 委托列出到期凭据。接口说明见配额存储。
+         *
+         * @param now   当前时刻
+         * @param limit 最多取几条
+         * @return 被委托的到期凭据
+         */
+        @Override
+        public List<String> expiredTemporaryReservations(Instant now, int limit) {
+            return delegate.expiredTemporaryReservations(now, limit);
+        }
+
+        /**
+         * 委托条件释放。接口说明见配额存储。
+         *
+         * @param reservationId 临时预占凭据
+         * @param now           当前时刻
+         * @return 被委托的结论
+         */
+        @Override
+        public boolean releaseExpiredTemporary(String reservationId, Instant now) {
+            return delegate.releaseExpiredTemporary(reservationId, now);
         }
 
         /**
@@ -497,6 +564,40 @@ class QuotaAdmissionTest {
         @Override
         public void bind(String reservationId, String runId) {
             throw new StorageException("模拟的配额绑定故障");
+        }
+
+        /**
+         * 委托能力探测：这个替身模拟的是存储故障而不是旧适配器，所以沿用被委托存储的能力。
+         *
+         * @return 被委托存储是否具备临时预占过期回收能力
+         */
+        @Override
+        public boolean supportsTemporaryExpiry() {
+            return delegate.supportsTemporaryExpiry();
+        }
+
+        /**
+         * 委托列出到期凭据。接口说明见配额存储。
+         *
+         * @param now   当前时刻
+         * @param limit 最多取几条
+         * @return 被委托的到期凭据
+         */
+        @Override
+        public List<String> expiredTemporaryReservations(Instant now, int limit) {
+            return delegate.expiredTemporaryReservations(now, limit);
+        }
+
+        /**
+         * 委托条件释放。接口说明见配额存储。
+         *
+         * @param reservationId 临时预占凭据
+         * @param now           当前时刻
+         * @return 被委托的结论
+         */
+        @Override
+        public boolean releaseExpiredTemporary(String reservationId, Instant now) {
+            return delegate.releaseExpiredTemporary(reservationId, now);
         }
 
         /**

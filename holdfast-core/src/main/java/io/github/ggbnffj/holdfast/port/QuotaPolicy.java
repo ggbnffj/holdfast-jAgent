@@ -29,9 +29,15 @@ public final class QuotaPolicy {
     /** 默认的配额数据保留期。 */
     public static final Duration DEFAULT_RETENTION = Duration.ofDays(90);
 
+    /** 默认的临时预占有效期 T，独立于历史保留期。 */
+    public static final Duration DEFAULT_TEMPORARY_TTL = Duration.ofSeconds(120);
+
+    /** 默认的过期临时预占扫描间隔 S，独立于历史保留期。 */
+    public static final Duration DEFAULT_SCAN_INTERVAL = Duration.ofSeconds(30);
+
     /** 禁用的配额策略。 */
     private static final QuotaPolicy DISABLED = new QuotaPolicy(false, DEFAULT_PERIOD, 0, 0L, 0, 0L,
-            DEFAULT_RETENTION, false);
+            DEFAULT_RETENTION, false, DEFAULT_TEMPORARY_TTL, DEFAULT_SCAN_INTERVAL);
 
     /** 是否启用配额。 */
     private final boolean enabled;
@@ -57,8 +63,14 @@ public final class QuotaPolicy {
     /** 存储不可用时是否放行。 */
     private final boolean failOpen;
 
+    /** 临时预占有效期 T，独立于历史保留期。 */
+    private final Duration temporaryTtl;
+
+    /** 过期临时预占扫描间隔 S，独立于历史保留期。 */
+    private final Duration expiryScanInterval;
+
     /**
-     * 用全部参数构造。
+     * 用旧的全部参数构造，临时预占有效期与扫描间隔取默认值。
      *
      * @param enabled         是否启用
      * @param period          周期长度
@@ -71,6 +83,27 @@ public final class QuotaPolicy {
      */
     public QuotaPolicy(boolean enabled, Duration period, int maxRuns, long maxTokens, int maxConcurrency,
             long estimatedTokens, Duration retention, boolean failOpen) {
+        this(enabled, period, maxRuns, maxTokens, maxConcurrency, estimatedTokens, retention, failOpen,
+                DEFAULT_TEMPORARY_TTL, DEFAULT_SCAN_INTERVAL);
+    }
+
+    /**
+     * 用全部参数构造。
+     *
+     * @param enabled            是否启用
+     * @param period             周期长度
+     * @param maxRuns            每周期运行次数上限
+     * @param maxTokens          每周期 token 上限
+     * @param maxConcurrency     并发运行上限
+     * @param estimatedTokens    受理时预占的 token 估算
+     * @param retention          旧周期数据的保留期
+     * @param failOpen           存储不可用时是否放行
+     * @param temporaryTtl       临时预占有效期 T
+     * @param expiryScanInterval 过期临时预占扫描间隔 S
+     */
+    public QuotaPolicy(boolean enabled, Duration period, int maxRuns, long maxTokens, int maxConcurrency,
+            long estimatedTokens, Duration retention, boolean failOpen, Duration temporaryTtl,
+            Duration expiryScanInterval) {
         this.enabled = enabled;
         this.period = Objects.requireNonNull(period, "配额周期不能为空");
         if (period.isZero() || period.isNegative()) {
@@ -88,6 +121,14 @@ public final class QuotaPolicy {
         this.estimatedTokens = estimatedTokens;
         this.retention = Objects.requireNonNull(retention, "配额保留期不能为空");
         this.failOpen = failOpen;
+        this.temporaryTtl = Objects.requireNonNull(temporaryTtl, "临时预占有效期不能为空");
+        if (temporaryTtl.isZero() || temporaryTtl.isNegative()) {
+            throw new IllegalArgumentException("临时预占有效期必须为正数，实际是 " + temporaryTtl);
+        }
+        this.expiryScanInterval = Objects.requireNonNull(expiryScanInterval, "过期预占扫描间隔不能为空");
+        if (expiryScanInterval.isZero() || expiryScanInterval.isNegative()) {
+            throw new IllegalArgumentException("过期预占扫描间隔必须为正数，实际是 " + expiryScanInterval);
+        }
     }
 
     /**
@@ -169,6 +210,24 @@ public final class QuotaPolicy {
      */
     public boolean failOpen() {
         return failOpen;
+    }
+
+    /**
+     * 临时预占有效期 T，独立于历史保留期。
+     *
+     * @return 有效期
+     */
+    public Duration temporaryTtl() {
+        return temporaryTtl;
+    }
+
+    /**
+     * 过期临时预占扫描间隔 S，独立于历史保留期。
+     *
+     * @return 扫描间隔
+     */
+    public Duration expiryScanInterval() {
+        return expiryScanInterval;
     }
 
     /**

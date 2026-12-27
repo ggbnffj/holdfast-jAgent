@@ -43,6 +43,9 @@ class Phase2SchemaScriptTest {
     /** 回放报告升级脚本文件名。 */
     private static final String REPLAY_REPORT_SCRIPT = "V9__replay_report.sql";
 
+    /** 配额绑定与临时预占过期升级脚本文件名。 */
+    private static final String QUOTA_BINDING_SCRIPT = "V10__quota_binding.sql";
+
     /** 两个方言的脚本目录。 */
     private static final String[] DIALECTS = {"mysql", "postgresql"};
 
@@ -127,6 +130,21 @@ class Phase2SchemaScriptTest {
                     .contains("mysql".equals(dialect) ? "LONGTEXT" : "TEXT");
             assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
                     .contains("VALUES (9");
+        }
+    }
+
+    @Test
+    void shouldCoverTheQuotaBindingColumnsAndIndexesInBothDialects() {
+        for (String dialect : DIALECTS) {
+            String content = read(dialect, QUOTA_BINDING_SCRIPT);
+            assertThat(content).as(dialect + " 脚本缺少运行行配额关联列").contains("_run")
+                    .contains("quota_reservation_id").contains("quota_bind_state");
+            assertThat(content).as(dialect + " 脚本缺少运行行配额关联唯一索引").contains("_run_quota_res_idx");
+            assertThat(content).as(dialect + " 脚本缺少配额租约临时标记与过期列").contains("_quota_lease")
+                    .contains("temporary").contains("expires_at");
+            assertThat(content).as(dialect + " 脚本缺少过期扫描索引").contains("_quota_lease_expiry_idx");
+            assertThat(content).as(dialect + " 脚本缺少版本记录").contains("_schema_version")
+                    .contains("VALUES (10");
         }
     }
 

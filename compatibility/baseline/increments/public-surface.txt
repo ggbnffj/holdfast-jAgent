@@ -1,3 +1,8 @@
 property holdfast.models.*.max-output-tokens
 property holdfast.models.*.reasoning-effort
 property holdfast.models.*.temperature
+# ticket 02：运行行上的配额绑定态（NONE、PENDING、BOUND），不是新的运行状态机状态。
+class io.github.ggbnffj.holdfast.port.QuotaBindingState
+# ticket 02：临时预占有效期 T 与过期扫描间隔 S，独立于历史保留期，必须为正数。
+property holdfast.quota.temporary-ttl
+property holdfast.quota.scan-interval

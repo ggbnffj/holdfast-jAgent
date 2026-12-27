@@ -1,1 +1,33 @@
 # holdfast-core 公开签名兼容增量：只登记新增的类型、成员或方法。
+# ticket 02：全部是加法。运行记录与受理内容新增可空的临时预占凭据和绑定态，旧构造保留并等价于无配额；
+# 两个存储端口的新方法都是默认方法，旧适配器不用改源码；配额策略新增临时预占有效期与扫描间隔，旧构造取默认值。
+component io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft quotaReservationId:java.lang.String
+component io.github.ggbnffj.holdfast.port.QuotaStore$Request expiresAt:java.time.Instant
+component io.github.ggbnffj.holdfast.port.RunRecord quotaBinding:io.github.ggbnffj.holdfast.port.QuotaBindingState
+component io.github.ggbnffj.holdfast.port.RunRecord quotaReservationId:java.lang.String
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState BOUND
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState NONE
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState PENDING
+constructor io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft(java.lang.String,java.lang.String,io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,java.time.Instant,java.lang.String,io.github.ggbnffj.holdfast.port.RunId,long,java.lang.String) public
+constructor io.github.ggbnffj.holdfast.port.QuotaPolicy(boolean,java.time.Duration,int,long,int,long,java.time.Duration,boolean,java.time.Duration,java.time.Duration) public
+constructor io.github.ggbnffj.holdfast.port.QuotaStore$Request(java.lang.String,java.lang.String,java.lang.String,java.time.Instant,long,int,long,int,java.time.Instant) public
+constructor io.github.ggbnffj.holdfast.port.RunRecord(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.SessionId,io.github.ggbnffj.holdfast.port.RunStatus,java.lang.String,java.lang.String,io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,io.github.ggbnffj.holdfast.port.FinishCause,int,int,io.github.ggbnffj.holdfast.port.Usage,java.time.Instant,java.time.Instant,java.lang.String,io.github.ggbnffj.holdfast.port.RunId,long,java.lang.String,io.github.ggbnffj.holdfast.port.QuotaBindingState) public
+field io.github.ggbnffj.holdfast.port.QuotaPolicy DEFAULT_SCAN_INTERVAL:java.time.Duration public static final
+field io.github.ggbnffj.holdfast.port.QuotaPolicy DEFAULT_TEMPORARY_TTL:java.time.Duration public static final
+method io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft.quotaReservationId():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ExecutionStore.clearQuotaBinding(io.github.ggbnffj.holdfast.port.RunId):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.markQuotaBound(io.github.ggbnffj.holdfast.port.RunId):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.runByQuotaReservation(java.lang.String):java.util.Optional<io.github.ggbnffj.holdfast.port.RunRecord> public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.supportsQuotaBinding():boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaBindingState.valueOf(java.lang.String):io.github.ggbnffj.holdfast.port.QuotaBindingState public static
+method io.github.ggbnffj.holdfast.port.QuotaBindingState.values():io.github.ggbnffj.holdfast.port.QuotaBindingState[] public static
+method io.github.ggbnffj.holdfast.port.QuotaPolicy.expiryScanInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.port.QuotaPolicy.temporaryTtl():java.time.Duration public
+method io.github.ggbnffj.holdfast.port.QuotaStore$Request.expiresAt():java.time.Instant public
+method io.github.ggbnffj.holdfast.port.QuotaStore.bindIfPresent(java.lang.String,java.lang.String):boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.expiredTemporaryReservations(java.time.Instant,int):java.util.List<java.lang.String> public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.releaseExpiredTemporary(java.lang.String,java.time.Instant):boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.supportsTemporaryExpiry():boolean public default
+method io.github.ggbnffj.holdfast.port.RunRecord.quotaBinding():io.github.ggbnffj.holdfast.port.QuotaBindingState public
+method io.github.ggbnffj.holdfast.port.RunRecord.quotaReservationId():java.lang.String public
+type io.github.ggbnffj.holdfast.port.QuotaBindingState kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.port.QuotaBindingState> implements=- permits=-
