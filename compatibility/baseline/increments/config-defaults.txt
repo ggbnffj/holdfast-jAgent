@@ -3,3 +3,6 @@ holdfast.models.*.reasoning-effort=(none)
 holdfast.models.*.temperature=(none)
 holdfast.models.*.api-keys=[]
 holdfast.models.*.credential-failover=false
+# ticket 02：临时预占有效期 T 默认 120 秒，过期扫描间隔 S 默认 30 秒。
+holdfast.quota.temporary-ttl=PT2M
+holdfast.quota.scan-interval=PT30S

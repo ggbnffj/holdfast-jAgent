@@ -105,6 +105,7 @@ class io.github.ggbnffj.holdfast.port.ModelMessage
 class io.github.ggbnffj.holdfast.port.ModelPort
 class io.github.ggbnffj.holdfast.port.ModelPriceTable
 class io.github.ggbnffj.holdfast.port.ModelRequest
+class io.github.ggbnffj.holdfast.port.QuotaBindingState
 class io.github.ggbnffj.holdfast.port.QuotaPolicy
 class io.github.ggbnffj.holdfast.port.QuotaStore
 class io.github.ggbnffj.holdfast.port.QuotaUsage
@@ -234,8 +235,8 @@ class io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry
 # 遥测开关：默认开启。
 property holdfast.telemetry.enabled
 
-# 配额：默认关闭；受理写库后、调度前原子预占，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
-# 存储故障默认拒绝。两存储同一事务列为 1.0 建议。
+# 配额：默认关闭；受理写库前原子预占，写库后绑定到运行标识，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
+# 存储故障默认拒绝。临时预占有效期 T 默认 120 秒、过期扫描间隔 S 默认 30 秒，都独立于历史保留期，必须为正数。
 property holdfast.quota.enabled
 property holdfast.quota.period
 property holdfast.quota.default-tokens
@@ -244,6 +245,8 @@ property holdfast.quota.default-concurrency
 property holdfast.quota.estimate-tokens
 property holdfast.quota.retention
 property holdfast.quota.fail-open
+property holdfast.quota.temporary-ttl
+property holdfast.quota.scan-interval
 
 # Redis 唤醒：默认关闭；只广播会话标识与顺序号，数据库仍是唯一事实源。
 property holdfast.redis.enabled

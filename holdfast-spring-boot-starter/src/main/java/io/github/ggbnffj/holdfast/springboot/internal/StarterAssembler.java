@@ -714,8 +714,10 @@ public final class StarterAssembler {
         int concurrency = integer(quota.defaultConcurrency(), 0);
         long estimate = quota.estimateTokens() == null ? DEFAULT_QUOTA_ESTIMATE : quota.estimateTokens();
         Duration retention = duration(quota.retention(), DEFAULT_QUOTA_RETENTION);
+        Duration temporaryTtl = duration(quota.temporaryTtl(), QuotaPolicy.DEFAULT_TEMPORARY_TTL);
+        Duration scanInterval = duration(quota.scanInterval(), QuotaPolicy.DEFAULT_SCAN_INTERVAL);
         return new QuotaPolicy(true, period, runs, tokens, concurrency, estimate, retention,
-                bool(quota.failOpen(), false));
+                bool(quota.failOpen(), false), temporaryTtl, scanInterval);
     }
 
     /**

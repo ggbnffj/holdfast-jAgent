@@ -11,3 +11,9 @@ method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.maxOutputTokens():java.lang.Integer public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.reasoningEffort():java.lang.String public
 method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$ModelProperties.temperature():java.lang.Double public
+# ticket 02：配额配置新增临时预占有效期 T 与过期扫描间隔 S 两项可选时长；原八参构造保留为显式构造。
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties scanInterval:java.time.Duration
+component io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties temporaryTtl:java.time.Duration
+constructor io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties(java.lang.Boolean,java.lang.String,java.lang.Long,java.lang.Integer,java.lang.Integer,java.lang.Long,java.time.Duration,java.lang.Boolean,java.time.Duration,java.time.Duration) public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.scanInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.springboot.HoldfastProperties$QuotaProperties.temporaryTtl():java.time.Duration public

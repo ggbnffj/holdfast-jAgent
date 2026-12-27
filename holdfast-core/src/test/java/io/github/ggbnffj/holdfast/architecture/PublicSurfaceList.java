@@ -76,6 +76,8 @@ public final class PublicSurfaceList {
             "holdfast.quota.estimate-tokens",
             "holdfast.quota.retention",
             "holdfast.quota.fail-open",
+            "holdfast.quota.temporary-ttl",
+            "holdfast.quota.scan-interval",
             "holdfast.redis.enabled",
             "holdfast.redis.address",
             "holdfast.redis.password",

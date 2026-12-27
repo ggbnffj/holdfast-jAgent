@@ -56,7 +56,8 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
         approval = approval == null ? new ApprovalProperties(null, null) : approval;
         replay = replay == null ? new ReplayProperties(null) : replay;
         dag = dag == null ? new DagProperties(null) : dag;
-        quota = quota == null ? new QuotaProperties(null, null, null, null, null, null, null, null) : quota;
+        quota = quota == null
+                ? new QuotaProperties(null, null, null, null, null, null, null, null, null, null) : quota;
         redis = redis == null ? new RedisProperties(null, null, null, null, null, null, null) : redis;
         tracing = tracing == null ? new TracingProperties(null) : tracing;
         blob = blob == null ? new BlobProperties(null, null) : blob;
@@ -335,10 +336,37 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
 
     /**
      * 配额配置：周期默认按天，存储不可用时默认 fail-closed；限额为空表示这一维不限制。
-     * 受理写库后、调度前按估算 token 原子预占，运行结束按实际用量结算；拒绝或调度失败时释放预占。
+     * 受理写库前按估算 token 原子预占，写库后绑定到运行标识，运行结束按实际用量结算；拒绝或调度失败时释放预占。
+     * 临时预占有效期与过期扫描间隔独立于历史保留期，缺省分别取 120 秒与 30 秒，必须为正数。
      */
     public record QuotaProperties(Boolean enabled, String period, Long defaultTokens, Integer defaultRuns,
-            Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen) {
+            Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen,
+            Duration temporaryTtl, Duration scanInterval) {
+
+        /**
+         * 规范构造显式标注构造绑定，旧构造只供代码直接调用。
+         */
+        @ConstructorBinding
+        public QuotaProperties {
+        }
+
+        /**
+         * 不带临时预占有效期与扫描间隔的旧构造，兼容旧调用方；两项取空，由装配取默认值。
+         *
+         * @param enabled           是否启用
+         * @param period            周期
+         * @param defaultTokens     默认 token 上限
+         * @param defaultRuns       默认运行次数上限
+         * @param defaultConcurrency 默认并发上限
+         * @param estimateTokens    估算 token
+         * @param retention         保留期
+         * @param failOpen          存储故障是否放行
+         */
+        public QuotaProperties(Boolean enabled, String period, Long defaultTokens, Integer defaultRuns,
+                Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen) {
+            this(enabled, period, defaultTokens, defaultRuns, defaultConcurrency, estimateTokens, retention, failOpen,
+                    null, null);
+        }
     }
 
     /**

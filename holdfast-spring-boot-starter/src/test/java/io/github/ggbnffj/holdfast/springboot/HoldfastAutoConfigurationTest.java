@@ -18,6 +18,7 @@ import io.github.ggbnffj.holdfast.internal.governance.ToolCatalog;
 import io.github.ggbnffj.holdfast.internal.governance.ToolExecutor;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.port.InMemoryExecutionStore;
+import io.github.ggbnffj.holdfast.internal.port.InMemoryQuotaStore;
 import io.github.ggbnffj.holdfast.internal.port.SystemClock;
 import io.github.ggbnffj.holdfast.internal.runtime.TelemetryDispatcher;
 import io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry;
@@ -25,6 +26,7 @@ import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunRecord;
 import io.github.ggbnffj.holdfast.port.RunStatus;
@@ -298,6 +300,61 @@ class HoldfastAutoConfigurationTest {
                     assertThat(properties.tablesPrefix()).isEqualTo("custom_");
                     assertThat(properties.telemetry().enabled()).isFalse();
                     assertThat(properties.agents().get("assistant").whenBusy()).isEqualTo("steer");
+                });
+    }
+
+    @Test
+    void shouldBindQuotaTemporaryTtlAndScanInterval() {
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(QuotaStore.class, InMemoryQuotaStore::new)
+                .withPropertyValues("holdfast.quota.enabled=true",
+                        "holdfast.quota.period=day",
+                        "holdfast.quota.default-runs=1",
+                        "holdfast.quota.default-concurrency=1",
+                        "holdfast.quota.estimate-tokens=10",
+                        "holdfast.quota.temporary-ttl=45s",
+                        "holdfast.quota.scan-interval=15s")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+                    assertThat(properties.quota().enabled()).isTrue();
+                    assertThat(properties.quota().temporaryTtl()).isEqualTo(Duration.ofSeconds(45));
+                    assertThat(properties.quota().scanInterval()).isEqualTo(Duration.ofSeconds(15));
+                });
+    }
+
+    @Test
+    void shouldUsePositiveDefaultsWhenQuotaTemporaryTtlAndScanIntervalAreOmitted() {
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(QuotaStore.class, InMemoryQuotaStore::new)
+                .withPropertyValues("holdfast.quota.enabled=true", "holdfast.quota.default-runs=1")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    HoldfastProperties properties = context.getBean(HoldfastProperties.class);
+                    assertThat(properties.quota().temporaryTtl()).isNull();
+                    assertThat(properties.quota().scanInterval()).isNull();
+                });
+    }
+
+    @Test
+    void shouldRejectNonPositiveQuotaTemporaryTtl() {
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(QuotaStore.class, InMemoryQuotaStore::new)
+                .withPropertyValues("holdfast.quota.enabled=true", "holdfast.quota.temporary-ttl=0s")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("临时预占有效期");
+                });
+    }
+
+    @Test
+    void shouldRejectNonPositiveQuotaScanInterval() {
+        runner.withPropertyValues(modelAndAgent())
+                .withBean(QuotaStore.class, InMemoryQuotaStore::new)
+                .withPropertyValues("holdfast.quota.enabled=true", "holdfast.quota.scan-interval=-1s")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("扫描间隔");
                 });
     }
 

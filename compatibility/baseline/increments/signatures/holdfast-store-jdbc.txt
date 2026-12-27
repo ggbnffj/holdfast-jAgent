@@ -1,1 +1,6 @@
 # holdfast-store-jdbc 公开签名兼容增量：只登记新增的类型、成员或方法。
+# ticket 02：全部是加法。JDBC 配额存储覆盖了端口上新增的临时预占过期与可区分失效的绑定方法。
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.bindIfPresent(java.lang.String,java.lang.String):boolean public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.expiredTemporaryReservations(java.time.Instant,int):java.util.List<java.lang.String> public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.releaseExpiredTemporary(java.lang.String,java.time.Instant):boolean public
+method io.github.ggbnffj.holdfast.store.jdbc.JdbcQuotaStore.supportsTemporaryExpiry():boolean public

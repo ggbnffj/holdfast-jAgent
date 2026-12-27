@@ -52,6 +52,17 @@
 | I18 | 配额存储不可用时 fail-closed；配额超限时不写任何运行行，调度失败释放预占 | `QuotaAdmissionTest#shouldFailClosedWhenQuotaStoreIsUnavailable`、`QuotaAdmissionTest#shouldReleaseQuotaAndDiscardTheRunWhenSchedulingFails`、`QuotaAdmissionTest#shouldNotWriteAnyRunWhenQuotaIsExceeded`、`QuotaAdmissionTest#shouldReserveQuotaBeforeWritingTheRun` | 预占在受理写库前进行，写库后把临时凭据绑定到运行标识；失败路径不留下可被巡检调度的孤儿运行 |
 | I19 | Redis 只做跨实例唤醒，不影响正确性；发布失败与重复信号可降级 | `RedisEventBroadcastTest#shouldPublishOnlyTheSessionIdAndSequence`、`RedisEventBroadcastTest#shouldWakeAnotherInstanceAcrossTheSharedHub`、`RedisEventBroadcastTest#shouldCountDegradationWhenPublishingFails` | 广播只带会话标识与顺序号，数据库仍是唯一事实源；跨实例唤醒、重复/乱序与发布失败都不改变条目事实 |
 
+## 1.0 配额恢复不变量
+
+> holdfast 1.0 的 ticket 02 把临时预占与运行之间的关系做成可跨实例核对的持久事实。下表登记它新增的可验证不变量；
+> 引用的测试同样由 `InvariantCoverageTest` 校验存在。受理后补绑（ticket 03）与终态补结（ticket 04）另行登记。
+
+| 编号 | 不变量 | 测试 | 说明 |
+| --- | --- | --- | --- |
+| I20 | 没有运行的临时预占在 T 后获得核对资格、S 内被扫描，确认无运行后次数、估算 token 与并发名额一起按原作用域与原周期退还，至多退一次；已形成运行、无法判断或存储异常都不误退 | `QuotaExpiryRecoveryTest#shouldReturnRunsTokensAndConcurrencyWithinTPlusSForAnOrphanReservation`、`QuotaExpiryRecoveryTest#shouldRefundOnlyTheOriginalScopeAndPeriodAcrossPeriodBoundary`、`QuotaExpiryRecoveryTest#shouldGateTheExpiryScanByTheScanInterval`、`QuotaExpiryRecoveryTest#shouldDrainABacklogOfExpiredReservationsInBoundedBatches`、`QuotaExpiryRecoveryTest#shouldRefundExactlyOnceWhenTwoScannersRace`、`QuotaExpiryRecoveryTest#shouldNotReclaimAReservationThatAlreadyHasARunEvenWithoutRequestId`、`QuotaExpiryRecoveryTest#shouldNotReclaimBoundRunsAcrossTWhileQueued`、`QuotaExpiryRecoveryTest#shouldNotReclaimARunWaitingForApprovalAcrossT`、`QuotaExpiryRecoveryTest#shouldKeepTheLeaseWhenTheExecutionStoreCannotAnswerTheAssociation`、`QuotaExpiryRecoveryTest#shouldRetryFailedItemsWithoutBlockingOthersAndKeepUndeterminedOnes`、`AbstractQuotaStoreContract#shouldRefundAtMostOnceWhenTwoScannersReleaseTheSameExpiredLease`、`AbstractQuotaStoreContract#shouldNeverTreatALeaseWithoutAnExpiryAsExpired` | 过期只赋予核对资格：扫描器先在运行存储按持久关联查运行，查不到才在配额存储做条件释放；T 与 S 独立于历史保留期，扫描按批有界；内存、MySQL 与 PostgreSQL 跑同一套存储契约 |
+| I21 | 已失效的临时凭据不得使运行获得派发资格：回收赢了之后迟到的受理在失败关闭与显式放行下都以配额不可用拒绝、不写幽灵运行、模型与工具零调用；等待绑定的运行不参与调度、巡检与接管 | `QuotaExpiryRecoveryTest#shouldRefundOnceAndNeverDispatchWhenReclaimWinsAgainstALateAdmission`、`QuotaExpiryRecoveryTest#shouldRejectALateAdmissionUnderFailOpenWhenTheReservationWasAlreadyRefunded`、`QuotaExpiryRecoveryTest#shouldKeepAValidBindingWhenALateAdmissionRacesWithReclaim`、`AbstractQuotaStoreContract#shouldRefuseToBindAReservationThatWasAlreadyRefundedAsExpired`、`AbstractQuotaStoreContract#shouldEndUpWithEitherAValidBindingOrASingleRefundWhenTheyRace` | 绑定与条件释放在存储侧互斥，并发时只可能有效绑定或一次退还；凭据失效用返回值与存储故障区分开，显式放行只针对存储故障（`QuotaAdmissionTest#shouldFailOpenAndRunWithoutQuotaWhenTheStoreFailsWhileBinding`） |
+| I22 | 配额启用而存储不具备配额恢复能力时明确报告差距：受理在写库前以配额不可用拒绝并说明原因，不退回到旧行为；配额关闭时旧存储照常工作，旧适配器不用改源码 | `QuotaExpiryRecoveryTest#shouldRejectAdmissionsWhenTheExecutionStoreCannotConfirmQuotaBinding`、`QuotaExpiryRecoveryTest#shouldRejectAdmissionsWhenTheQuotaStoreCannotTrackTemporaryExpiry`、`QuotaExpiryRecoveryTest#shouldLeaveTheLegacyBehaviourUntouchedWhenQuotaIsDisabled`、`QuotaExpiryRecoveryTest#shouldKeepOldAdaptersLoadableThroughAdditiveDefaults` | 能力探测是两个存储端口上加法式的默认方法，默认不具备；新方法也是默认方法，旧适配器无需新增必填方法 |
+
 ## 14.4 回归场景
 
 一期回归场景与测试的对应关系维护在 `scenario-coverage.md`。`ScenarioCoverageTest` 校验一期场景齐全，且每个

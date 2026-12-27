@@ -174,6 +174,8 @@ class CompatibilityConfigDefaultsTest {
         values.put("holdfast.quota.estimate-tokens", String.valueOf(quota.estimatedTokens()));
         values.put("holdfast.quota.retention", text(quota.retention()));
         values.put("holdfast.quota.fail-open", String.valueOf(quota.failOpen()));
+        values.put("holdfast.quota.temporary-ttl", text(quota.temporaryTtl()));
+        values.put("holdfast.quota.scan-interval", text(quota.expiryScanInterval()));
         values.put("holdfast.redis.enabled", String.valueOf(conditionalDefault(HoldfastAutoConfiguration.class,
                 "holdfastEventBroadcast")));
         values.put("holdfast.redis.address", defaultRedisAddress());

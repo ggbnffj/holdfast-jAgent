@@ -32,12 +32,44 @@ import java.util.Optional;
  * @param scopeRef      宿主传入的租户或业务范围标识，不带时为空
  * @param resumeFromRunId 后继运行继承的原运行标识，不是后继运行时为空
  * @param resumeSeq     后继运行从哪一条条目之后继续，不是后继运行时为 0
+ * @param quotaReservationId 受理时关联的临时配额预占凭据，没有预占时为空
+ * @param quotaBinding  配额绑定态，没有预占时是无配额可执行
  * @author liushuo
  * @date 2026/12/05
  */
 public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, String callerRef, String requestId,
         ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
-        Usage usage, Instant createdAt, Instant finishedAt, String scopeRef, RunId resumeFromRunId, long resumeSeq) {
+        Usage usage, Instant createdAt, Instant finishedAt, String scopeRef, RunId resumeFromRunId, long resumeSeq,
+        String quotaReservationId, QuotaBindingState quotaBinding) {
+
+    /**
+     * 不带配额关联的运行记录，兼容一期与未启用配额的调用方。
+     *
+     * @param runId         运行标识
+     * @param sessionId     所属会话
+     * @param status        运行状态
+     * @param callerRef     调用者标识
+     * @param requestId     请求标识
+     * @param configHash    配置快照哈希
+     * @param input         用户输入
+     * @param finishCause   结束原因
+     * @param turnCount     已执行的回合数
+     * @param interruptions 被崩溃打断的次数
+     * @param usage         累计用量
+     * @param createdAt     受理时间
+     * @param finishedAt    结束时间
+     * @param scopeRef      作用域引用
+     * @param resumeFromRunId 后继运行继承的原运行标识
+     * @param resumeSeq     后继运行的续跑游标
+     */
+    public RunRecord(RunId runId, SessionId sessionId, RunStatus status, String callerRef, String requestId,
+            ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
+            Usage usage, Instant createdAt, Instant finishedAt, String scopeRef, RunId resumeFromRunId,
+            long resumeSeq) {
+        this(runId, sessionId, status, callerRef, requestId, configHash, input, finishCause, turnCount,
+                interruptions, usage, createdAt, finishedAt, scopeRef, resumeFromRunId, resumeSeq, null,
+                QuotaBindingState.NONE);
+    }
 
     /**
      * 不带续跑游标的运行记录，兼容一期与不是后继运行的调用方。
@@ -61,7 +93,8 @@ public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, Stri
             ConfigSnapshotHash configHash, String input, FinishCause finishCause, int turnCount, int interruptions,
             Usage usage, Instant createdAt, Instant finishedAt, String scopeRef) {
         this(runId, sessionId, status, callerRef, requestId, configHash, input, finishCause, turnCount,
-                interruptions, usage, createdAt, finishedAt, scopeRef, null, NO_RESUME_SEQ);
+                interruptions, usage, createdAt, finishedAt, scopeRef, null, NO_RESUME_SEQ, null,
+                QuotaBindingState.NONE);
     }
 
     /**
@@ -141,6 +174,15 @@ public record RunRecord(RunId runId, SessionId sessionId, RunStatus status, Stri
         }
         if (resumeFromRunId != null && resumeSeq < 1L) {
             throw new IllegalArgumentException(RESUME_SEQ_INVALID + resumeSeq);
+        }
+        if (quotaReservationId != null && quotaReservationId.isBlank()) {
+            throw new IllegalArgumentException("配额预占凭据不能为空白");
+        }
+        if (quotaBinding == null) {
+            quotaBinding = QuotaBindingState.NONE;
+        }
+        if (quotaBinding != QuotaBindingState.NONE && quotaReservationId == null) {
+            throw new IllegalArgumentException("等待绑定或已绑定的运行必须关联临时预占凭据");
         }
     }
 

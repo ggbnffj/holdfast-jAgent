@@ -630,6 +630,17 @@ class ReplayEngineTest {
         }
 
         /**
+         * 声明具备临时预占过期回收能力，让启用配额的受理通过内核的能力检查；这个替身不保存凭据，
+         * 没有过期凭据可回收，接口默认的空列表与不退还正好符合它的语义。
+         *
+         * @return 总是为 true
+         */
+        @Override
+        public boolean supportsTemporaryExpiry() {
+            return true;
+        }
+
+        /**
          * 记录一次结算。接口说明见配额存储。
          *
          * @param reservationId 预占凭据
