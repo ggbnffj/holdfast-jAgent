@@ -199,6 +199,7 @@ final class ReplayEngine {
         AgentDefinition definition;
         List<ToolSpec> specs;
         boolean copyRecorded;
+        PinnedChannels pinned = null;
         try {
             definition = kernel.definition(original.configHash());
             copyRecorded = definition.mode() != OrchestrationMode.REACT;
@@ -209,6 +210,10 @@ final class ReplayEngine {
             skillMatched = skillMatched && kernel.snapshot(definition).skillHashes()
                     .equals(manifest.snapshot() == null ? java.util.Map.of()
                             : manifest.snapshot().skillHashes());
+            if (mode != ReplayMode.FULL) {
+                pinned = kernel.pinnedChannels(original.configHash());
+                pinned.requireRestorable(definition);
+            }
         } catch (RuntimeException exception) {
             return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
                     exception.getMessage());
@@ -254,7 +259,7 @@ final class ReplayEngine {
         LOGGER.info("replay.started originalRunId={} replayRunId={} sessionId={} mode={}", original.runId().value(),
                 queued.runId().value(), session.sessionId().value(), mode);
         ReplayReport report = new Execution(manifest, original, definition, specs, session, queued, mode, script,
-                configMatched, skillMatched, startedNanos).run();
+                pinned, configMatched, skillMatched, startedNanos).run();
         notifyReplayFinished(report.replayRunId(), original.runId(), mode, report);
         return report;
     }
@@ -374,6 +379,9 @@ final class ReplayEngine {
         /** 全量回放的录制模型端口，其余模式为空。 */
         private final ReplayModelPort replayModel;
 
+        /** 需要实时调用模型时按钉住配置还原的渠道解析器；全量回放为空。 */
+        private final PinnedChannels pinned;
+
         /** 配置哈希是否匹配。 */
         private final boolean configMatched;
 
@@ -424,13 +432,15 @@ final class ReplayEngine {
          * @param queued       临时会话里的排队运行
          * @param mode         回放模式
          * @param script       录制脚本
+         * @param pinned       钉住的渠道解析器，全量回放时为空
          * @param configMatched 配置哈希是否匹配
          * @param skillMatched  技能哈希是否匹配
          * @param startedNanos  开始时的单调时钟读数
          */
         private Execution(ReplayManifest manifest, RunRecord original, AgentDefinition definition,
                 List<ToolSpec> toolSpecs, SessionRecord session, RunRecord queued, ReplayMode mode,
-                ReplayScript script, boolean configMatched, boolean skillMatched, long startedNanos) {
+                ReplayScript script, PinnedChannels pinned, boolean configMatched, boolean skillMatched,
+                long startedNanos) {
             this.manifest = manifest;
             this.original = original;
             this.definition = definition;
@@ -442,10 +452,12 @@ final class ReplayEngine {
             this.copyRecorded = definition.mode() != OrchestrationMode.REACT;
             this.replayModel = mode == ReplayMode.FULL && script != null
                     ? new ReplayModelPort(script.steps()) : null;
+            this.pinned = pinned;
             this.configMatched = configMatched;
             this.skillMatched = skillMatched;
             this.startedNanos = startedNanos;
-            this.assembler = kernel.newAssembler(definition);
+            this.assembler = mode == ReplayMode.FULL ? kernel.newAssembler(definition)
+                    : pinned.assembler(definition);
             ModelCallLimits limits = kernel.modelCallLimits();
             this.observer = new ReplayModelObserver(limits, kernel.clock());
             this.toolReplays = new ArrayList<>();
@@ -626,7 +638,7 @@ final class ReplayEngine {
                     return;
                 }
                 ModelPort port = mode == ReplayMode.FULL ? replayModel
-                        : kernel.model(definition.modelChannel());
+                        : pinned.model(definition.modelChannel());
                 TurnResult turn = kernel.strategy(definition.mode()).run(definition, session.sessionId(),
                         state.entries(), port, observer, toolSpecs, assembler);
                 if (turn instanceof TurnResult.Failed failed) {

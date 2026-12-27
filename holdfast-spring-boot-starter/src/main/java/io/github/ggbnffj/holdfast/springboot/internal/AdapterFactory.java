@@ -10,6 +10,7 @@ import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
 import io.github.ggbnffj.holdfast.port.KeyPoolCredentialProvider;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.TraceContext;
@@ -230,6 +231,30 @@ public final class AdapterFactory {
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException(CREATE_FAILED + messageOf(exception), exception);
         }
+    }
+
+    /**
+     * 按钉住的渠道配置创建 OpenAI 兼容模型：端点、凭据与治理参数取当前配置，模型名与生成参数取钉住值。
+     *
+     * @param channel            渠道名
+     * @param current            当前渠道配置，提供端点、凭据与治理参数
+     * @param pinned             钉住的渠道有效配置
+     * @param codec              JSON 编解码端口
+     * @param cancelExitDeadline 取消之后等待底层调用退出的时限
+     * @param emitter            遥测发射器
+     * @return 模型端口
+     */
+    public static ModelPort openAiModelPinned(String channel, HoldfastProperties.ModelProperties current,
+            ModelChannelConfig pinned, JsonCodec codec, Duration cancelExitDeadline, TelemetryEmitter emitter) {
+        Objects.requireNonNull(current, "当前模型渠道配置不能为空");
+        Objects.requireNonNull(pinned, "钉住的渠道配置不能为空");
+        HoldfastProperties.ModelProperties effective = new HoldfastProperties.ModelProperties(
+                current.provider(), current.baseUrl(), current.apiKey(), pinned.model(), current.contextWindow(),
+                current.endpoints(), current.maxConcurrentCalls(), current.maxQueuedCalls(), current.queueWait(),
+                current.maxEndpointSwitches(), current.circuitFailureThreshold(), current.circuitOpen(),
+                current.maxRateLimitRetries(), current.apiKeys(), pinned.reasoningEffort(), pinned.temperature(),
+                pinned.maxOutputTokens(), current.credentialFailover());
+        return openAiModel(channel, effective, codec, cancelExitDeadline, emitter);
     }
 
     /**

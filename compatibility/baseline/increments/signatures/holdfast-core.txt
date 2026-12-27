@@ -35,3 +35,36 @@ method io.github.ggbnffj.holdfast.port.QuotaStore.supportsTemporaryExpiry():bool
 method io.github.ggbnffj.holdfast.port.RunRecord.quotaBinding():io.github.ggbnffj.holdfast.port.QuotaBindingState public
 method io.github.ggbnffj.holdfast.port.RunRecord.quotaReservationId():java.lang.String public
 type io.github.ggbnffj.holdfast.port.QuotaBindingState kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.port.QuotaBindingState> implements=- permits=-
+# ticket 06：配置快照新增格式版本与渠道有效配置；新增渠道有效配置描述符与渠道工厂两个端口类型。
+type io.github.ggbnffj.holdfast.port.ModelChannelConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+type io.github.ggbnffj.holdfast.port.ModelChannelFactory kind=interface modifiers=public abstract typeparams=- extends=- implements=- permits=-
+component io.github.ggbnffj.holdfast.port.ConfigSnapshot formatVersion:int
+component io.github.ggbnffj.holdfast.port.ConfigSnapshot channelConfigs:java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig channel:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig model:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig reasoningEffort:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig temperature:java.lang.Double
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig maxOutputTokens:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig contextWindowTokens:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig inputCharBudget:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig projectionStrategyVersion:java.lang.String
+constructor io.github.ggbnffj.holdfast.port.ConfigSnapshot(io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,java.lang.String,java.lang.String,java.util.List<java.lang.String>,java.lang.String,int,int,long,java.time.Duration,java.lang.String,int,int,java.util.Map<java.lang.String, java.lang.String>,java.util.Map<java.lang.String, java.lang.String>,java.lang.String,java.lang.String,int,java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>) public
+constructor io.github.ggbnffj.holdfast.port.ModelChannelConfig(java.lang.String,java.lang.String,java.lang.String,java.lang.Double,java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.String) public
+field io.github.ggbnffj.holdfast.port.ConfigSnapshot CURRENT_FORMAT_VERSION:int public static final = 2
+field io.github.ggbnffj.holdfast.port.ConfigSnapshot LEGACY_FORMAT_VERSION:int public static final = 1
+method io.github.ggbnffj.holdfast.port.ConfigSnapshot.channelConfigs():java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig> public
+method io.github.ggbnffj.holdfast.port.ConfigSnapshot.formatVersion():int public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.contextWindowTokens():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.inputCharBudget():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.known():boolean public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.maxOutputTokens():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.model():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.projectionStrategyVersion():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.reasoningEffort():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.temperature():java.lang.Double public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.unknown(java.lang.String):io.github.ggbnffj.holdfast.port.ModelChannelConfig public static
+method io.github.ggbnffj.holdfast.port.ModelChannelFactory.create(io.github.ggbnffj.holdfast.port.ModelChannelConfig):java.util.Optional<io.github.ggbnffj.holdfast.port.ModelPort> public abstract

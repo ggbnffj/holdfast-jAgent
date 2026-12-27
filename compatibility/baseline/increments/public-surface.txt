@@ -8,3 +8,5 @@ class io.github.ggbnffj.holdfast.port.QuotaBindingState
 # ticket 02：临时预占有效期 T 与过期扫描间隔 S，独立于历史保留期，必须为正数。
 property holdfast.quota.temporary-ttl
 property holdfast.quota.scan-interval
+class io.github.ggbnffj.holdfast.port.ModelChannelConfig
+class io.github.ggbnffj.holdfast.port.ModelChannelFactory
