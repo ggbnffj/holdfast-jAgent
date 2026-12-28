@@ -15,6 +15,8 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 在业务方法上加工具注解、注入 `AgentClient`，三步即可使用；不需要自己拼装内核部件。
 
 - 当前版本：`0.1.0-SNAPSHOT`，一期「可恢复的最小闭环」与二期「编排层与生产闭环」已完成，二期 30 张票全部交付。
+- 1.0 发布判定、候选指纹、复跑矩阵、G1–G5 证据索引与未决风险见 [`agent-runtime/release-gate-1.0.md`](agent-runtime/release-gate-1.0.md)；
+  当前结论为 **No-Go**（仅因真实业务宿主预发 T8b 未跑），真正发版另行审批。
 - 整体设计见 [`agent-runtime/design.md`](agent-runtime/design.md)，术语见 [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md)。
 - 接入步骤、一期三条与二期四条出口标准的复跑命令见 [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md)；
   二期四条出口标准、证据与已知限制见 [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md)。
@@ -513,6 +515,7 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
 | [`agent-runtime/invariant-coverage.md`](agent-runtime/invariant-coverage.md) | 一期十条不变量、二期新增不变量与错误影响范围三条规则 |
 | [`agent-runtime/phase-1-delivery-summary.md`](agent-runtime/phase-1-delivery-summary.md) | 一期交付总结 |
 | [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md) | 二期四条出口标准、可重复命令与已知限制 |
+| [`agent-runtime/release-gate-1.0.md`](agent-runtime/release-gate-1.0.md) | 1.0 候选指纹、独立 BOM 消费、复跑矩阵、G1–G5 与 T1–T10 证据索引及 Go/No-Go 结论 |
 | [`agent-runtime/phase-2-delivery-summary.md`](agent-runtime/phase-2-delivery-summary.md) | 二期交付总结 |
 | [`samples/muse-host/接入记录.md`](samples/muse-host/接入记录.md) | MUSE 技术栈的接入阻力与处理 |
 

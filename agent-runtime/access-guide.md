@@ -198,7 +198,9 @@ MUSE 技术栈的样板宿主见 `samples/muse-host`，接入阻力见同目录�
 
 - 清单：`holdfast-core` 测试资源 `holdfast/public-surface.txt`，分公开类型、配置属性、REST 路径与条目类型四类。
 - 守卫：各制品的 `PublicSurfaceTest` 扫描编译产物，公开包里出现未登记类型即失败；清单里的类型没有源文件也失败。`PublicSurfaceAlignmentTest` 对照门面、扩展点、配置项、路径与一期条目类型。
-- 公开面之外的类全部在 `internal` 包；0.x 不承诺兼容，1.0 起语义化版本。
+- 公开面之外的类全部在 `internal` 包；0.x 不承诺兼容，1.0 起语义化版本，废弃的公开接口至少保留两个次版本。
+- 1.0 候选的公开面增量、独立 BOM 消费、兼容验证、已知限制与发布判定见
+  [`release-gate-1.0.md`](release-gate-1.0.md)。
 
 ## 4. 三条出口标准的复跑步骤
 
@@ -335,9 +337,14 @@ holdfast:
 有限验证再放量。放量后已有新增写入不得用旧备份覆盖，只能前向修复或人工对账；完整步骤与演练记录见
 [`upgrade-and-rollback.md`](upgrade-and-rollback.md)。
 
-## 7. 兼容矩阵
+## 7. 兼容矩阵与已知限制
 
 - JDK 17 与 21；虚拟线程模式只在 21 上可用，且必须显式开启。
 - Spring Boot 3.2.5 到当前最新 3.x；Spring Boot 4 不在承诺范围内。
 - MySQL 8 为承诺存储，PostgreSQL 按实验性跑同一套契约测试。
 - 内置端点只做 Servlet 栈；网关按独立服务部署。
+- 1.0 起语义化版本；废弃的公开接口至少保留两个次版本。旧二进制与旧源码重编的兼容验证见
+  [`release-gate-1.0.md`](release-gate-1.0.md) 与 [`compatibility/README.md`](../compatibility/README.md)。
+- 已知限制：一键回放同一幂等键并发跨实例仍可能各执行一次，只保证持久报告有唯一赢家；预检失败没有回放运行标识、
+  不存报告；Redis 只做跨实例 SSE 唤醒，数据库是唯一事实源；PostgreSQL 仍为实验性；候选配置对比不自动发布；
+  真实业务宿主预发（T8b）未跑时发布判定为 No-Go，样板通过不代替预发。
