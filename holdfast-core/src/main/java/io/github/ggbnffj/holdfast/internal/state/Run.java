@@ -118,7 +118,8 @@ public final class Run {
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
                 record.interruptions(), record.usage(), record.createdAt(), at,
-                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq(),
+                record.quotaReservationId(), record.quotaBinding());
         return new Run(settled);
     }
 
@@ -132,7 +133,7 @@ public final class Run {
                 record.requestId(), record.configHash(), record.input(), record.finishCause(), record.turnCount(),
                 record.interruptions() + 1, record.usage(), record.createdAt(), record.finishedAt(),
                 record.scopeRef(), record.resumeFromRunId(),
-                record.resumeSeq());
+                record.resumeSeq(), record.quotaReservationId(), record.quotaBinding());
         return new Run(counted);
     }
 
@@ -150,7 +151,8 @@ public final class Run {
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
                 record.interruptions(), record.usage(), record.createdAt(), at,
-                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq(),
+                record.quotaReservationId(), record.quotaBinding());
         return new Run(settled);
     }
 
@@ -190,7 +192,8 @@ public final class Run {
         RunRecord settled = new RunRecord(record.runId(), record.sessionId(), terminal, record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), cause, record.turnCount(),
                 record.interruptions(), record.usage(), record.createdAt(), at,
-                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq());
+                record.scopeRef(), record.resumeFromRunId(), record.resumeSeq(),
+                record.quotaReservationId(), record.quotaBinding());
         return new Run(settled);
     }
 
@@ -208,7 +211,7 @@ public final class Run {
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount() + ONE_TURN,
                 NO_INTERRUPTIONS, record.usage().plus(turnUsage), record.createdAt(), null, record.scopeRef(),
-                record.resumeFromRunId(), record.resumeSeq());
+                record.resumeFromRunId(), record.resumeSeq(), record.quotaReservationId(), record.quotaBinding());
         return new Run(counted);
     }
 
@@ -226,7 +229,7 @@ public final class Run {
         RunRecord counted = new RunRecord(record.runId(), record.sessionId(), record.status(), record.callerRef(),
                 record.requestId(), record.configHash(), record.input(), null, record.turnCount(),
                 NO_INTERRUPTIONS, record.usage().plus(extraUsage), record.createdAt(), null, record.scopeRef(),
-                record.resumeFromRunId(), record.resumeSeq());
+                record.resumeFromRunId(), record.resumeSeq(), record.quotaReservationId(), record.quotaBinding());
         return new Run(counted);
     }
 
@@ -250,6 +253,6 @@ public final class Run {
         return new RunRecord(source.runId(), source.sessionId(), status, source.callerRef(), source.requestId(),
                 source.configHash(), source.input(), null, source.turnCount(), source.interruptions(),
                 source.usage(), source.createdAt(), null, source.scopeRef(), source.resumeFromRunId(),
-                source.resumeSeq());
+                source.resumeSeq(), source.quotaReservationId(), source.quotaBinding());
     }
 }

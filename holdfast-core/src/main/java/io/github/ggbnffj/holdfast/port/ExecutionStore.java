@@ -41,6 +41,8 @@ public interface ExecutionStore {
      * 幂等键相同且会话与用户输入一致时，不写入新记录，返回已有的运行；内容不一致时返回冲突。
      * 只有新键才看队列上限，命中已有运行不受上限影响。查重与计数在同一把锁或同一个事务里完成，
      * 所以同一会话的并发受理不会互相插队。
+     * 受理内容带了临时配额预占凭据时，运行行写入时处于等待绑定，并把凭据作为跨实例可查的持久关联保存下来；
+     * 同一个凭据不能关联到两条运行。
      *
      * @param sessionId  所属会话
      * @param draft      受理内容
@@ -53,10 +55,95 @@ public interface ExecutionStore {
     /**
      * 取排队中的运行，按受理顺序，最多 limit 条，跨会话。巡检用它兜底推进排队。
      *
+     * 配额绑定态为等待绑定的运行不参与调度，不会出现在结果里。
+     *
      * @param limit 最多取几条，必须是正数
      * @return 排队中的运行记录
      */
     List<RunRecord> queuedRuns(int limit);
+
+    /**
+     * 是否具备配额绑定确认能力：受理写库时能区分等待绑定与可执行，能按临时预占凭据持久查到运行，
+     * 能让等待绑定的运行不参与调度、巡检与接管，并能按等待绑定态分页扫描、收口无法绑定的运行。
+     * 下面五个配额绑定方法与这个能力一起出现。
+     *
+     * 约束说明：
+     * 这是加法式的默认方法，旧适配器不用改源码就能加载，默认为不具备。配额启用时内核要求它为 true，
+     * 否则在受理写库前明确拒绝并说明差距，不会退回到没有绑定确认的旧行为；配额关闭时不受影响。
+     *
+     * @return 具备配额绑定确认能力时为 true
+     */
+    default boolean supportsQuotaBinding() {
+        return false;
+    }
+
+    /**
+     * 按受理时关联的临时配额预占凭据查运行，跨实例可查。配额过期回收用它判断凭据是否已经形成运行；
+     * 没有运行时返回空。不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException，调用方按无法判断处理，
+     * 保留预占不回收。
+     *
+     * @param reservationId 临时配额预占凭据
+     * @return 关联的运行记录，没有时为空
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default Optional<RunRecord> runByQuotaReservation(String reservationId) {
+        throw new UnsupportedOperationException("当前执行存储不支持按配额预占凭据查运行");
+    }
+
+    /**
+     * 确认配额绑定完成：把运行的配额绑定态从等待绑定改为已绑定，使其可被调度。
+     * 已经是已绑定时返回 true；运行不存在或不在等待绑定态时返回 false，调用方不得把它当作绑定成功。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param runId 运行标识
+     * @return 本次确认成功或已经绑定时为 true
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default boolean markQuotaBound(RunId runId) {
+        throw new UnsupportedOperationException("当前执行存储不支持确认配额绑定");
+    }
+
+    /**
+     * 显式放行没有配额预占的运行：清掉等待绑定态与临时预占凭据，使其可被调度。只在存储故障且策略为显式放行时调用，
+     * 凭据已被过期回收的运行不走这里。已经是无配额可执行时返回 true；运行不存在或已经是已绑定时返回 false。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param runId 运行标识
+     * @return 本次清除成功或已经是无配额可执行时为 true
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default boolean clearQuotaBinding(RunId runId) {
+        throw new UnsupportedOperationException("当前执行存储不支持清除配额等待绑定态");
+    }
+
+    /**
+     * 列出等待配额绑定的运行，按受理时间升序，同一受理时间按运行标识升序，最多 limit 条。
+     * 恢复巡检用它找出已经落库、绑定未确认的运行，再按运行行上的临时预占凭据核对并补绑。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 等待配额绑定的运行记录
+     * @throws IllegalArgumentException 返回条数不是正数
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default List<RunRecord> runsPendingQuotaBinding(int limit) {
+        throw new UnsupportedOperationException("当前执行存储不支持列出等待配额绑定的运行");
+    }
+
+    /**
+     * 收口一个无法建立配额绑定的等待绑定运行：只对仍在排队、仍为等待绑定、还没有任何条目、
+     * 也没有持有者握着执行权的运行生效。已经登记取消请求的进入已取消，否则以配额绑定失败结束；
+     * 同时清掉等待绑定态与临时预占凭据，使它不再被恢复巡检选中，幂等键仍指向这条原运行。
+     * 不具备配额绑定确认能力的旧适配器抛出 UnsupportedOperationException。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时间
+     * @return 本次调用把运行安全收口时为 true；已经结束、已经绑定、已有条目、被持有或不存在时为 false
+     * @throws UnsupportedOperationException 执行存储不具备配额绑定确认能力
+     */
+    default boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        throw new UnsupportedOperationException("当前执行存储不支持收口无法建立配额绑定的运行");
+    }
 
     /**
      * 取租约已经过期的会话，按租约到期时间升序，最多 limit 条。接管巡检用它发现失去持有者的运行。
@@ -120,12 +207,13 @@ public interface ExecutionStore {
 
     /**
      * 获取会话的执行权：一条带条件的更新，条件是没有租约，或租约已过期。影响行数为 1 才算获得。
+     * 等待配额绑定的运行不能取得执行权，防止过期或失效的预占凭据使运行获得派发资格。
      *
      * @param sessionId 会话标识
      * @param runId     要取得执行权的运行
      * @param token     持有者令牌
      * @param lease     租约时长
-     * @return 获得执行权时为 true，已有未过期的租约时为 false
+     * @return 获得执行权时为 true，已有未过期的租约或运行仍在等待绑定时为 false
      */
     boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease);
 
@@ -191,7 +279,7 @@ public interface ExecutionStore {
     Optional<String> progress(RunId runId);
 
     /**
-     * 取会话里最早受理的、仍在排队中的运行。
+     * 取会话里最早受理的、仍在排队中的运行。等待配额绑定的运行不参与接力调度。
      *
      * @param sessionId 会话标识
      * @return 运行记录，没有排队中的运行时为空
@@ -574,8 +662,8 @@ public interface ExecutionStore {
     Optional<QuotaUsage> quotaUsage(String scopeRef, Instant periodStart);
 
     /**
-     * 原子累加配额用量：没有记录时新建，有记录时在存储里累加。受理写库后、调度前的预占与运行结束的结算都用它，
-     * 每次都返回累加后的完整用量。这是配额预占的例外入口，发生在调度之前。
+     * 原子累加配额用量：没有记录时新建，有记录时在存储里累加。这是配额用量的一期入口，受理写库前的预占、
+     * 过期回收的退还与运行结束的结算都通过配额存储完成，每次都返回累加后的完整用量。它发生在调度之前。
      *
      * @param scopeRef    作用域引用
      * @param callerRef   调用者标识
@@ -651,12 +739,13 @@ public interface ExecutionStore {
      * @param scopeRef   宿主传入的作用域引用，不带时为空
      * @param resumeFromRunId 后继运行继承的原运行，不是后继运行时为空
      * @param resumeSeq  后继运行从哪一条条目之后继续，不是后继运行时为 0
+     * @param quotaReservationId 受理写库前已经预占的临时配额凭据，没有预占时为空；带了凭据的运行写入时处于等待绑定
      */
     record RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
-            Instant createdAt, String scopeRef, RunId resumeFromRunId, long resumeSeq) {
+            Instant createdAt, String scopeRef, RunId resumeFromRunId, long resumeSeq, String quotaReservationId) {
 
         /**
-         * 校验调用者、配置快照哈希、用户输入与受理时间存在；续跑游标与来源运行一致。
+         * 校验调用者、配置快照哈希、用户输入与受理时间存在；续跑游标与来源运行一致；预占凭据非空白。
          */
         public RunDraft {
             Objects.requireNonNull(callerRef, "调用者标识不能为空");
@@ -669,6 +758,26 @@ public interface ExecutionStore {
             if (resumeFromRunId != null && resumeSeq < 1L) {
                 throw new IllegalArgumentException("后继运行的续跑游标必须是正数，实际是 " + resumeSeq);
             }
+            if (quotaReservationId != null && quotaReservationId.isBlank()) {
+                throw new IllegalArgumentException("临时配额预占凭据不能为空白");
+            }
+        }
+
+        /**
+         * 不带临时配额预占凭据的受理内容，兼容一期与未启用配额的调用方。
+         *
+         * @param callerRef  调用者标识
+         * @param requestId  请求标识
+         * @param configHash 钉住的配置快照哈希
+         * @param input      用户输入
+         * @param createdAt  受理时间
+         * @param scopeRef   宿主传入的作用域引用，不带时为空
+         * @param resumeFromRunId 后继运行继承的原运行
+         * @param resumeSeq  后继运行的续跑游标
+         */
+        public RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
+                Instant createdAt, String scopeRef, RunId resumeFromRunId, long resumeSeq) {
+            this(callerRef, requestId, configHash, input, createdAt, scopeRef, resumeFromRunId, resumeSeq, null);
         }
 
         /**
@@ -683,7 +792,7 @@ public interface ExecutionStore {
          */
         public RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
                 Instant createdAt, String scopeRef) {
-            this(callerRef, requestId, configHash, input, createdAt, scopeRef, null, 0L);
+            this(callerRef, requestId, configHash, input, createdAt, scopeRef, null, 0L, null);
         }
 
         /**
@@ -697,7 +806,7 @@ public interface ExecutionStore {
          */
         public RunDraft(String callerRef, String requestId, ConfigSnapshotHash configHash, String input,
                 Instant createdAt) {
-            this(callerRef, requestId, configHash, input, createdAt, null, null, 0L);
+            this(callerRef, requestId, configHash, input, createdAt, null, null, 0L, null);
         }
     }
 

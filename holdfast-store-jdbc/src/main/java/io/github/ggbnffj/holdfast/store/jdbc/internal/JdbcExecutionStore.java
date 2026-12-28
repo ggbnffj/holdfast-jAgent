@@ -14,6 +14,7 @@ import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.QuotaBindingState;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
@@ -172,6 +173,18 @@ public final class JdbcExecutionStore implements ExecutionStore {
 
     /** 丢弃刚受理的排队运行失败。 */
     private static final String DISCARD_QUEUED_FAILED = "丢弃刚受理的排队运行失败";
+
+    /** 确认配额绑定失败。 */
+    private static final String QUOTA_BIND_FAILED = "确认配额绑定失败";
+
+    /** 清除配额等待绑定态失败。 */
+    private static final String QUOTA_CLEAR_FAILED = "清除配额等待绑定态失败";
+
+    /** 读取等待配额绑定的运行失败。 */
+    private static final String READ_PENDING_QUOTA_FAILED = "读取等待配额绑定的运行失败";
+
+    /** 收口无法建立配额绑定的运行失败。 */
+    private static final String CLOSE_UNBOUND_FAILED = "收口无法建立配额绑定的运行失败";
 
     /** 取消挂起中的运行失败。 */
     private static final String CANCEL_WAITING_FAILED = "取消挂起中的运行失败";
@@ -392,11 +405,12 @@ public final class JdbcExecutionStore implements ExecutionStore {
             throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
         }
         String sql = "SELECT " + runColumns() + " FROM " + runTable
-                + " WHERE status = ? ORDER BY created_at, id LIMIT ?";
+                + " WHERE status = ? AND quota_bind_state <> ? ORDER BY created_at, id LIMIT ?";
         try (Connection connection = openConnection();
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, RunStatus.QUEUED.name());
-            statement.setInt(2, limit);
+            statement.setString(2, QuotaBindingState.PENDING.name());
+            statement.setInt(3, limit);
             try (ResultSet result = statement.executeQuery()) {
                 List<RunRecord> queued = new ArrayList<>(limit);
                 while (result.next()) {
@@ -467,6 +481,221 @@ public final class JdbcExecutionStore implements ExecutionStore {
             return Optional.ofNullable(runByIdempotencyKey(connection, key));
         } catch (SQLException exception) {
             throw new StorageException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * JDBC 适配器具备配额绑定确认能力：运行行保存临时预占凭据与绑定态，等待绑定的运行不参与调度、巡检与接管。
+     *
+     * @return 总是为 true
+     */
+    @Override
+    public boolean supportsQuotaBinding() {
+        return true;
+    }
+
+    /**
+     * 按受理时关联的临时配额预占凭据查运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> runByQuotaReservation(String reservationId) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        String sql = "SELECT " + runColumns() + " FROM " + runTable + " WHERE quota_reservation_id = ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, reservationId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(run(result)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw new StorageException(READ_RUN_FAILED, exception);
+        }
+    }
+
+    /**
+     * 把等待绑定的运行确认为已绑定。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean markQuotaBound(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        return withTransientRetry(QUOTA_BIND_FAILED, () -> {
+            try (Connection connection = openForWrite()) {
+                String sql = "UPDATE " + runTable + " SET quota_bind_state = ? WHERE id = ? AND quota_bind_state = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, QuotaBindingState.BOUND.name());
+                    statement.setLong(2, id);
+                    statement.setString(3, QuotaBindingState.PENDING.name());
+                    if (statement.executeUpdate() == 1) {
+                        return true;
+                    }
+                }
+                return quotaBindingState(connection, id) == QuotaBindingState.BOUND;
+            }
+        });
+    }
+
+    /**
+     * 显式放行没有配额预占的运行：清掉等待绑定态与临时凭据。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean clearQuotaBinding(RunId runId) {
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        return withTransientRetry(QUOTA_CLEAR_FAILED, () -> {
+            try (Connection connection = openForWrite()) {
+                String sql = "UPDATE " + runTable + " SET quota_bind_state = ?, quota_reservation_id = NULL"
+                        + " WHERE id = ? AND quota_bind_state = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, QuotaBindingState.NONE.name());
+                    statement.setLong(2, id);
+                    statement.setString(3, QuotaBindingState.PENDING.name());
+                    if (statement.executeUpdate() == 1) {
+                        return true;
+                    }
+                }
+                return quotaBindingState(connection, id) == QuotaBindingState.NONE;
+            }
+        });
+    }
+
+    /**
+     * 列出等待配额绑定的运行，按受理时间与运行标识升序，最多 limit 条。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> runsPendingQuotaBinding(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT " + runColumns() + " FROM " + runTable
+                + " WHERE quota_bind_state = ? ORDER BY created_at, id LIMIT ?";
+        try (Connection connection = openConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, QuotaBindingState.PENDING.name());
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<RunRecord> pending = new ArrayList<>(Math.min(limit, ENTRY_CAPACITY));
+                while (result.next()) {
+                    pending.add(run(result));
+                }
+                return pending;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException(READ_PENDING_QUOTA_FAILED, exception);
+        }
+    }
+
+    /**
+     * 收口一个无法建立配额绑定的等待绑定运行：锁住运行行，确认仍在排队、仍为等待绑定、没有条目、没有持有者，
+     * 再按是否登记过取消请求写入已取消或配额绑定失败，并清掉等待绑定态与临时预占凭据。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(finishedAt, "结束时间不能为空");
+        Long id = numeric(runId.value());
+        if (id == null) {
+            return false;
+        }
+        return withTransientRetry(CLOSE_UNBOUND_FAILED, () -> closeUnboundOnce(id, finishedAt));
+    }
+
+    /**
+     * 收口等待绑定运行的一次事务尝试。提交之前的瞬时错误回滚后重新抛出，交给外层重试；
+     * 已经发出提交之后的错误不再重试，按存储失败报告。
+     *
+     * @param id         运行主键
+     * @param finishedAt 结束时间
+     * @return 本次调用把运行安全收口时为 true
+     * @throws SQLException 提交之前的瞬时错误
+     */
+    private boolean closeUnboundOnce(long id, Instant finishedAt) throws SQLException {
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                String select = "SELECT session_id, status, quota_bind_state, cancel_requested_at FROM " + runTable
+                        + " WHERE id = ? FOR UPDATE";
+                long sessionId;
+                boolean cancelled;
+                try (PreparedStatement statement = connection.prepareStatement(select)) {
+                    statement.setLong(1, id);
+                    try (ResultSet result = statement.executeQuery()) {
+                        if (!result.next()) {
+                            connection.rollback();
+                            return false;
+                        }
+                        boolean closable = RunStatus.QUEUED.name().equals(result.getString("status"))
+                                && QuotaBindingState.PENDING.name().equals(result.getString("quota_bind_state"));
+                        if (!closable) {
+                            connection.rollback();
+                            return false;
+                        }
+                        sessionId = result.getLong("session_id");
+                        cancelled = result.getObject("cancel_requested_at") != null;
+                    }
+                }
+                if (executionRightHeld(connection, sessionId, id) || runHasEntries(connection, id)) {
+                    connection.rollback();
+                    return false;
+                }
+                RunStatus terminal = cancelled ? RunStatus.CANCELLED : RunStatus.FAILED;
+                FinishCause cause = cancelled ? FinishCause.CANCELLED : FinishCause.QUOTA_BINDING_FAILED;
+                String sql = "UPDATE " + runTable + " SET status = ?, finish_cause = ?, finished_at = ?,"
+                        + " quota_bind_state = ?, quota_reservation_id = NULL WHERE id = ? AND status = ?"
+                        + " AND quota_bind_state = ?";
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, terminal.name());
+                    statement.setString(2, cause.name());
+                    statement.setObject(3, local(finishedAt));
+                    statement.setString(4, QuotaBindingState.NONE.name());
+                    statement.setLong(5, id);
+                    statement.setString(6, RunStatus.QUEUED.name());
+                    statement.setString(7, QuotaBindingState.PENDING.name());
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                try {
+                    connection.commit();
+                } catch (SQLException exception) {
+                    throw new StorageException(CLOSE_UNBOUND_FAILED, exception);
+                }
+                return true;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            } catch (RuntimeException exception) {
+                rollback(connection, exception);
+                if (exception instanceof StorageException storage) {
+                    throw storage;
+                }
+                throw new IllegalStateException(CLOSE_UNBOUND_FAILED, exception);
+            } finally {
+                restoreAutoCommit(connection);
+            }
+        }
+    }
+
+    /**
+     * 读一条运行当前的配额绑定态。
+     *
+     * @param connection 数据库连接
+     * @param id         运行主键
+     * @return 绑定态，运行不存在时为空
+     * @throws SQLException 读取失败
+     */
+    private QuotaBindingState quotaBindingState(Connection connection, long id) throws SQLException {
+        String sql = "SELECT quota_bind_state FROM " + runTable + " WHERE id = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, id);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? QuotaBindingState.valueOf(result.getString("quota_bind_state")) : null;
+            }
         }
     }
 
@@ -680,8 +909,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
     private RunRecord insertRun(Connection connection, SessionId sessionId, RunDraft draft) throws SQLException {
         String sql = "INSERT INTO " + runTable
                 + " (session_id, status, caller_ref, request_id, config_hash, input_text, turn_count, token_in,"
-                + " token_out, created_at, scope_ref, resume_from_run_id, resume_seq)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + " token_out, created_at, scope_ref, resume_from_run_id, resume_seq, quota_reservation_id,"
+                + " quota_bind_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setLong(1, requiredId(sessionId));
             statement.setString(2, RunStatus.QUEUED.name());
@@ -701,6 +930,9 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 statement.setLong(12, requiredId(draft.resumeFromRunId()));
                 statement.setLong(13, draft.resumeSeq());
             }
+            statement.setString(14, draft.quotaReservationId());
+            statement.setString(15, draft.quotaReservationId() == null
+                    ? QuotaBindingState.NONE.name() : QuotaBindingState.PENDING.name());
             statement.executeUpdate();
             try (ResultSet keys = statement.getGeneratedKeys()) {
                 if (!keys.next()) {
@@ -709,7 +941,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 return new RunRecord(new RunId(Long.toString(keys.getLong(1))), sessionId, RunStatus.QUEUED,
                         draft.callerRef(), draft.requestId(), draft.configHash(), draft.input(), null, NO_TURNS,
                         NO_TURNS, Usage.NONE, draft.createdAt(), null, draft.scopeRef(), draft.resumeFromRunId(),
-                        draft.resumeSeq());
+                        draft.resumeSeq(), draft.quotaReservationId(), draft.quotaReservationId() == null
+                                ? QuotaBindingState.NONE : QuotaBindingState.PENDING);
             }
         }
     }
@@ -761,7 +994,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         String sql = "UPDATE " + sessionTable + " SET active_run_id = ?, owner_token = ?, lease_until = "
                 + dialect.addMicros() + " WHERE id = ? AND (lease_until IS NULL OR lease_until < " + dialect.now()
                 + ") AND NOT EXISTS (SELECT 1 FROM " + runTable + " WHERE session_id = ? AND status = ?"
-                + " AND id < ?)";
+                + " AND id < ?) AND NOT EXISTS (SELECT 1 FROM " + runTable + " WHERE id = ? AND quota_bind_state = ?)";
         return withTransientRetry(ACQUIRE_FAILED, () -> {
             try (Connection connection = openForWrite();
                     PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -772,6 +1005,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 statement.setLong(5, requiredId(sessionId));
                 statement.setString(6, RunStatus.QUEUED.name());
                 statement.setLong(7, requiredId(runId));
+                statement.setLong(8, requiredId(runId));
+                statement.setString(9, QuotaBindingState.PENDING.name());
                 return statement.executeUpdate() == 1;
             }
         });
@@ -2133,7 +2368,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     @Override
     public Optional<RunRecord> nextQueuedRun(SessionId sessionId) {
         String sql = "SELECT " + runColumns() + " FROM " + runTable
-                + " WHERE session_id = ? AND status = ? ORDER BY created_at, id LIMIT 1";
+                + " WHERE session_id = ? AND status = ? AND quota_bind_state <> ? ORDER BY created_at, id LIMIT 1";
         Long id = numeric(sessionId.value());
         if (id == null) {
             return Optional.empty();
@@ -2142,6 +2377,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, id);
             statement.setString(2, RunStatus.QUEUED.name());
+            statement.setString(3, QuotaBindingState.PENDING.name());
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? Optional.of(run(result)) : Optional.empty();
             }
@@ -3314,6 +3550,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
         if (result.wasNull()) {
             resumeSeq = 0L;
         }
+        String quotaBinding = result.getString("quota_bind_state");
         return new RunRecord(new RunId(Long.toString(result.getLong("id"))),
                 new SessionId(Long.toString(result.getLong("session_id"))),
                 RunStatus.valueOf(result.getString("status")), result.getString("caller_ref"),
@@ -3322,7 +3559,8 @@ public final class JdbcExecutionStore implements ExecutionStore {
                 result.getInt("turn_count"), result.getInt("interruptions"),
                 new Usage(result.getInt("token_in"), result.getInt("token_out")),
                 instant(result, "created_at"), instant(result, "finished_at"), result.getString("scope_ref"),
-                resumeFromRunId, resumeSeq);
+                resumeFromRunId, resumeSeq, result.getString("quota_reservation_id"),
+                quotaBinding == null ? QuotaBindingState.NONE : QuotaBindingState.valueOf(quotaBinding));
     }
 
     /**
@@ -3348,7 +3586,7 @@ public final class JdbcExecutionStore implements ExecutionStore {
     private static String runColumns() {
         return "id, session_id, status, caller_ref, request_id, config_hash, input_text, finish_cause, turn_count,"
                 + " interruptions, token_in, token_out, created_at, finished_at, scope_ref, resume_from_run_id,"
-                + " resume_seq";
+                + " resume_seq, quota_reservation_id, quota_bind_state";
     }
 
     /**

@@ -11,6 +11,7 @@ import io.github.ggbnffj.holdfast.internal.governance.ToolExecution;
 import io.github.ggbnffj.holdfast.internal.governance.ToolInvocation;
 import io.github.ggbnffj.holdfast.internal.orchestration.ModelCallLimits;
 import io.github.ggbnffj.holdfast.internal.orchestration.TurnResult;
+import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.internal.state.Run;
 import io.github.ggbnffj.holdfast.internal.state.SessionState;
 import io.github.ggbnffj.holdfast.port.CancellationToken;
@@ -22,6 +23,7 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.HolderToken;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelErrorCategory;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -35,12 +37,15 @@ import io.github.ggbnffj.holdfast.port.ToolSpec;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.TraceContext;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayChannelConfig;
+import io.github.ggbnffj.holdfast.replay.ReplayConfigSource;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -138,6 +143,14 @@ final class ReplayEngine {
     /** 回放运行没有进入终态时报告的原因。 */
     private static final String INCOMPLETE = "回放运行没有进入终态";
 
+    /** 全量回放时渠道有效配置未知的限制说明前缀。 */
+    private static final String LIMIT_FULL_UNKNOWN_CHANNEL =
+            "配置快照缺少渠道有效配置，全量回放不调用模型，渠道按未知记录：";
+
+    /** 半量回放或只读实跑时渠道有效配置未知的限制说明前缀。 */
+    private static final String LIMIT_LIVE_UNKNOWN_CHANNEL =
+            "渠道有效配置未知，无法证明历史值，沿用旧装配的模型端口：";
+
     /** 纳秒换算。 */
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
@@ -164,21 +177,40 @@ final class ReplayEngine {
     }
 
     /**
-     * 回放一次运行。材料不足或哈希不匹配时返回带失败说明的报告，不抛异常。
+     * 回放一次运行，不使用显式候选渠道配置。材料不足或哈希不匹配时返回带失败说明的报告，不抛异常。
      *
      * @param originalRunId 原运行标识
      * @param mode          回放模式
      * @return 回放报告
      */
     ReplayReport replay(RunId originalRunId, ReplayMode mode) {
+        return replay(originalRunId, mode, Map.of());
+    }
+
+    /**
+     * 回放一次运行，半量回放与只读实跑可以使用宿主显式指定的候选渠道配置。
+     *
+     * 候选配置只覆盖运行实际引用的渠道，且优先于钉住值；全量回放只使用录制结果，忽略候选配置。
+     * 报告按渠道列出实际使用的配置来源与限制说明；需要实时调用而配置无法判定时预检拒绝，不创建回放运行。
+     * 材料不足或哈希不匹配时返回带失败说明的报告，不抛异常。
+     *
+     * @param originalRunId     原运行标识
+     * @param mode              回放模式
+     * @param candidateChannels 候选渠道配置，按渠道名索引；全量回放忽略
+     * @return 回放报告
+     * @throws IllegalArgumentException 候选渠道配置的键与描述符渠道名不一致
+     */
+    ReplayReport replay(RunId originalRunId, ReplayMode mode, Map<String, ModelChannelConfig> candidateChannels) {
         Objects.requireNonNull(originalRunId, "原运行标识不能为空");
         Objects.requireNonNull(mode, "回放模式不能为空");
+        Map<String, ModelChannelConfig> validatedCandidates = validateCandidates(candidateChannels);
         long startedNanos = kernel.clock().nanoTime();
         ReplayManifest manifest;
         try {
             manifest = ReplayManifest.load(kernel.store(), originalRunId);
         } catch (NoSuchElementException exception) {
-            return preflightFailure(originalRunId, mode, false, false, startedNanos, exception.getMessage());
+            return preflightFailure(originalRunId, mode, false, false, startedNanos, exception.getMessage(),
+                    List.of(), List.of());
         }
         RunRecord original = manifest.run();
         boolean configMatched = manifest.snapshot() != null
@@ -194,11 +226,14 @@ final class ReplayEngine {
             }
         } catch (RuntimeException exception) {
             return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                    exception.getMessage());
+                    exception.getMessage(), List.of(), List.of());
         }
         AgentDefinition definition;
         List<ToolSpec> specs;
         boolean copyRecorded;
+        PinnedChannels pinned = null;
+        List<ReplayChannelConfig> channelConfigs = List.of();
+        List<String> limitations = List.of();
         try {
             definition = kernel.definition(original.configHash());
             copyRecorded = definition.mode() != OrchestrationMode.REACT;
@@ -209,18 +244,27 @@ final class ReplayEngine {
             skillMatched = skillMatched && kernel.snapshot(definition).skillHashes()
                     .equals(manifest.snapshot() == null ? java.util.Map.of()
                             : manifest.snapshot().skillHashes());
+            Map<String, ModelChannelConfig> effectiveCandidates = mode == ReplayMode.FULL
+                    ? Map.of() : validatedCandidates;
+            pinned = new PinnedChannels(kernel, Objects.requireNonNull(manifest.snapshot(), "配置快照不能为空"),
+                    effectiveCandidates);
+            channelConfigs = describeChannels(pinned, definition);
+            limitations = limitations(channelConfigs, mode);
+            if (mode != ReplayMode.FULL) {
+                pinned.requireRestorable(definition);
+            }
         } catch (RuntimeException exception) {
             return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                    exception.getMessage());
+                    exception.getMessage(), channelConfigs, limitations);
         }
         if (!skillMatched) {
             return preflightFailure(originalRunId, mode, configMatched, false, startedNanos,
-                    "技能内容与配置快照不一致");
+                    "技能内容与配置快照不一致", channelConfigs, limitations);
         }
         SessionRecord originalSession = kernel.store().session(original.sessionId()).orElse(null);
         if (originalSession == null) {
             return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                    SESSION_ABSENT + original.sessionId().value());
+                    SESSION_ABSENT + original.sessionId().value(), channelConfigs, limitations);
         }
         ReplayScript script = null;
         if (!copyRecorded && mode != ReplayMode.READ_ONLY_LIVE) {
@@ -228,11 +272,11 @@ final class ReplayEngine {
                 script = ReplayScript.from(manifest.entries(), manifest.attempts(), mode == ReplayMode.FULL);
             } catch (RuntimeException exception) {
                 return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                        exception.getMessage());
+                        exception.getMessage(), channelConfigs, limitations);
             }
             if (mode == ReplayMode.FULL && script.steps().isEmpty()) {
                 return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                        OUTPUT_MISSING);
+                        OUTPUT_MISSING, channelConfigs, limitations);
             }
         }
         SessionRecord session;
@@ -245,7 +289,7 @@ final class ReplayEngine {
             queued = kernel.store().admitRun(session.sessionId(), draft, REPLAY_QUEUE_LIMIT).run();
         } catch (RuntimeException exception) {
             return preflightFailure(originalRunId, mode, configMatched, skillMatched, startedNanos,
-                    ADMISSION_FAILED + exception.getMessage());
+                    ADMISSION_FAILED + exception.getMessage(), channelConfigs, limitations);
         }
         TraceContext trace = kernel.traceSource().current();
         kernel.telemetry().runTrace(queued.runId(),
@@ -254,9 +298,76 @@ final class ReplayEngine {
         LOGGER.info("replay.started originalRunId={} replayRunId={} sessionId={} mode={}", original.runId().value(),
                 queued.runId().value(), session.sessionId().value(), mode);
         ReplayReport report = new Execution(manifest, original, definition, specs, session, queued, mode, script,
-                configMatched, skillMatched, startedNanos).run();
+                pinned, configMatched, skillMatched, startedNanos, channelConfigs, limitations).run();
         notifyReplayFinished(report.replayRunId(), original.runId(), mode, report);
         return report;
+    }
+
+    /**
+     * 校验并冻结候选渠道配置：键不能为空白，描述符不能为空，且键必须与描述符的渠道名一致。
+     *
+     * @param candidateChannels 调用方传入的候选渠道配置，可空
+     * @return 冻结后的候选渠道配置，未指定时为空映射
+     * @throws IllegalArgumentException 键为空白或与描述符渠道名不一致
+     */
+    static Map<String, ModelChannelConfig> validateCandidates(Map<String, ModelChannelConfig> candidateChannels) {
+        if (candidateChannels == null || candidateChannels.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ModelChannelConfig> validated = new LinkedHashMap<>(candidateChannels.size());
+        for (Map.Entry<String, ModelChannelConfig> entry : candidateChannels.entrySet()) {
+            String channel = entry.getKey();
+            ModelChannelConfig config = entry.getValue();
+            if (channel == null || channel.isBlank()) {
+                throw new IllegalArgumentException("候选渠道配置的渠道名不能为空白");
+            }
+            if (config == null) {
+                throw new IllegalArgumentException("候选渠道配置不能为空：" + channel);
+            }
+            if (!channel.equals(config.channel())) {
+                throw new IllegalArgumentException("候选渠道配置的键与描述符渠道名不一致：" + channel + " / "
+                        + config.channel());
+            }
+            validated.put(channel, config);
+        }
+        return Map.copyOf(validated);
+    }
+
+    /**
+     * 描述定义实际引用的每个渠道在本次回放里的配置来源。
+     *
+     * @param pinned     按钉住值与候选值解析渠道配置的解析器
+     * @param definition 智能体定义
+     * @return 每个引用渠道的配置来源，按渠道名升序
+     */
+    private static List<ReplayChannelConfig> describeChannels(PinnedChannels pinned, AgentDefinition definition) {
+        List<ReplayChannelConfig> configs = new ArrayList<>();
+        for (String channel : ConfigSnapshots.referencedChannels(definition)) {
+            configs.add(pinned.describe(channel));
+        }
+        return List.copyOf(configs);
+    }
+
+    /**
+     * 由渠道配置来源生成限制说明：未知渠道在两种情形下各有一句固定说明，没有未知渠道时为空。
+     *
+     * @param channelConfigs 渠道配置来源
+     * @param mode           回放模式
+     * @return 限制说明列表
+     */
+    private static List<String> limitations(List<ReplayChannelConfig> channelConfigs, ReplayMode mode) {
+        List<String> limitations = new ArrayList<>();
+        for (ReplayChannelConfig config : channelConfigs) {
+            if (config.source() != ReplayConfigSource.UNKNOWN) {
+                continue;
+            }
+            if (mode == ReplayMode.FULL) {
+                limitations.add(LIMIT_FULL_UNKNOWN_CHANNEL + config.channel());
+            } else {
+                limitations.add(LIMIT_LIVE_UNKNOWN_CHANNEL + config.channel());
+            }
+        }
+        return List.copyOf(limitations);
     }
 
     /**
@@ -316,13 +427,16 @@ final class ReplayEngine {
      * @param skillMatched  技能哈希是否匹配
      * @param startedNanos  开始时的单调时钟读数
      * @param reason        失败说明
+     * @param channelConfigs 渠道配置来源，定义还没取回时为空
+     * @param limitations    限制说明，定义还没取回时为空
      * @return 失败报告
      */
     private ReplayReport preflightFailure(RunId originalRunId, ReplayMode mode, boolean configMatched,
-            boolean skillMatched, long startedNanos, String reason) {
+            boolean skillMatched, long startedNanos, String reason, List<ReplayChannelConfig> channelConfigs,
+            List<String> limitations) {
         ReplayReport report = new ReplayReport(originalRunId, null, null, mode, RunStatus.FAILED,
                 FinishCause.RECOVERY_FAILED, Usage.NONE, configMatched, skillMatched, false, List.of(), List.of(),
-                elapsedMillis(startedNanos, kernel.clock().nanoTime()), reason);
+                elapsedMillis(startedNanos, kernel.clock().nanoTime()), reason, channelConfigs, limitations);
         notifyReplayFinished(report.replayRunId(), originalRunId, mode, report);
         return report;
     }
@@ -374,6 +488,9 @@ final class ReplayEngine {
         /** 全量回放的录制模型端口，其余模式为空。 */
         private final ReplayModelPort replayModel;
 
+        /** 需要实时调用模型时按钉住配置或候选配置还原的渠道解析器。 */
+        private final PinnedChannels pinned;
+
         /** 配置哈希是否匹配。 */
         private final boolean configMatched;
 
@@ -382,6 +499,12 @@ final class ReplayEngine {
 
         /** 开始时的单调时钟读数。 */
         private final long startedNanos;
+
+        /** 每个引用渠道的配置来源。 */
+        private final List<ReplayChannelConfig> channelConfigs;
+
+        /** 限制说明。 */
+        private final List<String> limitations;
 
         /** 模型输入装配器。 */
         private final ModelInputAssembler assembler;
@@ -422,15 +545,19 @@ final class ReplayEngine {
          * @param toolSpecs    工具描述
          * @param session      临时会话
          * @param queued       临时会话里的排队运行
-         * @param mode         回放模式
-         * @param script       录制脚本
+         * @param mode          回放模式
+         * @param script        录制脚本
+         * @param pinned        按钉住值或候选值解析渠道配置的解析器
          * @param configMatched 配置哈希是否匹配
          * @param skillMatched  技能哈希是否匹配
          * @param startedNanos  开始时的单调时钟读数
+         * @param channelConfigs 渠道配置来源
+         * @param limitations    限制说明
          */
         private Execution(ReplayManifest manifest, RunRecord original, AgentDefinition definition,
                 List<ToolSpec> toolSpecs, SessionRecord session, RunRecord queued, ReplayMode mode,
-                ReplayScript script, boolean configMatched, boolean skillMatched, long startedNanos) {
+                ReplayScript script, PinnedChannels pinned, boolean configMatched, boolean skillMatched,
+                long startedNanos, List<ReplayChannelConfig> channelConfigs, List<String> limitations) {
             this.manifest = manifest;
             this.original = original;
             this.definition = definition;
@@ -442,10 +569,14 @@ final class ReplayEngine {
             this.copyRecorded = definition.mode() != OrchestrationMode.REACT;
             this.replayModel = mode == ReplayMode.FULL && script != null
                     ? new ReplayModelPort(script.steps()) : null;
+            this.pinned = pinned;
             this.configMatched = configMatched;
             this.skillMatched = skillMatched;
             this.startedNanos = startedNanos;
-            this.assembler = kernel.newAssembler(definition);
+            this.channelConfigs = channelConfigs;
+            this.limitations = limitations;
+            this.assembler = mode == ReplayMode.FULL ? kernel.newAssembler(definition)
+                    : pinned.assembler(definition);
             ModelCallLimits limits = kernel.modelCallLimits();
             this.observer = new ReplayModelObserver(limits, kernel.clock());
             this.toolReplays = new ArrayList<>();
@@ -626,7 +757,7 @@ final class ReplayEngine {
                     return;
                 }
                 ModelPort port = mode == ReplayMode.FULL ? replayModel
-                        : kernel.model(definition.modelChannel());
+                        : pinned.model(definition.modelChannel());
                 TurnResult turn = kernel.strategy(definition.mode()).run(definition, session.sessionId(),
                         state.entries(), port, observer, toolSpecs, assembler);
                 if (turn instanceof TurnResult.Failed failed) {
@@ -912,7 +1043,7 @@ final class ReplayEngine {
             }
             return new ReplayReport(original.runId(), queued.runId(), session.sessionId(), mode, status,
                     cause, finished.usage(), configMatched, skillMatched, differences.isEmpty(), differences,
-                    toolReplays, elapsed(), failure);
+                    toolReplays, elapsed(), failure, channelConfigs, limitations);
         }
 
         /**

@@ -942,6 +942,85 @@ public abstract class AbstractExecutionStoreContract {
         assertThat(store().toolCalls(second.runId())).containsExactly(secondLedger);
     }
 
+    @Test
+    void shouldListPendingQuotaBindingsInOrderAndBoundThemForScheduling() {
+        SessionRecord session = newSession();
+        SessionRecord other = newSession();
+        RunRecord first = admitWithQuota(session, "quota-res-1");
+        RunRecord second = admitWithQuota(session, "quota-res-2");
+        RunRecord plain = admit(other.sessionId());
+
+        assertThat(first.quotaBinding()).isEqualTo(QuotaBindingState.PENDING);
+        assertThat(first.quotaReservationId()).isEqualTo("quota-res-1");
+        assertThat(store().runsPendingQuotaBinding(10)).extracting(RunRecord::runId)
+                .containsExactly(first.runId(), second.runId());
+        assertThat(store().runsPendingQuotaBinding(1)).extracting(RunRecord::runId).containsExactly(first.runId());
+        assertThatThrownBy(() -> store().runsPendingQuotaBinding(0)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(store().runByQuotaReservation("quota-res-1")).contains(first);
+        assertThat(store().queuedRuns(10)).extracting(RunRecord::runId).containsExactly(plain.runId());
+        assertThat(store().nextQueuedRun(other.sessionId())).contains(plain);
+        assertThat(store().nextQueuedRun(session.sessionId())).isEmpty();
+        assertThat(store().acquire(session.sessionId(), first.runId(), HolderToken.issue(), LEASE)).isFalse();
+
+        assertThat(store().markQuotaBound(first.runId())).isTrue();
+        assertThat(store().runsPendingQuotaBinding(10)).extracting(RunRecord::runId).containsExactly(second.runId());
+        assertThat(store().run(first.runId()).orElseThrow().quotaBinding()).isEqualTo(QuotaBindingState.BOUND);
+        assertThat(store().nextQueuedRun(session.sessionId())).contains(store().run(first.runId()).orElseThrow());
+    }
+
+    @Test
+    void shouldCloseAnUnboundRunOnlyWhenItNeverStarted() {
+        SessionRecord session = newSession();
+        RunRecord pending = admitWithQuota(session, "quota-close-1");
+        RunRecord bound = admitWithQuota(session, "quota-close-2");
+        assertThat(store().markQuotaBound(bound.runId())).isTrue();
+        Instant finishedAt = Instant.EPOCH.plusSeconds(20);
+
+        assertThat(store().closeUnboundQuotaRun(bound.runId(), finishedAt))
+                .as("已经绑定的运行不能按未执行收口").isFalse();
+        assertThat(store().closeUnboundQuotaRun(pending.runId(), finishedAt)).isTrue();
+
+        RunRecord closed = store().run(pending.runId()).orElseThrow();
+        assertThat(closed.status()).isEqualTo(RunStatus.FAILED);
+        assertThat(closed.finishCause()).isEqualTo(FinishCause.QUOTA_BINDING_FAILED);
+        assertThat(closed.finishedAt()).isEqualTo(finishedAt);
+        assertThat(closed.quotaBinding()).isEqualTo(QuotaBindingState.NONE);
+        assertThat(closed.quotaReservationId()).isNull();
+        assertThat(store().runsPendingQuotaBinding(10)).extracting(RunRecord::runId).doesNotContain(pending.runId());
+        assertThat(store().closeUnboundQuotaRun(pending.runId(), finishedAt)).as("重复收口是空操作").isFalse();
+        assertThat(store().runByQuotaReservation("quota-close-1")).isEmpty();
+        assertThat(store().closeUnboundQuotaRun(new RunId("999999999"), finishedAt)).isFalse();
+    }
+
+    @Test
+    void shouldCloseAnUnboundRunAsCancelledWhenCancelWasRequested() {
+        SessionRecord session = newSession();
+        RunRecord pending = admitWithQuota(session, "quota-close-cancel");
+        Instant acceptedAt = Instant.EPOCH.plusSeconds(10);
+        store().requestCancel(pending.runId(), acceptedAt);
+
+        assertThat(store().closeUnboundQuotaRun(pending.runId(), acceptedAt)).isTrue();
+
+        RunRecord closed = store().run(pending.runId()).orElseThrow();
+        assertThat(closed.status()).isEqualTo(RunStatus.CANCELLED);
+        assertThat(closed.finishCause()).isEqualTo(FinishCause.CANCELLED);
+        assertThat(closed.finishedAt()).isEqualTo(acceptedAt);
+        assertThat(closed.quotaBinding()).isEqualTo(QuotaBindingState.NONE);
+        assertThat(closed.quotaReservationId()).isNull();
+    }
+
+    /**
+     * 受理一个带临时配额预占凭据的排队运行。
+     *
+     * @param session       所属会话
+     * @param reservationId 临时预占凭据
+     * @return 受理后的运行记录
+     */
+    private RunRecord admitWithQuota(SessionRecord session, String reservationId) {
+        RunDraft draft = new RunDraft(CALLER, null, CONFIG, INPUT, Instant.EPOCH, null, null, 0L, reservationId);
+        return store().admitRun(session.sessionId(), draft, QUEUE_LIMIT).run();
+    }
+
     /**
      * 在并发用例里等一个起跑门闩。
      *

@@ -32,7 +32,7 @@ import java.util.List;
 final class JdbcSchema {
 
     /** 内核支持的模式版本。 */
-    static final int CURRENT_VERSION = 9;
+    static final int CURRENT_VERSION = 12;
 
     /** 脚本所在的类路径根目录。 */
     private static final String RESOURCE_ROOT = "holdfast/store/";
@@ -51,7 +51,10 @@ final class JdbcSchema {
             new Migration(2, "V2__progress.sql"), new Migration(3, "V3__phase2_schema.sql"),
             new Migration(4, "V4__run_signal.sql"), new Migration(5, "V5__approval_policy.sql"),
             new Migration(6, "V6__reconciliation.sql"), new Migration(7, "V7__run_attempt_output.sql"),
-            new Migration(8, "V8__quota_lease_and_telemetry.sql"), new Migration(9, "V9__replay_report.sql"));
+            new Migration(8, "V8__quota_lease_and_telemetry.sql"), new Migration(9, "V9__replay_report.sql"),
+            new Migration(10, "V10__quota_binding.sql"),
+            new Migration(11, "V11__quota_binding_recovery.sql"),
+            new Migration(12, "V12__quota_settlement_recovery.sql"));
 
     /** 数据源。 */
     private final DataSource dataSource;
@@ -87,11 +90,14 @@ final class JdbcSchema {
                 applyMissing(0);
                 return;
             }
-            throw new IllegalStateException("库里的模式还没初始化，请执行脚本 " + script(1));
+            throw new IllegalStateException("库里的模式还没初始化，内核需要模式版本 " + CURRENT_VERSION
+                    + "；请从脚本 " + script(1) + " 开始按顺序执行到 " + script(CURRENT_VERSION)
+                    + "，或打开 holdfast.store.auto-upgrade 由内核补齐");
         }
         if (version > CURRENT_VERSION) {
             throw new IllegalStateException("库里的模式版本是 " + version + "，比内核支持的 " + CURRENT_VERSION
-                    + " 新；请升级内核，或把数据库回退到受支持的版本");
+                    + " 新；请升级内核到支持该模式版本的版本，或把数据库回退到受支持的版本 " + CURRENT_VERSION
+                    + "；版本一致前不要让新旧实例同时写入");
         }
         if (version < CURRENT_VERSION) {
             if (config.autoUpgrade()) {
@@ -99,7 +105,8 @@ final class JdbcSchema {
                 return;
             }
             throw new IllegalStateException("库里的模式版本是 " + version + "，内核需要 " + CURRENT_VERSION
-                    + "；请执行脚本 " + script(version + 1));
+                    + "；请从脚本 " + script(version + 1) + " 开始按顺序执行到 " + script(CURRENT_VERSION)
+                    + "，或打开 holdfast.store.auto-upgrade 由内核补齐");
         }
     }
 

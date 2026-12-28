@@ -1,0 +1,104 @@
+# holdfast-core 公开签名兼容增量：只登记新增的类型、成员或方法。
+# ticket 09：凭据提供者新增三个默认方法，供同渠道多凭据故障切换声明多凭据并报告失败与成功；旧实现无需修改。
+method io.github.ggbnffj.holdfast.port.CredentialProvider.multiple(java.lang.String):boolean public default
+method io.github.ggbnffj.holdfast.port.CredentialProvider.reportFailure(java.lang.String,java.lang.String):void public default
+method io.github.ggbnffj.holdfast.port.CredentialProvider.reportSuccess(java.lang.String,java.lang.String):void public default
+# ticket 02：全部是加法。运行记录与受理内容新增可空的临时预占凭据和绑定态，旧构造保留并等价于无配额；
+# 两个存储端口的新方法都是默认方法，旧适配器不用改源码；配额策略新增临时预占有效期与扫描间隔，旧构造取默认值。
+component io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft quotaReservationId:java.lang.String
+component io.github.ggbnffj.holdfast.port.QuotaStore$Request expiresAt:java.time.Instant
+component io.github.ggbnffj.holdfast.port.RunRecord quotaBinding:io.github.ggbnffj.holdfast.port.QuotaBindingState
+component io.github.ggbnffj.holdfast.port.RunRecord quotaReservationId:java.lang.String
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState BOUND
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState NONE
+constant io.github.ggbnffj.holdfast.port.QuotaBindingState PENDING
+constructor io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft(java.lang.String,java.lang.String,io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,java.time.Instant,java.lang.String,io.github.ggbnffj.holdfast.port.RunId,long,java.lang.String) public
+constructor io.github.ggbnffj.holdfast.port.QuotaPolicy(boolean,java.time.Duration,int,long,int,long,java.time.Duration,boolean,java.time.Duration,java.time.Duration) public
+constructor io.github.ggbnffj.holdfast.port.QuotaStore$Request(java.lang.String,java.lang.String,java.lang.String,java.time.Instant,long,int,long,int,java.time.Instant) public
+constructor io.github.ggbnffj.holdfast.port.RunRecord(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.SessionId,io.github.ggbnffj.holdfast.port.RunStatus,java.lang.String,java.lang.String,io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,io.github.ggbnffj.holdfast.port.FinishCause,int,int,io.github.ggbnffj.holdfast.port.Usage,java.time.Instant,java.time.Instant,java.lang.String,io.github.ggbnffj.holdfast.port.RunId,long,java.lang.String,io.github.ggbnffj.holdfast.port.QuotaBindingState) public
+field io.github.ggbnffj.holdfast.port.QuotaPolicy DEFAULT_SCAN_INTERVAL:java.time.Duration public static final
+field io.github.ggbnffj.holdfast.port.QuotaPolicy DEFAULT_TEMPORARY_TTL:java.time.Duration public static final
+method io.github.ggbnffj.holdfast.port.ExecutionStore$RunDraft.quotaReservationId():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ExecutionStore.clearQuotaBinding(io.github.ggbnffj.holdfast.port.RunId):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.markQuotaBound(io.github.ggbnffj.holdfast.port.RunId):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.runByQuotaReservation(java.lang.String):java.util.Optional<io.github.ggbnffj.holdfast.port.RunRecord> public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.supportsQuotaBinding():boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaBindingState.valueOf(java.lang.String):io.github.ggbnffj.holdfast.port.QuotaBindingState public static
+method io.github.ggbnffj.holdfast.port.QuotaBindingState.values():io.github.ggbnffj.holdfast.port.QuotaBindingState[] public static
+method io.github.ggbnffj.holdfast.port.QuotaPolicy.expiryScanInterval():java.time.Duration public
+method io.github.ggbnffj.holdfast.port.QuotaPolicy.temporaryTtl():java.time.Duration public
+method io.github.ggbnffj.holdfast.port.QuotaStore$Request.expiresAt():java.time.Instant public
+method io.github.ggbnffj.holdfast.port.QuotaStore.bindIfPresent(java.lang.String,java.lang.String):boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.expiredTemporaryReservations(java.time.Instant,int):java.util.List<java.lang.String> public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.releaseExpiredTemporary(java.lang.String,java.time.Instant):boolean public default
+method io.github.ggbnffj.holdfast.port.QuotaStore.supportsTemporaryExpiry():boolean public default
+method io.github.ggbnffj.holdfast.port.RunRecord.quotaBinding():io.github.ggbnffj.holdfast.port.QuotaBindingState public
+method io.github.ggbnffj.holdfast.port.RunRecord.quotaReservationId():java.lang.String public
+type io.github.ggbnffj.holdfast.port.QuotaBindingState kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.port.QuotaBindingState> implements=- permits=-
+# ticket 06：配置快照新增格式版本与渠道有效配置；新增渠道有效配置描述符与渠道工厂两个端口类型。
+type io.github.ggbnffj.holdfast.port.ModelChannelConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+type io.github.ggbnffj.holdfast.port.ModelChannelFactory kind=interface modifiers=public abstract typeparams=- extends=- implements=- permits=-
+component io.github.ggbnffj.holdfast.port.ConfigSnapshot formatVersion:int
+component io.github.ggbnffj.holdfast.port.ConfigSnapshot channelConfigs:java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig channel:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig model:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig reasoningEffort:java.lang.String
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig temperature:java.lang.Double
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig maxOutputTokens:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig contextWindowTokens:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig inputCharBudget:java.lang.Integer
+component io.github.ggbnffj.holdfast.port.ModelChannelConfig projectionStrategyVersion:java.lang.String
+constructor io.github.ggbnffj.holdfast.port.ConfigSnapshot(io.github.ggbnffj.holdfast.port.ConfigSnapshotHash,java.lang.String,java.lang.String,java.lang.String,java.util.List<java.lang.String>,java.lang.String,int,int,long,java.time.Duration,java.lang.String,int,int,java.util.Map<java.lang.String, java.lang.String>,java.util.Map<java.lang.String, java.lang.String>,java.lang.String,java.lang.String,int,java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>) public
+constructor io.github.ggbnffj.holdfast.port.ModelChannelConfig(java.lang.String,java.lang.String,java.lang.String,java.lang.Double,java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.String) public
+field io.github.ggbnffj.holdfast.port.ConfigSnapshot CURRENT_FORMAT_VERSION:int public static final = 2
+field io.github.ggbnffj.holdfast.port.ConfigSnapshot LEGACY_FORMAT_VERSION:int public static final = 1
+method io.github.ggbnffj.holdfast.port.ConfigSnapshot.channelConfigs():java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig> public
+method io.github.ggbnffj.holdfast.port.ConfigSnapshot.formatVersion():int public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.contextWindowTokens():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.inputCharBudget():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.known():boolean public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.maxOutputTokens():java.lang.Integer public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.model():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.projectionStrategyVersion():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.reasoningEffort():java.lang.String public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.temperature():java.lang.Double public
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.unknown(java.lang.String):io.github.ggbnffj.holdfast.port.ModelChannelConfig public static
+method io.github.ggbnffj.holdfast.port.ModelChannelFactory.create(io.github.ggbnffj.holdfast.port.ModelChannelConfig):java.util.Optional<io.github.ggbnffj.holdfast.port.ModelPort> public abstract
+# ticket 03：全部是加法。结束原因新增配额绑定失败，用于无法建立绑定的未执行运行安全收口；
+# 执行存储端口新增两个默认方法，分别按等待绑定态分页扫描与收口无法绑定的运行，旧适配器不用改源码。
+constant io.github.ggbnffj.holdfast.port.FinishCause QUOTA_BINDING_FAILED
+method io.github.ggbnffj.holdfast.port.ExecutionStore.closeUnboundQuotaRun(io.github.ggbnffj.holdfast.port.RunId,java.time.Instant):boolean public default
+method io.github.ggbnffj.holdfast.port.ExecutionStore.runsPendingQuotaBinding(int):java.util.List<io.github.ggbnffj.holdfast.port.RunRecord> public default
+# ticket 07：回放报告新增渠道配置来源与限制说明，旧构造保留；新增来源枚举、来源条目与显式候选回放入口，均为加法。
+type io.github.ggbnffj.holdfast.replay.ReplayChannelConfig kind=record modifiers=public final typeparams=- extends=java.lang.Record implements=- permits=-
+type io.github.ggbnffj.holdfast.replay.ReplayConfigSource kind=enum modifiers=public final typeparams=- extends=java.lang.Enum<io.github.ggbnffj.holdfast.replay.ReplayConfigSource> implements=- permits=-
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig channel:java.lang.String
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig source:io.github.ggbnffj.holdfast.replay.ReplayConfigSource
+component io.github.ggbnffj.holdfast.replay.ReplayChannelConfig config:io.github.ggbnffj.holdfast.port.ModelChannelConfig
+component io.github.ggbnffj.holdfast.replay.ReplayReport channelConfigs:java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig>
+component io.github.ggbnffj.holdfast.replay.ReplayReport limitations:java.util.List<java.lang.String>
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource HISTORICAL
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource CANDIDATE
+constant io.github.ggbnffj.holdfast.replay.ReplayConfigSource UNKNOWN
+constructor io.github.ggbnffj.holdfast.replay.ReplayChannelConfig(java.lang.String,io.github.ggbnffj.holdfast.replay.ReplayConfigSource,io.github.ggbnffj.holdfast.port.ModelChannelConfig) public
+constructor io.github.ggbnffj.holdfast.replay.ReplayReport(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.port.SessionId,io.github.ggbnffj.holdfast.replay.ReplayMode,io.github.ggbnffj.holdfast.port.RunStatus,io.github.ggbnffj.holdfast.port.FinishCause,io.github.ggbnffj.holdfast.port.Usage,boolean,boolean,boolean,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayReport$EntryDifference>,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayReport$ToolReplay>,long,java.lang.String,java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig>,java.util.List<java.lang.String>) public
+method io.github.ggbnffj.holdfast.OperationsClient.replay(io.github.ggbnffj.holdfast.port.RunId,io.github.ggbnffj.holdfast.replay.ReplayMode,java.lang.String,java.lang.String,java.util.Map<java.lang.String, io.github.ggbnffj.holdfast.port.ModelChannelConfig>):io.github.ggbnffj.holdfast.replay.ReplayReport public default
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.channel():java.lang.String public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.config():io.github.ggbnffj.holdfast.port.ModelChannelConfig public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.equals(java.lang.Object):boolean public final
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.hashCode():int public final
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.source():io.github.ggbnffj.holdfast.replay.ReplayConfigSource public
+method io.github.ggbnffj.holdfast.replay.ReplayChannelConfig.toString():java.lang.String public final
+method io.github.ggbnffj.holdfast.replay.ReplayConfigSource.valueOf(java.lang.String):io.github.ggbnffj.holdfast.replay.ReplayConfigSource public static
+method io.github.ggbnffj.holdfast.replay.ReplayConfigSource.values():io.github.ggbnffj.holdfast.replay.ReplayConfigSource[] public static
+method io.github.ggbnffj.holdfast.replay.ReplayReport.channelConfigs():java.util.List<io.github.ggbnffj.holdfast.replay.ReplayChannelConfig> public
+method io.github.ggbnffj.holdfast.replay.ReplayReport.limitations():java.util.List<java.lang.String> public
+# ticket 07：投影策略版本与字符预算换算移到端口公开类型，starter 不再引用内核内部装配包。
+field io.github.ggbnffj.holdfast.port.ModelChannelConfig CURRENT_PROJECTION_STRATEGY_VERSION:java.lang.String public static final = "1"
+method io.github.ggbnffj.holdfast.port.ModelChannelConfig.charBudget(int):int public static
+# ticket 04：全部是加法。配额存储端口新增一个默认方法，分页列出已绑定、尚未结算或释放的凭据，旧适配器不用改源码。
+method io.github.ggbnffj.holdfast.port.QuotaStore.unsettledBoundLeases(int):java.util.List<java.lang.String> public default

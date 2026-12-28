@@ -12,6 +12,8 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -102,6 +104,50 @@ public final class JdbcQuotaStore implements QuotaStore {
         if (reservationId.equals(runId)) {
             return;
         }
+        if (!renameReservation(reservationId, runId)) {
+            throw new StorageException("预占凭据不存在，无法绑定到运行：" + reservationId);
+        }
+    }
+
+    /**
+     * 把仍然有效的临时预占凭据绑定到运行标识，并把凭据失效与存储故障区分开。
+     * 与 bind 同一条带条件的更新：旧凭据存在时改名为运行标识并转为非临时；旧凭据不存在但运行标识已经存在时
+     * 视为已经绑定；两者都不在时返回 false。与条件释放在同一行上互斥，所以并发时只可能出现有效绑定或一次退还。
+     *
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     * @return 绑定成功或已经绑定为 true，凭据已经失效为 false
+     * @throws StorageException 数据库读写失败，或运行标识已被另一条预占占用
+     */
+    @Override
+    public boolean bindIfPresent(String reservationId, String runId) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        if (reservationId.equals(runId)) {
+            return leaseExists(runId);
+        }
+        return renameReservation(reservationId, runId);
+    }
+
+    /**
+     * JDBC 适配器具备临时预占过期回收能力。
+     *
+     * @return 总是为 true
+     */
+    @Override
+    public boolean supportsTemporaryExpiry() {
+        return true;
+    }
+
+    /**
+     * 在一个事务里把临时预占凭据改名为运行标识，并标记为非临时、清掉到期时刻。
+     *
+     * @param reservationId 临时预占凭据
+     * @param runId         运行标识
+     * @return 本次改名或已经绑定为 true，两者都不存在为 false
+     * @throws StorageException 数据库读写失败，或运行标识已被另一条预占占用
+     */
+    private boolean renameReservation(String reservationId, String runId) {
         boolean duplicate = false;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
@@ -109,16 +155,14 @@ public final class JdbcQuotaStore implements QuotaStore {
                 int updated = renameLease(connection, reservationId, runId);
                 if (updated == 0 && !leaseExists(connection, runId)) {
                     connection.rollback();
-                    throw new StorageException("预占凭据不存在，无法绑定到运行：" + reservationId);
+                    return false;
                 }
                 connection.commit();
-                return;
+                return true;
             } catch (SQLException exception) {
                 rollback(connection, exception);
                 throw exception;
             }
-        } catch (StorageException exception) {
-            throw exception;
         } catch (SQLException exception) {
             if (!duplicateKey(exception)) {
                 throw new StorageException("绑定配额预占失败", exception);
@@ -126,7 +170,7 @@ public final class JdbcQuotaStore implements QuotaStore {
             duplicate = true;
         }
         if (duplicate && leaseExists(runId)) {
-            return;
+            return true;
         }
         throw new StorageException("绑定配额预占失败：运行标识已被占用：" + runId);
     }
@@ -150,24 +194,28 @@ public final class JdbcQuotaStore implements QuotaStore {
         if (actualTokens < 0L) {
             throw new IllegalArgumentException("实际 token 数不能为负数");
         }
+        Optional<QuotaUsage> result;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 Settled settled = consumeLease(connection, reservationId);
                 if (settled == null) {
                     connection.commit();
-                    return usage(scopeRef, periodStart);
+                    result = usage(scopeRef, periodStart);
+                } else {
+                    adjustUsage(connection, settled.scopeRef(), settled.periodStart(), 0,
+                            actualTokens - settled.reservedTokens());
+                    connection.commit();
+                    result = usage(settled.scopeRef(), settled.periodStart());
                 }
-                adjustUsage(connection, scopeRef, periodStart, 0, actualTokens - settled.reservedTokens());
-                connection.commit();
             } catch (SQLException exception) {
                 rollback(connection, exception);
                 throw exception;
             }
-            return usage(scopeRef, periodStart);
         } catch (SQLException exception) {
             throw new StorageException("结算配额失败", exception);
         }
+        return result;
     }
 
     /**
@@ -188,7 +236,7 @@ public final class JdbcQuotaStore implements QuotaStore {
             try {
                 Settled settled = consumeLease(connection, reservationId);
                 if (settled != null) {
-                    adjustUsage(connection, scopeRef, periodStart, -1, -settled.reservedTokens());
+                    adjustUsage(connection, settled.scopeRef(), settled.periodStart(), -1, -settled.reservedTokens());
                 }
                 connection.commit();
             } catch (SQLException exception) {
@@ -197,6 +245,113 @@ public final class JdbcQuotaStore implements QuotaStore {
             }
         } catch (SQLException exception) {
             throw new StorageException("释放配额预占失败", exception);
+        }
+    }
+
+    /**
+     * 列出已经到期、仍为临时状态的预占凭据，按到期时刻升序，最多 limit 条。
+     *
+     * @param now   当前时刻
+     * @param limit 最多取几条
+     * @return 已到期的临时凭据
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public List<String> expiredTemporaryReservations(Instant now, int limit) {
+        Objects.requireNonNull(now, "当前时刻不能为空");
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT reservation_id FROM " + leaseTable
+                + " WHERE is_temporary = TRUE AND expires_at IS NOT NULL AND expires_at <= ?"
+                + " ORDER BY expires_at, reservation_id LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, local(now));
+            statement.setInt(2, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<String> expired = new ArrayList<>(Math.min(limit, 16));
+                while (result.next()) {
+                    expired.add(result.getString("reservation_id"));
+                }
+                return expired;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取过期配额预占失败", exception);
+        }
+    }
+
+    /**
+     * 条件释放一条已经到期的临时预占：同一个事务里确认它仍为临时凭据且已经到期，删除它并按它自己保存的
+     * 作用域与原周期回退运行次数、估算 token 与并发名额。重复或并发调用至多退还一次。
+     *
+     * @param reservationId 临时预占凭据
+     * @param now           当前时刻
+     * @return 本次实际退还时为 true
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public boolean releaseExpiredTemporary(String reservationId, Instant now) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        Objects.requireNonNull(now, "当前时刻不能为空");
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Settled settled = lockExpiredTemporary(connection, reservationId, now);
+                if (settled == null) {
+                    connection.rollback();
+                    return false;
+                }
+                String delete = "DELETE FROM " + leaseTable
+                        + " WHERE reservation_id = ? AND is_temporary = TRUE AND expires_at IS NOT NULL"
+                        + " AND expires_at <= ?";
+                try (PreparedStatement statement = connection.prepareStatement(delete)) {
+                    statement.setString(1, reservationId);
+                    statement.setObject(2, local(now));
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                adjustUsage(connection, settled.scopeRef(), settled.periodStart(), -1, -settled.reservedTokens());
+                connection.commit();
+                return true;
+            } catch (SQLException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("释放过期配额预占失败", exception);
+        }
+    }
+
+    /**
+     * 列出已经绑定到运行标识、还没有结算或释放的凭据，按创建时刻与凭据升序，最多 limit 条。
+     * 终态对账用它找出运行已经进入终态、结算应答未确认的凭据；临时凭据与已经结算或释放的凭据不在结果里。
+     *
+     * @param limit 最多取几条，必须是正数
+     * @return 已经绑定、尚未结算或释放的凭据
+     * @throws StorageException 数据库读写失败
+     */
+    @Override
+    public List<String> unsettledBoundLeases(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        String sql = "SELECT reservation_id FROM " + leaseTable
+                + " WHERE is_temporary = FALSE ORDER BY created_at, reservation_id LIMIT ?";
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit);
+            try (ResultSet result = statement.executeQuery()) {
+                List<String> leases = new ArrayList<>(Math.min(limit, 16));
+                while (result.next()) {
+                    leases.add(result.getString("reservation_id"));
+                }
+                return leases;
+            }
+        } catch (SQLException exception) {
+            throw new StorageException("读取待结算配额凭据失败", exception);
         }
     }
 
@@ -225,7 +380,8 @@ public final class JdbcQuotaStore implements QuotaStore {
     }
 
     /**
-     * 删除旧配额数据，返回删除行数。
+     * 删除旧周期的历史配额用量，返回删除行数。未结算的凭据事实与仍有凭据的用量都保留，
+     * 所以历史清理不会删掉待处理或未结算的配额事实。
      *
      * @param cutoff 截止时刻
      * @return 删除行数
@@ -234,19 +390,16 @@ public final class JdbcQuotaStore implements QuotaStore {
     @Override
     public int deleteUsageBefore(Instant cutoff) {
         Objects.requireNonNull(cutoff, "截止时刻不能为空");
-        String leases = "DELETE FROM " + leaseTable + " WHERE created_at < ?";
-        String usages = "DELETE FROM " + usageTable + " WHERE updated_at < ?";
+        String usages = "DELETE FROM " + usageTable + " WHERE updated_at < ? AND NOT EXISTS (SELECT 1 FROM "
+                + leaseTable + " WHERE " + leaseTable + ".scope_ref = " + usageTable + ".scope_ref AND "
+                + leaseTable + ".period_start = " + usageTable + ".period_start)";
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
-            int deleted = 0;
             try {
-                try (PreparedStatement statement = connection.prepareStatement(leases)) {
-                    statement.setObject(1, local(cutoff));
-                    deleted += statement.executeUpdate();
-                }
+                int deleted;
                 try (PreparedStatement statement = connection.prepareStatement(usages)) {
                     statement.setObject(1, local(cutoff));
-                    deleted += statement.executeUpdate();
+                    deleted = statement.executeUpdate();
                 }
                 connection.commit();
                 return deleted;
@@ -398,8 +551,8 @@ public final class JdbcQuotaStore implements QuotaStore {
      */
     private void insertLease(Connection connection, Request request) throws SQLException {
         String sql = "INSERT INTO " + leaseTable
-                + " (reservation_id, scope_ref, caller_ref, period_start, reserved_tokens, created_at)"
-                + " VALUES (?, ?, ?, ?, ?, ?)";
+                + " (reservation_id, scope_ref, caller_ref, period_start, reserved_tokens, created_at, is_temporary,"
+                + " expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, request.reservationId());
             statement.setString(2, request.scopeRef());
@@ -407,12 +560,14 @@ public final class JdbcQuotaStore implements QuotaStore {
             statement.setObject(4, local(request.periodStart()));
             statement.setLong(5, request.estimatedTokens());
             statement.setObject(6, LocalDateTime.now());
+            statement.setBoolean(7, true);
+            statement.setObject(8, request.expiresAt() == null ? null : local(request.expiresAt()));
             statement.executeUpdate();
         }
     }
 
     /**
-     * 把一条预占凭据改名为运行标识。
+     * 把一条预占凭据改名为运行标识，并标记为非临时、清掉到期时刻。
      *
      * @param connection    连接
      * @param reservationId 临时预占凭据
@@ -421,11 +576,39 @@ public final class JdbcQuotaStore implements QuotaStore {
      * @throws SQLException 更新失败或运行标识已存在
      */
     private int renameLease(Connection connection, String reservationId, String runId) throws SQLException {
-        String sql = "UPDATE " + leaseTable + " SET reservation_id = ? WHERE reservation_id = ?";
+        String sql = "UPDATE " + leaseTable
+                + " SET reservation_id = ?, is_temporary = FALSE, expires_at = NULL WHERE reservation_id = ?";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, runId);
             statement.setString(2, reservationId);
             return statement.executeUpdate();
+        }
+    }
+
+    /**
+     * 锁定一条仍为临时状态且已经到期的预占凭据并读出它的原始账目。
+     *
+     * @param connection    连接
+     * @param reservationId 临时预占凭据
+     * @param now           当前时刻
+     * @return 已到期的凭据，不存在、已绑定或尚未到期时为空
+     * @throws SQLException 读写失败
+     */
+    private Settled lockExpiredTemporary(Connection connection, String reservationId, Instant now)
+            throws SQLException {
+        String sql = "SELECT scope_ref, period_start, reserved_tokens FROM " + leaseTable
+                + " WHERE reservation_id = ? AND is_temporary = TRUE AND expires_at IS NOT NULL AND expires_at <= ?"
+                + " FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, reservationId);
+            statement.setObject(2, local(now));
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return null;
+                }
+                return new Settled(result.getString("scope_ref"), localInstant(result, "period_start"),
+                        result.getLong("reserved_tokens"));
+            }
         }
     }
 

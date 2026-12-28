@@ -45,7 +45,10 @@ public enum FinishCause {
     RECOVERY_FAILED,
 
     /** 等待用户输入超时，可以补充输入后用新的运行续跑。 */
-    INPUT_TIMEOUT;
+    INPUT_TIMEOUT,
+
+    /** 已受理但配额预占无法绑定到运行，确认从未执行后安全收口。 */
+    QUOTA_BINDING_FAILED;
 
     /**
      * 这个结束原因对应的终态。

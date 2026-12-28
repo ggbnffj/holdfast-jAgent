@@ -54,8 +54,9 @@ final class ModuleBoundaries {
     private static final int EXPECTED_MODULE_COUNT = 8;
     private static final Pattern TYPE_NAME = Pattern
             .compile("[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+");
+    /** 配置键：小写加点分；映射型条目的键名一段可以写成星号，例如 holdfast.models.*.temperature。 */
     private static final Pattern PROPERTY_KEY = Pattern
-            .compile("[a-z0-9]+(?:-[a-z0-9]+)*(?:\\.[a-z0-9]+(?:-[a-z0-9]+)*)+");
+            .compile("(?:[a-z0-9]+|\\*)(?:-[a-z0-9]+)*(?:\\.(?:[a-z0-9]+|\\*)(?:-[a-z0-9]+)*)+");
     private static final Pattern PATH_VALUE = Pattern.compile("(?:GET|POST|PUT|DELETE|PATCH) /\\S+");
     private static final Pattern ENTRY_NAME = Pattern.compile("[a-z]+(?:-[a-z]+)*(?:\\.[a-z]+(?:-[a-z]+)*)+");
 

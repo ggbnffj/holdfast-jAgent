@@ -58,8 +58,11 @@ import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
+import io.github.ggbnffj.holdfast.port.ModelChannelFactory;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.ModelPriceTable;
+import io.github.ggbnffj.holdfast.port.QuotaBindingState;
 import io.github.ggbnffj.holdfast.port.QuotaPolicy;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
@@ -377,8 +380,62 @@ public final class Kernel implements AgentClient {
     /** 配额存储不可用时按失败关闭拒绝的说明。 */
     private static final String QUOTA_UNAVAILABLE = "配额存储不可用，按失败关闭拒绝受理";
 
+    /** 临时预占凭据已被过期回收或释放，拒绝受理的说明；与存储故障不同，失败放行也不放行。 */
+    private static final String QUOTA_RESERVATION_EXPIRED = "临时配额预占已失效，拒绝受理";
+
+    /** 执行存储不具备配额绑定确认能力、配额又启用时拒绝受理的说明。 */
+    private static final String QUOTA_BINDING_UNSUPPORTED = "启用了配额，但执行存储不具备配额绑定确认能力，拒绝受理";
+
+    /** 配额存储不具备临时预占过期回收能力、配额又启用时拒绝受理的说明。 */
+    private static final String QUOTA_EXPIRY_UNSUPPORTED = "启用了配额，但配额存储不具备临时预占过期回收能力，拒绝受理";
+
     /** 结算配额用量失败时记录的说明。 */
     private static final String QUOTA_SETTLE_FAILED = "结算配额用量失败，已记录的运行不受影响";
+
+    /** 过期配额预占扫描的批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_EXPIRY_BATCH = 100;
+
+    /** 扫描过期临时预占列表失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_SCAN_FAILED = "扫描过期配额预占失败，保留待核对：";
+
+    /** 核对过期临时预占关联失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_CHECK_FAILED = "核对过期配额预占关联失败，保留待核对：";
+
+    /** 释放过期临时预占失败时记录的说明；只附异常类别，不打印凭据。 */
+    private static final String QUOTA_EXPIRY_RELEASE_FAILED = "释放过期配额预占失败，保留待核对：";
+
+    /** 还没有扫描过过期配额预占的标记。 */
+    private static final long NEVER_SCANNED = -1L;
+
+    /** 等待配额绑定的运行扫描批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_RECOVERY_BATCH = 100;
+
+    /** 扫描等待配额绑定的运行失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_SCAN_FAILED = "扫描等待配额绑定的运行失败，保留待核对：";
+
+    /** 补绑或收口等待绑定运行失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_FAILED = "补绑或收口等待配额绑定的运行失败，保留待核对：";
+
+    /** 等待绑定运行的证据与状态矛盾时记录的说明；不打印正文或凭据。 */
+    private static final String QUOTA_RECOVERY_CONTRADICTION = "等待配额绑定的运行证据矛盾，保留待核对";
+
+    /** 终态补结扫描的批大小，有界，积压时分多批排空。 */
+    static final int QUOTA_SETTLE_BATCH = 100;
+
+    /** 扫描待结算配额凭据失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_SCAN_FAILED = "扫描待补结配额凭据失败，保留待核对：";
+
+    /** 核对终态运行配额用量失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_LOOKUP_FAILED = "核对终态运行配额用量失败，保留待核对：";
+
+    /** 终态运行的配额凭据找不到对应运行时记录的说明；不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_CONTRADICTION = "终态运行的配额凭据找不到对应运行，保留待核对";
+
+    /** 终态运行已执行回合但用量缺失时记录的说明；不擅自记零，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_USAGE_MISSING = "终态运行已执行回合但用量缺失，保留待核对";
+
+    /** 终态补结或退还失败时记录的说明；只附异常类别，不打印正文或凭据。 */
+    private static final String QUOTA_SETTLE_RECONCILE_FAILED = "终态补结配额失败，保留待核对：";
 
     /** 执行存储。 */
     private final ExecutionStore store;
@@ -443,6 +500,9 @@ public final class Kernel implements AgentClient {
     /** 上次清理旧配额数据的单调时钟读数，零表示还没清理过。 */
     private final AtomicLong lastQuotaSweep = new AtomicLong();
 
+    /** 上次扫描过期配额预占的单调时钟读数，负数表示还没扫描过。 */
+    private final AtomicLong lastQuotaExpiryScan = new AtomicLong(NEVER_SCANNED);
+
     /** 是否自动接管租约过期的运行。 */
     private final boolean recoveryEnabled;
 
@@ -460,6 +520,9 @@ public final class Kernel implements AgentClient {
 
     /** DAG 只读节点的并行上限。 */
     private final int dagParallelism;
+
+    /** 是否启用 DAG 节点预算；默认关闭，关闭时节点预算字段不生效，行为与按 Run 计一致。 */
+    private final boolean dagNodeBudgetEnabled;
 
     /** 工具批次等待线程的执行器。 */
     private final Executor toolBatchExecutor;
@@ -481,6 +544,12 @@ public final class Kernel implements AgentClient {
 
     /** 模型渠道到模型端口的映射。 */
     private final Map<String, ModelPort> channels;
+
+    /** 模型渠道到当前有效配置描述符的映射，用于生成新配置快照与比对是否可复用当前端口。 */
+    private final Map<String, ModelChannelConfig> channelConfigs;
+
+    /** 按钉住的渠道配置还原模型端口的工厂，没有登记时为空。 */
+    private final ModelChannelFactory modelChannelFactory;
 
     /** 模型渠道到上下文窗口的映射，按 token 计；没有配置的渠道取默认值。 */
     private final Map<String, Integer> contextWindows;
@@ -543,6 +612,7 @@ public final class Kernel implements AgentClient {
      * @param tools 工具注册表
      * @param toolParallelism 同一批只读工具的并行上限
      * @param dagParallelism DAG 只读节点的并行上限
+     * @param dagNodeBudgetEnabled 是否启用 DAG 节点预算
      * @param toolBatchExecutor 工具批次等待线程的执行器，为空时由内核创建
      * @param jsonCodec JSON 编解码端口，阶段门槛解析与工具参数共用
      * @param maxConcurrentRuns 并发运行上限，用来给工具批次池定上界
@@ -551,6 +621,8 @@ public final class Kernel implements AgentClient {
      * @param approvalTimeout 审批等待的默认超时
      * @param replayRetention 回放材料保留期
      * @param channels 模型渠道到模型端口的映射
+     * @param channelConfigs 模型渠道到有效配置描述符的映射
+     * @param modelChannelFactory 按钉住的渠道配置还原模型端口的工厂，可以为空
      * @param contextWindows 模型渠道到上下文窗口的映射
      * @param agents   智能体键到定义的映射
      * @param predicates 宿主登记的命名规则谓词
@@ -571,9 +643,10 @@ public final class Kernel implements AgentClient {
             ModelCallLimits modelCallLimits, ModelPriceTable modelPriceTable, RunTelemetry telemetry,
             AdmissionPermissionPolicy admissionPolicy, int queueLimit, Duration scanInterval, boolean recoveryEnabled,
             int restartLimit, ToolCatalog tools, int toolParallelism, int dagParallelism,
-            Executor toolBatchExecutor,
+            boolean dagNodeBudgetEnabled, Executor toolBatchExecutor,
             JsonCodec jsonCodec, int maxConcurrentRuns, ApprovalService approvals, ApprovalPolicy approvalPolicy,
             Duration approvalTimeout, Duration replayRetention, Map<String, ModelPort> channels,
+            Map<String, ModelChannelConfig> channelConfigs, ModelChannelFactory modelChannelFactory,
             Map<String, Integer> contextWindows, Map<String, AgentDefinition> agents,
             Map<String, Predicate<DagPredicateInput>> predicates, RequestRouter requestRouter,
             Map<String, ConfigVersion> configVersions, SkillCatalog skillCatalog, SkillPolicy skillPolicy,
@@ -596,6 +669,7 @@ public final class Kernel implements AgentClient {
         this.jsonCodec = jsonCodec;
         this.toolParallelism = toolParallelism;
         this.dagParallelism = dagParallelism;
+        this.dagNodeBudgetEnabled = dagNodeBudgetEnabled;
         if (toolBatchExecutor == null) {
             long capacity = (long) maxConcurrentRuns * toolParallelism;
             int bound = (int) Math.min(Integer.MAX_VALUE, Math.max(toolParallelism, capacity));
@@ -611,6 +685,8 @@ public final class Kernel implements AgentClient {
         this.approvalTimeout = approvalTimeout;
         this.replayRetention = new ReplayRetention(store, clock, replayRetention);
         this.channels = channels;
+        this.channelConfigs = channelConfigs;
+        this.modelChannelFactory = modelChannelFactory;
         this.contextWindows = contextWindows;
         this.agents = agents;
         this.predicates = predicates;
@@ -628,8 +704,7 @@ public final class Kernel implements AgentClient {
         this.skillHash = skillHashes.isEmpty() ? null : ConfigSnapshots.hashSkills(skillHashes).value();
         Map<String, ConfigSnapshotHash> computed = new HashMap<>(agents.size());
         for (AgentDefinition definition : agents.values()) {
-            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()),
-                    this.skillHashes);
+            ConfigSnapshot snapshot = snapshotFor(definition);
             computed.put(definition.key(), snapshot.hash());
             storeSnapshot(snapshot);
             snapshots.put(snapshot.hash(), definition);
@@ -637,8 +712,7 @@ public final class Kernel implements AgentClient {
         Map<String, ConfigSnapshotHash> versions = new HashMap<>(configVersions.size());
         for (Map.Entry<String, ConfigVersion> entry : configVersions.entrySet()) {
             AgentDefinition versionDefinition = entry.getValue().definition();
-            ConfigSnapshot snapshot = ConfigSnapshots.snapshot(versionDefinition,
-                    tools.specs(versionDefinition.tools()), this.skillHashes);
+            ConfigSnapshot snapshot = snapshotFor(versionDefinition);
             versions.put(entry.getKey(), snapshot.hash());
             storeSnapshot(snapshot);
             snapshots.put(snapshot.hash(), versionDefinition);
@@ -837,7 +911,19 @@ public final class Kernel implements AgentClient {
      * @return 回放报告
      */
     ReplayReport replay(RunId runId, ReplayMode mode) {
-        return new ReplayEngine(this).replay(runId, mode);
+        return replay(runId, mode, Map.of());
+    }
+
+    /**
+     * 回放一次已经结束的运行，半量回放与只读实跑可以使用宿主为本次回放显式指定的候选渠道配置。
+     *
+     * @param runId             原运行标识
+     * @param mode              回放模式
+     * @param candidateChannels 候选渠道配置，按渠道名索引；全量回放忽略
+     * @return 回放报告
+     */
+    ReplayReport replay(RunId runId, ReplayMode mode, Map<String, ModelChannelConfig> candidateChannels) {
+        return new ReplayEngine(this).replay(runId, mode, candidateChannels);
     }
 
     /**
@@ -936,7 +1022,7 @@ public final class Kernel implements AgentClient {
         Instant now = clock.now();
         String reservationId = reserveQuotaBeforeAdmission(callerRef, scopeRef, now);
         ExecutionStore.RunDraft draft = new ExecutionStore.RunDraft(callerRef, requestId,
-                configHash, input, now, scopeRef);
+                configHash, input, now, scopeRef, null, 0L, reservationId);
         AdmissionResult result;
         try {
             result = store.admitRun(session.sessionId(), draft, queueLimit);
@@ -1123,12 +1209,13 @@ public final class Kernel implements AgentClient {
     /**
      * 受理写库前原子预占配额：先用临时凭据占住运行次数、估算 token 与并发名额，写库后再绑定到运行标识。
      * 超限或存储不可用且不允许放行时直接拒绝，不写任何运行行；存储故障允许放行时退回无预占。
+     * 两个存储不具备配额恢复要求的能力时同样在写库前拒绝并说明差距，不退回到没有绑定确认或临时预占永不回收的旧行为。
      *
      * @param callerRef 调用者标识
      * @param scopeRef  作用域引用
      * @param now       本次受理时刻，同时作为运行受理时间与周期折算依据
      * @return 临时预占凭据，没有预占时为空
-     * @throws AdmissionRejectedException 配额超限或存储不可用且不允许放行
+     * @throws AdmissionRejectedException 配额超限、存储不可用且不允许放行，或存储不具备配额能力
      */
     private String reserveQuotaBeforeAdmission(String callerRef, String scopeRef, Instant now) {
         if (!quotaPolicy.enabled() || ReplayEngine.isReplayMarked(scopeRef)) {
@@ -1138,10 +1225,18 @@ public final class Kernel implements AgentClient {
             rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
             return null;
         }
+        if (!store.supportsQuotaBinding()) {
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_BINDING_UNSUPPORTED);
+            return null;
+        }
+        if (!quotaStore.supportsTemporaryExpiry()) {
+            rejectQuota(AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_EXPIRY_UNSUPPORTED);
+            return null;
+        }
         String reservationId = "quota-" + UUID.randomUUID();
         QuotaStore.Request request = new QuotaStore.Request(reservationId, quotaKey(scopeRef, callerRef),
                 callerRef, quotaPolicy.periodStart(now), quotaPolicy.estimatedTokens(), quotaPolicy.maxRuns(),
-                quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency());
+                quotaPolicy.maxTokens(), quotaPolicy.maxConcurrency(), now.plus(quotaPolicy.temporaryTtl()));
         QuotaStore.Decision decision;
         try {
             decision = quotaStore.reserve(request);
@@ -1161,29 +1256,100 @@ public final class Kernel implements AgentClient {
                     ? QUOTA_RATE_LIMITED : QUOTA_BUDGET_EXHAUSTED;
             rejectQuota(reason, message);
         }
-        return reservationId;
+        return decision.reservation() == null ? reservationId : decision.reservation().reservationId();
     }
 
     /**
-     * 把临时预占凭据绑定到刚写入的运行标识。绑定失败时先释放临时预占：失败放行只记日志继续，
-     * 失败关闭则丢弃刚写入的排队运行并拒绝受理。
+     * 把临时预占凭据绑定到刚写入的运行标识，并把运行的配额绑定态从等待绑定改为已绑定。
+     *
+     * 语义说明：
+     * 凭据已经被过期回收或释放时，不论失败关闭还是显式放行都拒绝受理并丢弃刚写入的排队运行：已失效的凭据
+     * 不得使运行获得派发资格，这不是存储故障，显式放行只针对存储故障。只有配额存储读写失败才按故障姿态处理：
+     * 失败放行记日志并把运行标记为无配额可执行；失败关闭丢弃刚写入的排队运行并拒绝受理。
+     * 绑定成功但确认绑定态失败时，失败关闭按已绑定的运行标识释放预占后丢弃并拒绝，失败放行则尝试清掉等待绑定态。
      *
      * @param reservationId 临时预占凭据，没有预占时为空
      * @param record        刚写入的运行记录
+     * @throws AdmissionRejectedException 凭据已失效，或存储故障且不允许放行
      */
     private void bindQuotaReservation(String reservationId, RunRecord record) {
         if (reservationId == null || quotaStore == null) {
             return;
         }
+        boolean bound;
         try {
-            quotaStore.bind(reservationId, record.runId().value());
+            bound = quotaStore.bindIfPresent(reservationId, record.runId().value());
         } catch (RuntimeException exception) {
+            if (bindingSettledElsewhere(record)) {
+                return;
+            }
             releaseQuotaReservation(reservationId, record.callerRef(), record.scopeRef(), record.createdAt());
+            releaseQuota(record);
             if (quotaPolicy.failOpen()) {
-                LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续：" + exception.getMessage());
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，绑定预占到运行失败，按放行继续："
+                        + exception.getClass().getSimpleName());
+                markQuotaExecutableWithoutQuota(record);
                 return;
             }
             rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+            return;
+        }
+        if (!bound) {
+            LOGGER.warn(QUOTA_RESERVATION_EXPIRED + "：" + record.runId().value());
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_RESERVATION_EXPIRED);
+            return;
+        }
+        try {
+            if (!store.markQuotaBound(record.runId())) {
+                throw new StorageException("确认配额绑定失败：运行不在等待绑定态");
+            }
+        } catch (RuntimeException exception) {
+            if (bindingSettledElsewhere(record)) {
+                return;
+            }
+            releaseQuota(record);
+            if (quotaPolicy.failOpen()) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，确认配额绑定失败，按放行继续："
+                        + exception.getClass().getSimpleName());
+                markQuotaExecutableWithoutQuota(record);
+                return;
+            }
+            rejectQuota(record, AdmissionRejectedException.Reason.QUOTA_UNAVAILABLE, QUOTA_UNAVAILABLE);
+        }
+    }
+
+    /**
+     * 绑定调用出错之后核对运行行：另一个实例可能已经按持久关联补绑并确认，或已经按显式放行清掉等待绑定。
+     * 读取失败时按仍待处理对待，交给故障姿态收口。
+     *
+     * @param record 刚写入的运行记录
+     * @return 运行已经离开等待绑定态时为 true
+     */
+    private boolean bindingSettledElsewhere(RunRecord record) {
+        try {
+            RunRecord current = store.run(record.runId()).orElse(null);
+            return current != null && current.quotaBinding() != QuotaBindingState.PENDING;
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，核对运行绑定态失败，按故障姿态处理："
+                    + exception.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /**
+     * 显式放行时把运行从等待绑定改为无配额可执行，避免等待绑定的运行被调度保护挡在队列里。
+     * 只在配额存储故障且策略为显式放行时调用；凭据已失效的运行在调用前已经被拒绝，不会走到这里。
+     *
+     * @param record 运行记录
+     */
+    private void markQuotaExecutableWithoutQuota(RunRecord record) {
+        try {
+            if (!store.clearQuotaBinding(record.runId())) {
+                LOGGER.warn(QUOTA_UNAVAILABLE + "，清除等待绑定态未生效，运行不会被调度");
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_UNAVAILABLE + "，清除等待绑定态失败，运行不会被调度："
+                    + exception.getClass().getSimpleName());
         }
     }
 
@@ -1275,7 +1441,8 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 运行进入终态后按实际用量结算配额。结算失败只记日志，不改变已经写下的运行事实。
+     * 运行进入终态后按实际用量结算配额。结算失败只记日志，不改变已经写下的运行事实；
+     * 已执行回合但物化用量为零时视为用量缺失，不擅自记零，保留预占待终态对账与人工处置。
      *
      * @param runId 运行标识
      */
@@ -1287,18 +1454,35 @@ public final class Kernel implements AgentClient {
         try {
             record = store.run(runId).orElse(null);
         } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_LOOKUP_FAILED + exception.getClass().getSimpleName());
             return;
         }
         if (record == null || !record.status().terminal() || ReplayEngine.isReplayMarked(record.scopeRef())) {
             return;
         }
         long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
+        if (usageMissing(record, actualTokens)) {
+            LOGGER.warn(QUOTA_SETTLE_USAGE_MISSING);
+            return;
+        }
         try {
             quotaStore.settle(runId.value(), quotaKey(record.scopeRef(), record.callerRef()),
                     quotaPolicy.periodStart(record.createdAt()), actualTokens);
         } catch (RuntimeException exception) {
-            LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getMessage());
+            LOGGER.warn(QUOTA_SETTLE_FAILED + "：" + exception.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 判断终态运行的物化用量是否缺失：已经执行过回合却记到零 token，说明用量事实没有落下来。
+     * 从未执行回合的运行零用量是合法的，例如排队中取消按既有约定结算零 token。
+     *
+     * @param record       终态运行记录
+     * @param actualTokens 物化的输入加输出 token
+     * @return 用量缺失时为 true
+     */
+    private static boolean usageMissing(RunRecord record, long actualTokens) {
+        return record.turnCount() > 0 && actualTokens == 0L;
     }
 
     /**
@@ -1360,7 +1544,7 @@ public final class Kernel implements AgentClient {
         if (!quotaPolicy.enabled() || quotaStore == null) {
             return;
         }
-        long now = System.nanoTime();
+        long now = clock.nanoTime();
         long last = lastQuotaSweep.get();
         long interval = Duration.ofHours(1).toNanos();
         if (last != 0L && now - last < interval) {
@@ -1377,13 +1561,23 @@ public final class Kernel implements AgentClient {
     }
 
     /**
-     * 巡检：取一批排队中的运行交给执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占；
-     * 最后扫描到期的等待，唤醒挂起中的运行。取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。
-     * 释放方的接力是主路径，这里是兜底。
+     * 巡检：先按等待绑定态补绑已受理但绑定未确认的运行，再对账终态补结的配额凭据，再取一批排队中的运行交给
+     * 执行器尝试推进；自动接管打开时，再取一批租约过期的会话尝试抢占；最后扫描到期的等待，唤醒挂起中的运行。
+     * 取不到并发许可或已经被本实例持有都留在存储里，下一轮再试。释放方的接力是主路径，这里是兜底。
      */
     void sweepQueuedRuns() {
         if (shuttingDown.get()) {
             return;
+        }
+        try {
+            recoverPendingQuotaBindings();
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_SCAN_FAILED + exception.getClass().getSimpleName());
+        }
+        try {
+            reconcileTerminalQuotaSettlements();
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_RECONCILE_FAILED + exception.getClass().getSimpleName());
         }
         try {
             for (RunRecord queued : store.queuedRuns(runs.capacity())) {
@@ -1402,6 +1596,304 @@ public final class Kernel implements AgentClient {
         }
         sweepReplayMaterials();
         sweepQuotaUsage();
+        sweepExpiredQuotaIfDue();
+    }
+
+    /**
+     * 按扫描间隔 S 触发一次过期临时预占的核对与回收，最多每 S 一次。扫描失败或无法判断的凭据保留待核对，
+     * 下一个扫描周期重试。
+     */
+    private void sweepExpiredQuotaIfDue() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return;
+        }
+        long now = clock.nanoTime();
+        long interval = quotaPolicy.expiryScanInterval().toNanos();
+        long last = lastQuotaExpiryScan.get();
+        if (last != NEVER_SCANNED && now - last < interval) {
+            return;
+        }
+        if (!lastQuotaExpiryScan.compareAndSet(last, now)) {
+            return;
+        }
+        sweepExpiredQuotaReservations();
+    }
+
+    /**
+     * 扫描一批已经到期的临时预占凭据：先在运行存储按持久关联核对是否已经形成运行，有运行则不回收，留给恢复路径补绑；
+     * 确认没有运行后在配额存储按凭据自己保存的作用域与原周期条件释放，重复或并发扫描至多退还一次。
+     * 运行存储无法判断或两端存储异常时保留待核对，只记低基数诊断，不打印正文或凭据；单项异常不阻塞其他项。
+     *
+     * @return 本次实际退还的预占数
+     */
+    int sweepExpiredQuotaReservations() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        Instant now = clock.now();
+        List<String> expired;
+        try {
+            expired = quotaStore.expiredTemporaryReservations(now, QUOTA_EXPIRY_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_EXPIRY_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (expired == null || expired.isEmpty()) {
+            return 0;
+        }
+        int released = 0;
+        for (String reservationId : expired) {
+            if (reservationId == null) {
+                continue;
+            }
+            try {
+                Optional<RunRecord> linked = store.runByQuotaReservation(reservationId);
+                if (linked.isPresent()) {
+                    continue;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_EXPIRY_CHECK_FAILED + exception.getClass().getSimpleName());
+                continue;
+            }
+            try {
+                if (quotaStore.releaseExpiredTemporary(reservationId, now)) {
+                    released++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_EXPIRY_RELEASE_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return released;
+    }
+
+    /**
+     * 恢复一批已经受理、配额绑定未确认的运行：按运行行上的临时预占凭据核对并补绑，绑定前不调度；
+     * 凭据已失效且确未执行时安全收口，存储异常或证据矛盾时保留待核对并记低基数诊断，不冒险退还。
+     * 两个存储不具备配额绑定确认或临时预占过期能力时什么都不做，不触碰旧行为。
+     *
+     * @return 本次补绑或安全收口成功的运行数
+     */
+    int recoverPendingQuotaBindings() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        if (!store.supportsQuotaBinding() || !quotaStore.supportsTemporaryExpiry()) {
+            return 0;
+        }
+        List<RunRecord> pending;
+        try {
+            pending = store.runsPendingQuotaBinding(QUOTA_RECOVERY_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (pending == null || pending.isEmpty()) {
+            return 0;
+        }
+        int recovered = 0;
+        for (RunRecord run : pending) {
+            if (run == null) {
+                continue;
+            }
+            try {
+                if (recoverPendingQuotaBinding(run)) {
+                    recovered++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return recovered;
+    }
+
+    /**
+     * 核对并处理一个等待绑定的运行：终态运行按从未执行释放预占并清掉等待绑定；排队中的运行先用持久关联的
+     * 临时凭据绑定到运行标识，再确认运行行的绑定态；凭据已经失效时按未执行路径安全收口。
+     * 任何存储异常都向上抛出，由调用方保留待核对并在下一轮重试，不冒险退还。
+     *
+     * @param run 等待绑定的运行
+     * @return 本次补绑或安全收口成功时为 true
+     */
+    private boolean recoverPendingQuotaBinding(RunRecord run) {
+        String reservationId = run.quotaReservationId();
+        if (reservationId == null || reservationId.isBlank()) {
+            LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            return false;
+        }
+        if (run.status().terminal()) {
+            return closeTerminalUnboundRun(run, reservationId);
+        }
+        boolean bound = quotaStore.bindIfPresent(reservationId, run.runId().value());
+        if (!bound) {
+            return safelyExitUnboundRun(run);
+        }
+        if (!store.markQuotaBound(run.runId())) {
+            if (store.run(run.runId()).isEmpty()) {
+                releaseQuota(run);
+            }
+            return false;
+        }
+        releaseIfTerminalAfterBinding(run);
+        return true;
+    }
+
+    /**
+     * 补绑确认之后运行可能已经被取消或失败：它从未执行，按释放语义归还预占，不按实际用量结算。
+     * 读取失败只记低基数诊断，运行已经是已绑定终态，留给终态对账重试。
+     *
+     * @param run 等待绑定的运行
+     */
+    private void releaseIfTerminalAfterBinding(RunRecord run) {
+        RunRecord current;
+        try {
+            current = store.run(run.runId()).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            return;
+        }
+        if (current == null || !current.status().terminal()) {
+            return;
+        }
+        releaseQuota(current);
+    }
+
+    /**
+     * 凭据已经失效时按未执行路径安全收口：把等待绑定的排队运行结束为失败或已取消并清掉等待绑定，
+     * 不退还任何额度，因为凭据已经被过期回收或释放。运行仍为等待绑定且无法收口时记证据矛盾诊断。
+     *
+     * @param run 等待绑定的运行
+     * @return 本次调用把运行安全收口时为 true
+     */
+    private boolean safelyExitUnboundRun(RunRecord run) {
+        Instant now = clock.now();
+        boolean closed = store.closeUnboundQuotaRun(run.runId(), now);
+        if (!closed) {
+            RunRecord current = store.run(run.runId()).orElse(null);
+            if (current != null && current.quotaBinding() == QuotaBindingState.PENDING
+                    && !current.status().terminal()) {
+                LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            }
+            return false;
+        }
+        RunRecord current;
+        try {
+            current = store.run(run.runId()).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_RECOVERY_FAILED + exception.getClass().getSimpleName());
+            current = null;
+        }
+        RunRecord outcome = current == null ? run : current;
+        RunStatus status = current == null ? RunStatus.FAILED : current.status();
+        FinishCause cause = current == null || current.finishCause() == null
+                ? FinishCause.QUOTA_BINDING_FAILED : current.finishCause();
+        telemetry.runFinished(run.runId(), status, cause, outcome.usage(), 0L);
+        RunSignals signals = pending.remove(run.runId());
+        if (signals != null && !signals.terminal()) {
+            signals.complete(new RunOutcome(run.runId(), run.sessionId(), status, cause, "", outcome.usage()));
+        }
+        relay(run.sessionId());
+        return true;
+    }
+
+    /**
+     * 收口一个已经结束但绑定仍未确认的运行：运行从未执行，凭据仍然有效时先绑定到运行标识再按释放语义退还一次，
+     * 然后清掉等待绑定。任何存储异常都向上抛出，由调用方保留待核对并在下一轮重试；重复调用幂等，不会重复退还。
+     *
+     * @param run           已经结束的等待绑定运行
+     * @param reservationId 临时预占凭据
+     * @return 本次调用清掉等待绑定或确认它已经不在了时为 true
+     */
+    private boolean closeTerminalUnboundRun(RunRecord run, String reservationId) {
+        boolean bound = quotaStore.bindIfPresent(reservationId, run.runId().value());
+        if (bound) {
+            quotaStore.release(run.runId().value(), quotaKey(run.scopeRef(), run.callerRef()),
+                    quotaPolicy.periodStart(run.createdAt()));
+        }
+        if (store.clearQuotaBinding(run.runId())) {
+            return true;
+        }
+        RunRecord current = store.run(run.runId()).orElse(null);
+        if (current != null && current.quotaBinding() == QuotaBindingState.PENDING) {
+            LOGGER.warn(QUOTA_RECOVERY_CONTRADICTION);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 对账一批已经绑定、还没有结算或释放的配额凭据：按凭据查运行事实，运行尚未进入终态时不触碰；
+     * 已终态且绑定未确认的运行按从未执行的释放语义退还，已绑定的运行按实际用量结算一次。
+     * 用量缺失、运行读不到、证据矛盾或存储异常时保留待核对并记低基数诊断，下一轮重试；单项异常不阻塞其他项。
+     * 结算按凭据自己保存的原作用域与原周期调整，不重跑模型与工具。
+     *
+     * @return 本次完成补结或退还的凭据数
+     */
+    int reconcileTerminalQuotaSettlements() {
+        if (!quotaPolicy.enabled() || quotaStore == null) {
+            return 0;
+        }
+        List<String> leases;
+        try {
+            leases = quotaStore.unsettledBoundLeases(QUOTA_SETTLE_BATCH);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_SCAN_FAILED + exception.getClass().getSimpleName());
+            return 0;
+        }
+        if (leases == null || leases.isEmpty()) {
+            return 0;
+        }
+        int reconciled = 0;
+        for (String leaseId : leases) {
+            if (leaseId == null) {
+                continue;
+            }
+            try {
+                if (reconcileTerminalQuotaLease(leaseId)) {
+                    reconciled++;
+                }
+            } catch (RuntimeException exception) {
+                LOGGER.warn(QUOTA_SETTLE_RECONCILE_FAILED + exception.getClass().getSimpleName());
+            }
+        }
+        return reconciled;
+    }
+
+    /**
+     * 核对并处理一条已经绑定、还没有结算或释放的配额凭据：运行尚未进入终态时保留不动；
+     * 终态且绑定未确认的运行按未执行路径释放一次；终态已绑定的运行按运行事实里的实际用量结算一次。
+     * 运行不存在或用量缺失时保留凭据待核对，不擅自记零；存储异常向上抛出，由调用方保留待核对并在下一轮重试。
+     *
+     * @param leaseId 已经绑定到运行标识的预占凭据
+     * @return 本次完成补结或退还时为 true
+     */
+    private boolean reconcileTerminalQuotaLease(String leaseId) {
+        RunRecord record;
+        try {
+            record = store.run(new RunId(leaseId)).orElse(null);
+        } catch (RuntimeException exception) {
+            LOGGER.warn(QUOTA_SETTLE_LOOKUP_FAILED + exception.getClass().getSimpleName());
+            return false;
+        }
+        if (record == null) {
+            LOGGER.warn(QUOTA_SETTLE_CONTRADICTION);
+            return false;
+        }
+        if (!record.status().terminal() || ReplayEngine.isReplayMarked(record.scopeRef())) {
+            return false;
+        }
+        if (record.quotaBinding() == QuotaBindingState.PENDING) {
+            quotaStore.release(leaseId, quotaKey(record.scopeRef(), record.callerRef()),
+                    quotaPolicy.periodStart(record.createdAt()));
+            return true;
+        }
+        long actualTokens = (long) record.usage().inputTokens() + record.usage().outputTokens();
+        if (usageMissing(record, actualTokens)) {
+            LOGGER.warn(QUOTA_SETTLE_USAGE_MISSING);
+            return false;
+        }
+        quotaStore.settle(leaseId, quotaKey(record.scopeRef(), record.callerRef()),
+                quotaPolicy.periodStart(record.createdAt()), actualTokens);
+        return true;
     }
 
     /**
@@ -1769,7 +2261,7 @@ public final class Kernel implements AgentClient {
         if (known == null) {
             return null;
         }
-        return ConfigSnapshots.snapshot(known, tools.specs(known.tools()), skillHashes);
+        return snapshotFor(known);
     }
 
     /**
@@ -1810,6 +2302,67 @@ public final class Kernel implements AgentClient {
     int contextWindow(String channel) {
         Integer tokens = contextWindows.get(channel);
         return tokens == null ? DEFAULT_CONTEXT_WINDOW_TOKENS : tokens;
+    }
+
+    /**
+     * 一个渠道在当前实例上的有效配置描述符；渠道没有登记时为空。
+     *
+     * @param channel 渠道名
+     * @return 渠道配置，没有登记时为空
+     */
+    ModelChannelConfig currentChannelConfig(String channel) {
+        return channelConfigs.get(channel);
+    }
+
+    /**
+     * 按钉住的渠道配置还原模型端口的工厂，没有登记时为空。
+     *
+     * @return 渠道工厂
+     */
+    ModelChannelFactory channelFactory() {
+        return modelChannelFactory;
+    }
+
+    /**
+     * 为一个运行构造按快照还原模型与输入预算的解析器。
+     *
+     * @param hash 运行钉住的配置快照哈希
+     * @return 钉住的渠道解析器
+     * @throws IllegalStateException 配置快照取不回
+     */
+    PinnedChannels pinnedChannels(ConfigSnapshotHash hash) {
+        return pinnedChannels(hash, Map.of());
+    }
+
+    /**
+     * 为一个运行构造按快照还原模型与输入预算的解析器，回放时允许带显式候选渠道配置。
+     *
+     * @param hash       运行钉住的配置快照哈希
+     * @param candidates 候选渠道配置，按渠道名索引，可以为空映射
+     * @return 钉住的渠道解析器
+     * @throws IllegalStateException 配置快照取不回
+     */
+    PinnedChannels pinnedChannels(ConfigSnapshotHash hash, Map<String, ModelChannelConfig> candidates) {
+        ConfigSnapshot snapshot = configSnapshot(hash);
+        if (snapshot == null) {
+            throw new IllegalStateException(SNAPSHOT_ABSENT + hash.value());
+        }
+        return new PinnedChannels(this, snapshot, candidates);
+    }
+
+    /**
+     * 按定义引用的渠道生成一份当前格式的配置快照：每个引用渠道取当前有效配置，没有登记时标为未知。
+     *
+     * @param definition 智能体定义
+     * @return 配置快照
+     */
+    private ConfigSnapshot snapshotFor(AgentDefinition definition) {
+        Map<String, ModelChannelConfig> configs = new LinkedHashMap<>();
+        for (String channel : ConfigSnapshots.referencedChannels(definition)) {
+            ModelChannelConfig config = channelConfigs.get(channel);
+            configs.put(channel, config == null ? ModelChannelConfig.unknown(channel) : config);
+        }
+        return ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()), skillHashes, configs);
     }
 
     /**
@@ -1902,7 +2455,7 @@ public final class Kernel implements AgentClient {
                         definition.tools(), definition.mode(), definition.budget(), definition.defaultBusyPolicy(),
                         definition.noProgressTurns(), null, (DagDefinition) plan, definition.parallelism());
         requireImplementedMode(planned);
-        ConfigSnapshot snapshot = ConfigSnapshots.snapshot(planned, tools.specs(planned.tools()), skillHashes);
+        ConfigSnapshot snapshot = snapshotFor(planned);
         storeSnapshot(snapshot);
         snapshots.put(snapshot.hash(), planned);
         return snapshot.hash();
@@ -2087,6 +2640,15 @@ public final class Kernel implements AgentClient {
     }
 
     /**
+     * 是否启用 DAG 节点预算。
+     *
+     * @return 启用时为 true；默认关闭
+     */
+    boolean dagNodeBudgetEnabled() {
+        return dagNodeBudgetEnabled;
+    }
+
+    /**
      * 工具批次等待线程的执行器。
      *
      * @return 执行器
@@ -2201,7 +2763,7 @@ public final class Kernel implements AgentClient {
      * @return 配置快照
      */
     ConfigSnapshot snapshot(AgentDefinition definition) {
-        return ConfigSnapshots.snapshot(definition, tools.specs(definition.tools()), skillHashes);
+        return snapshotFor(definition);
     }
 
     /**
@@ -2257,6 +2819,12 @@ public final class Kernel implements AgentClient {
         /** 模型渠道到模型端口的映射，按登记顺序。 */
         private final Map<String, ModelPort> channels = new LinkedHashMap<>(INITIAL_CAPACITY);
 
+        /** 模型渠道到有效配置描述符的映射，按登记顺序。 */
+        private final Map<String, ModelChannelConfig> channelConfigs = new LinkedHashMap<>(INITIAL_CAPACITY);
+
+        /** 按钉住的渠道配置还原模型端口的工厂，可以为空。 */
+        private ModelChannelFactory modelChannelFactory;
+
         /** 模型渠道到上下文窗口的映射，按登记顺序。 */
         private final Map<String, Integer> contextWindows = new LinkedHashMap<>(INITIAL_CAPACITY);
 
@@ -2298,6 +2866,9 @@ public final class Kernel implements AgentClient {
 
         /** DAG 只读节点的并行上限，默认 4。 */
         private int dagParallelism = DEFAULT_DAG_PARALLELISM;
+
+        /** 是否启用 DAG 节点预算，默认关闭。 */
+        private boolean dagNodeBudgetEnabled;
 
         /** 工具批次等待线程的执行器，为空时由内核按并行上限创建。 */
         private Executor toolBatchExecutor;
@@ -2485,6 +3056,18 @@ public final class Kernel implements AgentClient {
         }
 
         /**
+         * 是否启用 DAG 节点预算，不指定就是关闭。关闭时节点预算字段不生效，行为与按 Run 计一致；
+         * 开启后节点预算只能收紧 Run 剩余预算，并发只读节点在共享账本上预占与结算。
+         *
+         * @param enabled 是否启用
+         * @return 自身，便于链式调用
+         */
+        public Builder dagNodeBudgetEnabled(boolean enabled) {
+            this.dagNodeBudgetEnabled = enabled;
+            return this;
+        }
+
+        /**
          * 指定工具批次等待线程的执行器，不指定就由内核创建有界线程池。测试可注入直接执行器。
          *
          * @param executor 执行器
@@ -2526,6 +3109,32 @@ public final class Kernel implements AgentClient {
                 throw new IllegalArgumentException(CONTEXT_WINDOW_INVALID);
             }
             contextWindows.put(channel, tokens);
+            return this;
+        }
+
+        /**
+         * 登记一个模型渠道的有效配置描述符，进入新配置快照的规范化哈希；不含凭据与端点。
+         *
+         * @param config 渠道有效配置
+         * @return 自身，便于链式调用
+         * @throws IllegalArgumentException 渠道重复登记或渠道名与已登记的不一致
+         */
+        public Builder channelConfig(ModelChannelConfig config) {
+            Objects.requireNonNull(config, "渠道配置不能为空");
+            if (channelConfigs.putIfAbsent(config.channel(), config) != null) {
+                throw new IllegalArgumentException("模型渠道配置重复登记：" + config.channel());
+            }
+            return this;
+        }
+
+        /**
+         * 登记按钉住的渠道配置还原模型端口的工厂；跨实例接管时内核按快照里的配置向它要模型端口。
+         *
+         * @param factory 渠道工厂
+         * @return 自身，便于链式调用
+         */
+        public Builder modelChannelFactory(ModelChannelFactory factory) {
+            this.modelChannelFactory = Objects.requireNonNull(factory, "模型渠道工厂不能为空");
             return this;
         }
 
@@ -3046,6 +3655,25 @@ public final class Kernel implements AgentClient {
                     throw new IllegalStateException(CHANNEL_WINDOW_UNKNOWN + channel);
                 }
             }
+            for (String channel : channelConfigs.keySet()) {
+                if (!channels.containsKey(channel)) {
+                    throw new IllegalStateException("渠道配置引用了没有注册的模型渠道：" + channel);
+                }
+            }
+            Map<String, ModelChannelConfig> effectiveChannelConfigs = new LinkedHashMap<>();
+            for (String channel : channels.keySet()) {
+                ModelChannelConfig configured = channelConfigs.get(channel);
+                if (configured != null) {
+                    effectiveChannelConfigs.put(channel, configured);
+                } else {
+                    Integer window = contextWindows.get(channel);
+                    effectiveChannelConfigs.put(channel, window == null
+                            ? ModelChannelConfig.unknown(channel)
+                            : new ModelChannelConfig(channel, null, null, null, null, window,
+                                    ModelInputAssembler.charBudget(window),
+                                    ModelInputAssembler.PROJECTION_STRATEGY_VERSION));
+                }
+            }
             SkillCatalog scanned = SkillCatalog.scan(skillSources);
             SkillPolicy effectivePolicy = skillPolicy == null
                     ? (scanned.isEmpty() ? SkillPolicy.none()
@@ -3087,9 +3715,10 @@ public final class Kernel implements AgentClient {
             Kernel kernel = new Kernel(executionStore, clock, runs, leaseTtl, leaseRenewInterval,
                     progressPersistInterval, cancelGrace, callLimits, modelPriceTable, telemetry, admissionPolicy,
                     sessionQueueLimit, scanInterval, recoveryEnabled, restartLimit, tools, toolParallelism,
-                    dagParallelism, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
+                    dagParallelism, dagNodeBudgetEnabled, toolBatchExecutor, jsonCodec, maxConcurrentRuns, approvals,
                     effectiveApprovalPolicy,
-                    approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(contextWindows),
+                    approvalTimeout, replayRetention, Map.copyOf(channels), Map.copyOf(effectiveChannelConfigs),
+                    modelChannelFactory, Map.copyOf(contextWindows),
                     Map.copyOf(agents), Map.copyOf(predicates), requestRouter, Map.copyOf(configVersions), scanned,
                     effectivePolicy, effectiveSkillHashes, quotaPolicy, quotaStore, blobStore, eventBroadcast,
                     replayReportStore, traceSource);

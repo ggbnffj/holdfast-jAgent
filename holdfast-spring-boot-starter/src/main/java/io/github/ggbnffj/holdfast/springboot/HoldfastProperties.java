@@ -1,6 +1,7 @@
 package io.github.ggbnffj.holdfast.springboot;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 import java.time.Duration;
 import java.util.List;
@@ -54,8 +55,9 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
         telemetry = telemetry == null ? new TelemetryProperties(null) : telemetry;
         approval = approval == null ? new ApprovalProperties(null, null) : approval;
         replay = replay == null ? new ReplayProperties(null) : replay;
-        dag = dag == null ? new DagProperties(null) : dag;
-        quota = quota == null ? new QuotaProperties(null, null, null, null, null, null, null, null) : quota;
+        dag = dag == null ? new DagProperties(null, null) : dag;
+        quota = quota == null
+                ? new QuotaProperties(null, null, null, null, null, null, null, null, null, null) : quota;
         redis = redis == null ? new RedisProperties(null, null, null, null, null, null, null) : redis;
         tracing = tracing == null ? new TracingProperties(null) : tracing;
         blob = blob == null ? new BlobProperties(null, null) : blob;
@@ -65,18 +67,83 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
 
     /**
      * 一个模型渠道的配置。
+     *
+     * 生成参数三项都是可选的：思考强度支持 none/low/high/max，温度限定在零到二之间的有限值，
+     * 最大输出必须是正整数；未配置时请求体不出现对应字段，保持旧行为。
+     * 凭据故障切换默认关闭：显式打开 credential-failover 并配置备用密钥列表 api-keys 后，
+     * 主密钥与备用密钥组成同渠道凭据池，才在首个增量之前按错误类别切换凭据。
      */
     public record ModelProperties(String provider, String baseUrl, String apiKey, String model,
             Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
             Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
-            Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys) {
+            Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys,
+            String reasoningEffort, Double temperature, Integer maxOutputTokens, Boolean credentialFailover) {
 
         /**
-         * 冻结端点与备用密钥列表。
+         * 冻结端点与备用密钥列表。规范构造显式标注构造绑定，旧构造只供代码直接调用。
          */
+        @ConstructorBinding
         public ModelProperties {
             endpoints = endpoints == null ? List.of() : List.copyOf(endpoints);
             apiKeys = apiKeys == null ? List.of() : List.copyOf(apiKeys);
+        }
+
+        /**
+         * 不带凭据故障切换开关的十六参构造，保留给按生成参数规范构造编写的宿主与测试；开关为空，按关闭处理。
+         *
+         * @param provider                协议
+         * @param baseUrl                 根地址
+         * @param apiKey                  密钥
+         * @param model                   模型名
+         * @param contextWindow           上下文窗口
+         * @param endpoints               端点列表
+         * @param maxConcurrentCalls      渠道并发上限
+         * @param maxQueuedCalls          渠道等待队列上限
+         * @param queueWait               等待超时
+         * @param maxEndpointSwitches     最多换端点次数
+         * @param circuitFailureThreshold 熔断阈值
+         * @param circuitOpen             熔断时长
+         * @param maxRateLimitRetries     限流重试上限
+         * @param apiKeys                 备用密钥列表
+         * @param reasoningEffort         思考强度
+         * @param temperature             采样温度
+         * @param maxOutputTokens         最大输出 token 数
+         */
+        public ModelProperties(String provider, String baseUrl, String apiKey, String model,
+                Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
+                Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
+                Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys,
+                String reasoningEffort, Double temperature, Integer maxOutputTokens) {
+            this(provider, baseUrl, apiKey, model, contextWindow, endpoints, maxConcurrentCalls, maxQueuedCalls,
+                    queueWait, maxEndpointSwitches, circuitFailureThreshold, circuitOpen, maxRateLimitRetries,
+                    apiKeys, reasoningEffort, temperature, maxOutputTokens, null);
+        }
+
+        /**
+         * 不带生成参数与凭据故障切换的旧构造，保留给旧宿主与测试；三项生成参数都为空，请求体不出现对应字段。
+         *
+         * @param provider                协议
+         * @param baseUrl                 根地址
+         * @param apiKey                  密钥
+         * @param model                   模型名
+         * @param contextWindow           上下文窗口
+         * @param endpoints               端点列表
+         * @param maxConcurrentCalls      渠道并发上限
+         * @param maxQueuedCalls          渠道等待队列上限
+         * @param queueWait               等待超时
+         * @param maxEndpointSwitches     最多换端点次数
+         * @param circuitFailureThreshold 熔断阈值
+         * @param circuitOpen             熔断时长
+         * @param maxRateLimitRetries     限流重试上限
+         * @param apiKeys                 备用密钥列表
+         */
+        public ModelProperties(String provider, String baseUrl, String apiKey, String model,
+                Integer contextWindow, List<String> endpoints, Integer maxConcurrentCalls, Integer maxQueuedCalls,
+                Duration queueWait, Integer maxEndpointSwitches, Integer circuitFailureThreshold,
+                Duration circuitOpen, Integer maxRateLimitRetries, List<String> apiKeys) {
+            this(provider, baseUrl, apiKey, model, contextWindow, endpoints, maxConcurrentCalls, maxQueuedCalls,
+                    queueWait, maxEndpointSwitches, circuitFailureThreshold, circuitOpen, maxRateLimitRetries,
+                    apiKeys, null, null, null, null);
         }
     }
 
@@ -262,17 +329,61 @@ public record HoldfastProperties(Map<String, ModelProperties> models, Map<String
     }
 
     /**
-     * DAG 配置（reserved）：节点并行度默认 4；调度与信号量在 DAG 实现票接入。
+     * DAG 配置：节点并行度默认 4；节点预算默认关闭，开启后节点预算只能收紧 Run 剩余预算，
+     * 未配置节点预算的节点继承 Run 剩余，关闭时节点预算字段不生效、行为与按 Run 计一致。
      */
-    public record DagProperties(Integer parallelism) {
+    public record DagProperties(Integer parallelism, Boolean nodeBudgetEnabled) {
+
+        /**
+         * 规范构造显式标注构造绑定，旧构造只供代码直接调用。
+         */
+        @ConstructorBinding
+        public DagProperties {
+        }
+
+        /**
+         * 只配置并行度的旧调用方式，节点预算保持关闭。
+         *
+         * @param parallelism 节点并行度
+         */
+        public DagProperties(Integer parallelism) {
+            this(parallelism, null);
+        }
     }
 
     /**
      * 配额配置：周期默认按天，存储不可用时默认 fail-closed；限额为空表示这一维不限制。
-     * 受理写库后、调度前按估算 token 原子预占，运行结束按实际用量结算；拒绝或调度失败时释放预占。
+     * 受理写库前按估算 token 原子预占，写库后绑定到运行标识，运行结束按实际用量结算；拒绝或调度失败时释放预占。
+     * 临时预占有效期与过期扫描间隔独立于历史保留期，缺省分别取 120 秒与 30 秒，必须为正数。
      */
     public record QuotaProperties(Boolean enabled, String period, Long defaultTokens, Integer defaultRuns,
-            Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen) {
+            Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen,
+            Duration temporaryTtl, Duration scanInterval) {
+
+        /**
+         * 规范构造显式标注构造绑定，旧构造只供代码直接调用。
+         */
+        @ConstructorBinding
+        public QuotaProperties {
+        }
+
+        /**
+         * 不带临时预占有效期与扫描间隔的旧构造，兼容旧调用方；两项取空，由装配取默认值。
+         *
+         * @param enabled           是否启用
+         * @param period            周期
+         * @param defaultTokens     默认 token 上限
+         * @param defaultRuns       默认运行次数上限
+         * @param defaultConcurrency 默认并发上限
+         * @param estimateTokens    估算 token
+         * @param retention         保留期
+         * @param failOpen          存储故障是否放行
+         */
+        public QuotaProperties(Boolean enabled, String period, Long defaultTokens, Integer defaultRuns,
+                Integer defaultConcurrency, Long estimateTokens, Duration retention, Boolean failOpen) {
+            this(enabled, period, defaultTokens, defaultRuns, defaultConcurrency, estimateTokens, retention, failOpen,
+                    null, null);
+        }
     }
 
     /**

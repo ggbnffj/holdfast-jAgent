@@ -87,6 +87,15 @@ public final class OpenAiChatRequestFactory {
     /** 会话标识字段。 */
     private static final String USER_FIELD = "user";
 
+    /** 思考强度字段。 */
+    private static final String REASONING_EFFORT_FIELD = "reasoning_effort";
+
+    /** 采样温度字段。 */
+    private static final String TEMPERATURE_FIELD = "temperature";
+
+    /** 最大输出字段。 */
+    private static final String MAX_TOKENS_FIELD = "max_tokens";
+
     /** 角色字段。 */
     private static final String ROLE_FIELD = "role";
 
@@ -158,6 +167,15 @@ public final class OpenAiChatRequestFactory {
     public static String encodeBody(OpenAiModelConfig config, JsonCodec codec, ModelRequest request) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put(MODEL_FIELD, config.model());
+        if (config.reasoningEffort() != null) {
+            body.put(REASONING_EFFORT_FIELD, config.reasoningEffort());
+        }
+        if (config.temperature() != null) {
+            body.put(TEMPERATURE_FIELD, config.temperature());
+        }
+        if (config.maxOutputTokens() != null) {
+            body.put(MAX_TOKENS_FIELD, config.maxOutputTokens());
+        }
         body.put(STREAM_FIELD, true);
         body.put(STREAM_OPTIONS_FIELD, Map.of(INCLUDE_USAGE_FIELD, true));
         body.put(MESSAGES_FIELD, messages(request));

@@ -3,7 +3,9 @@ package io.github.ggbnffj.holdfast.architecture;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -64,6 +66,31 @@ public abstract class AbstractPublicSurfaceTest {
         assertTrue(result.unlisted().isEmpty(), () -> "公开包里出现了没有登记进公开面清单的类型：\n"
                 + String.join("\n", result.unlisted())
                 + "\n请把它们登记进 " + LIST_PATH + "，或者移进 internal 包。");
+    }
+
+    /**
+     * 公开签名必须与冻结的二期基线兼容：冻结基线里的签名不能删除或改写，新增签名必须登记为兼容增量。
+     *
+     * 测试接缝说明：基线文件在仓库根的 compatibility/baseline/signatures 下，按制品分文件；
+     * 显式传入 -Dholdfast.compat.write=true 时写出当前签名作为新的基线。
+     *
+     * @throws IOException 遍历编译产物失败
+     */
+    @Test
+    void publicSignaturesShouldMatchTheFrozenBaseline() throws IOException {
+        List<String> current = SignatureSnapshot.capture(classesDirectory(), rootPackage());
+        Path baseline = ContractFiles.baselineDir().resolve("signatures").resolve(moduleArtifactId() + ".txt");
+        Path increments = ContractFiles.incrementFile("signatures/" + moduleArtifactId() + ".txt");
+        if (ContractFiles.writeRequested()) {
+            ContractFiles.write(baseline, current);
+            return;
+        }
+        assertTrue(Files.isRegularFile(baseline), () -> "缺少冻结的二期公开签名基线：compatibility/baseline/signatures/"
+                + moduleArtifactId() + ".txt");
+        ContractFiles.Comparison comparison = ContractFiles.compare(ContractFiles.lines(baseline), current,
+                ContractFiles.lines(increments));
+        assertTrue(comparison.compatible(), () -> "公开签名与冻结的二期基线不兼容（模块 " + moduleArtifactId()
+                + "）：\n" + comparison.describe());
     }
 
     private PublicSurfaceScan.Result scan() throws IOException {

@@ -5,9 +5,12 @@ import io.github.ggbnffj.holdfast.TelemetryListener;
 import io.github.ggbnffj.holdfast.TelemetrySink;
 import io.github.ggbnffj.holdfast.port.BlobStore;
 import io.github.ggbnffj.holdfast.port.ConfigCredentials;
+import io.github.ggbnffj.holdfast.port.CredentialProvider;
 import io.github.ggbnffj.holdfast.port.EventBroadcast;
 import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.KeyPoolCredentialProvider;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelPort;
 import io.github.ggbnffj.holdfast.port.QuotaStore;
 import io.github.ggbnffj.holdfast.port.TraceContext;
@@ -24,9 +27,11 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 适配器装配：用反射创建 JDBC 存储与 OpenAI 兼容模型，避免 starter 在运行时依赖具体适配器。
@@ -110,6 +115,12 @@ public final class AdapterFactory {
     /** 默认表前缀。 */
     private static final String DEFAULT_TABLE_PREFIX = "agent";
 
+    /** 默认不自动升级表结构。 */
+    private static final boolean DEFAULT_AUTO_UPGRADE = false;
+
+    /** 默认关闭同渠道多凭据故障切换。 */
+    private static final boolean DEFAULT_CREDENTIAL_FAILOVER = false;
+
     /** 缺少存储适配器时的说明。 */
     private static final String STORE_MISSING = "没有可用的执行存储：请引入 holdfast-store-jdbc 依赖，"
             + "并配置 DataSource（如 spring.datasource.url）；或提供自己的 ExecutionStore Bean。";
@@ -155,7 +166,7 @@ public final class AdapterFactory {
             throw new IllegalStateException(STORE_MISSING, exception);
         }
         String prefix = tablePrefix == null || tablePrefix.isBlank() ? DEFAULT_TABLE_PREFIX : tablePrefix;
-        boolean upgrade = autoUpgrade != null && autoUpgrade;
+        boolean upgrade = autoUpgrade == null ? DEFAULT_AUTO_UPGRADE : autoUpgrade;
         try {
             Class<?> configClass = Class.forName(JDBC_CONFIG);
             Object config = configClass.getConstructor(String.class, boolean.class).newInstance(prefix, upgrade);
@@ -204,15 +215,15 @@ public final class AdapterFactory {
             throw new IllegalStateException(MODEL_MISSING, exception);
         }
         try {
-            Object config = configClass.getConstructor(String.class, List.class, String.class, String.class)
-                    .newInstance(channel, endpoints, model, properties.apiKey());
+            Object config = configClass.getConstructor(String.class, List.class, String.class, String.class,
+                            String.class, Double.class, Integer.class)
+                    .newInstance(channel, endpoints, model, properties.apiKey(), properties.reasoningEffort(),
+                            properties.temperature(), properties.maxOutputTokens());
             Object policy = policy(policyClass, properties);
             Object diagnostics = diagnostics(channel, emitter);
-            ConfigCredentials credentials = new ConfigCredentials(Map.of(channel,
-                    properties.apiKey() == null ? "" : properties.apiKey()));
+            CredentialProvider credentials = credentials(channel, properties);
             Constructor<?> constructor = modelClass.getConstructor(configClass, JsonCodec.class,
-                    diagnosticsClass, io.github.ggbnffj.holdfast.port.CredentialProvider.class, policyClass,
-                    Duration.class);
+                    diagnosticsClass, CredentialProvider.class, policyClass, Duration.class);
             return (ModelPort) constructor.newInstance(config, codec, diagnostics, credentials, policy,
                     cancelExitDeadline);
         } catch (InvocationTargetException exception) {
@@ -220,6 +231,30 @@ public final class AdapterFactory {
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException(CREATE_FAILED + messageOf(exception), exception);
         }
+    }
+
+    /**
+     * 按钉住的渠道配置创建 OpenAI 兼容模型：端点、凭据与治理参数取当前配置，模型名与生成参数取钉住值。
+     *
+     * @param channel            渠道名
+     * @param current            当前渠道配置，提供端点、凭据与治理参数
+     * @param pinned             钉住的渠道有效配置
+     * @param codec              JSON 编解码端口
+     * @param cancelExitDeadline 取消之后等待底层调用退出的时限
+     * @param emitter            遥测发射器
+     * @return 模型端口
+     */
+    public static ModelPort openAiModelPinned(String channel, HoldfastProperties.ModelProperties current,
+            ModelChannelConfig pinned, JsonCodec codec, Duration cancelExitDeadline, TelemetryEmitter emitter) {
+        Objects.requireNonNull(current, "当前模型渠道配置不能为空");
+        Objects.requireNonNull(pinned, "钉住的渠道配置不能为空");
+        HoldfastProperties.ModelProperties effective = new HoldfastProperties.ModelProperties(
+                current.provider(), current.baseUrl(), current.apiKey(), pinned.model(), current.contextWindow(),
+                current.endpoints(), current.maxConcurrentCalls(), current.maxQueuedCalls(), current.queueWait(),
+                current.maxEndpointSwitches(), current.circuitFailureThreshold(), current.circuitOpen(),
+                current.maxRateLimitRetries(), current.apiKeys(), pinned.reasoningEffort(), pinned.temperature(),
+                pinned.maxOutputTokens(), current.credentialFailover());
+        return openAiModel(channel, effective, codec, cancelExitDeadline, emitter);
     }
 
     /**
@@ -414,6 +449,53 @@ public final class AdapterFactory {
     }
 
     /**
+     * 按渠道配置构造凭据提供者：默认只读主密钥；显式开启故障切换时把主密钥与备用密钥去重后组成同渠道凭据池。
+     * 备用密钥与主密钥相同或只配置了一个密钥时仍是单凭据，凭据池报告只有一个凭据，不参与切换。
+     *
+     * @param channel    渠道名
+     * @param properties 渠道配置
+     * @return 凭据提供者
+     */
+    private static CredentialProvider credentials(String channel, HoldfastProperties.ModelProperties properties) {
+        String apiKey = properties.apiKey();
+        if (!credentialFailover(properties)) {
+            return new ConfigCredentials(Map.of(channel, apiKey == null ? "" : apiKey));
+        }
+        Set<String> keys = new LinkedHashSet<>();
+        addKey(keys, apiKey);
+        for (String backup : properties.apiKeys()) {
+            addKey(keys, backup);
+        }
+        if (keys.isEmpty()) {
+            return new ConfigCredentials(Map.of(channel, ""));
+        }
+        return new KeyPoolCredentialProvider(Map.of(channel, List.copyOf(keys)));
+    }
+
+    /**
+     * 把一个非空白密钥去首尾空白后加入集合，空值忽略。
+     *
+     * @param keys 密钥集合
+     * @param key  密钥，可以为空
+     */
+    private static void addKey(Set<String> keys, String key) {
+        if (key != null && !key.isBlank()) {
+            keys.add(key.strip());
+        }
+    }
+
+    /**
+     * 渠道是否开启凭据故障切换；未配置时取默认值。
+     *
+     * @param properties 渠道配置
+     * @return 开启时为 true
+     */
+    private static boolean credentialFailover(HoldfastProperties.ModelProperties properties) {
+        Boolean configured = properties.credentialFailover();
+        return configured == null ? DEFAULT_CREDENTIAL_FAILOVER : configured;
+    }
+
+    /**
      * 解析并校验端点列表。
      *
      * @param channel    渠道名
@@ -455,8 +537,9 @@ public final class AdapterFactory {
         Duration circuitOpen = duration(properties.circuitOpen(), "circuitOpenDuration", policyClass, defaults);
         int retries = integer(properties.maxRateLimitRetries(), "maxRateLimitRetries", policyClass, defaults);
         return policyClass.getConstructor(int.class, int.class, Duration.class, int.class, int.class,
-                        Duration.class, int.class)
-                .newInstance(maxConcurrent, maxQueued, queueWait, switches, threshold, circuitOpen, retries);
+                        Duration.class, int.class, boolean.class)
+                .newInstance(maxConcurrent, maxQueued, queueWait, switches, threshold, circuitOpen, retries,
+                        credentialFailover(properties));
     }
 
     /**

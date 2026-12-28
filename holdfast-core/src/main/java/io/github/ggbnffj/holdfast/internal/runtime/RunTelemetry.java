@@ -272,6 +272,19 @@ public interface RunTelemetry {
     }
 
     /**
+     * DAG 节点预算耗尽：标明触发节点、哪一道闸、已经用了多少与节点上限是多少。默认什么也不做。
+     * 节点标识只作为日志字段，不得用作事件字段或低基数指标属性；公开事件沿用预算耗尽，闸门名带 node. 前缀。
+     *
+     * @param runId  运行标识
+     * @param nodeId 触发节点标识
+     * @param gate   触发结束的预算闸
+     * @param used   节点已经使用的数量
+     * @param limit  节点上限
+     */
+    default void nodeBudgetExhausted(RunId runId, String nodeId, BudgetGate gate, long used, long limit) {
+    }
+
+    /**
      * 无进展：连续多个回合没有新的工具结果，或重复发起了名称与参数都相同的工具调用。默认什么也不做。
      *
      * @param runId           运行标识

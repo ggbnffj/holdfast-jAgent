@@ -48,6 +48,72 @@ public abstract class AbstractForwardingExecutionStore implements ExecutionStore
     /**
      * 原样转给被包装的存储。接口说明见执行存储端口。
      *
+     * @return 被包装的存储是否具备配额绑定确认能力
+     */
+    @Override
+    public boolean supportsQuotaBinding() {
+        return delegate.supportsQuotaBinding();
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
+     * @param reservationId 临时配额预占凭据
+     * @return 关联的运行记录
+     */
+    @Override
+    public Optional<RunRecord> runByQuotaReservation(String reservationId) {
+        return delegate.runByQuotaReservation(reservationId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
+     * @param runId 运行标识
+     * @return 确认成功时为 true
+     */
+    @Override
+    public boolean markQuotaBound(RunId runId) {
+        return delegate.markQuotaBound(runId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
+     * @param runId 运行标识
+     * @return 清除成功时为 true
+     */
+    @Override
+    public boolean clearQuotaBinding(RunId runId) {
+        return delegate.clearQuotaBinding(runId);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
+     * @param limit 最多取几条
+     * @return 等待配额绑定的运行记录
+     */
+    @Override
+    public List<RunRecord> runsPendingQuotaBinding(int limit) {
+        return delegate.runsPendingQuotaBinding(limit);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
+     * @param runId      运行标识
+     * @param finishedAt 结束时间
+     * @return 本次调用把运行安全收口时为 true
+     */
+    @Override
+    public boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        return delegate.closeUnboundQuotaRun(runId, finishedAt);
+    }
+
+    /**
+     * 原样转给被包装的存储。接口说明见执行存储端口。
+     *
      * @param runId 原运行标识
      * @return 后继运行
      */

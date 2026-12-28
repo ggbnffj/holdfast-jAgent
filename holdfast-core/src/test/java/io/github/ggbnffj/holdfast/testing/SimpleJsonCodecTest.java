@@ -1,16 +1,25 @@
 package io.github.ggbnffj.holdfast.testing;
 
 import io.github.ggbnffj.holdfast.AgentDefinition;
+import io.github.ggbnffj.holdfast.Budget;
+import io.github.ggbnffj.holdfast.internal.state.ConfigSnapshots;
 import io.github.ggbnffj.holdfast.port.ApprovalStatus;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
+import io.github.ggbnffj.holdfast.port.RunId;
 import io.github.ggbnffj.holdfast.port.RunStatus;
+import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayChannelConfig;
+import io.github.ggbnffj.holdfast.replay.ReplayConfigSource;
+import io.github.ggbnffj.holdfast.replay.ReplayMode;
+import io.github.ggbnffj.holdfast.replay.ReplayReport;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -109,6 +118,53 @@ class SimpleJsonCodecTest {
     }
 
     @Test
+    void newConfigSnapshotsWithChannelConfigsShouldRoundTrip() {
+        ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
+                List.of("echo"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3, 1,
+                Map.of("echo", "a".repeat(64)), Map.of(), "", "", ConfigSnapshot.CURRENT_FORMAT_VERSION,
+                Map.of("default", new ModelChannelConfig("default", "model-a", "high", 0.3, 1000, 40000, 80000,
+                        "1")));
+
+        ConfigSnapshot decoded = codec.decode(codec.encode(snapshot), ConfigSnapshot.class);
+
+        assertThat(decoded).isEqualTo(snapshot);
+        assertThat(decoded.formatVersion()).isEqualTo(ConfigSnapshot.CURRENT_FORMAT_VERSION);
+        assertThat(decoded.channelConfigs().get("default").model()).isEqualTo("model-a");
+        assertThat(decoded.channelConfigs().get("default").temperature()).isEqualTo(0.3);
+    }
+
+    @Test
+    void oldConfigSnapshotsWithoutFormatVersionShouldDecodeAsLegacy() {
+        AgentDefinition definition = AgentDefinition.builder()
+                .key(AGENT_KEY)
+                .systemPrompt(TEXT)
+                .modelChannel("default")
+                .budget(new Budget(12, 40, 40000L, Duration.ofMinutes(5)))
+                .build();
+        ConfigSnapshot legacy = ConfigSnapshots.legacySnapshot(definition, List.of(), Map.of());
+        String oldJson = codec.encode(legacy).replace(",\"formatVersion\":1,\"channelConfigs\":{}", "");
+
+        ConfigSnapshot decoded = codec.decode(oldJson, ConfigSnapshot.class);
+
+        assertThat(decoded.formatVersion()).isEqualTo(ConfigSnapshot.LEGACY_FORMAT_VERSION);
+        assertThat(decoded.channelConfigs()).isEmpty();
+        assertThat(decoded.hash()).isEqualTo(ConfigSnapshots.legacyHash(definition, Map.of()));
+        assertThat(ConfigSnapshots.definition(decoded)).isEqualTo(definition);
+    }
+
+    @Test
+    void phaseTwoConfigSnapshotRowShouldDecodeAsLegacyWithItsOriginalHashAndUnknownChannels() {
+        ConfigSnapshot decoded = codec.decode(PhaseTwoConfigSnapshotJson.JSON, ConfigSnapshot.class);
+
+        assertThat(decoded.hash()).isEqualTo(new ConfigSnapshotHash(PhaseTwoConfigSnapshotJson.HASH));
+        assertThat(decoded.formatVersion()).isEqualTo(ConfigSnapshot.LEGACY_FORMAT_VERSION);
+        assertThat(decoded.channelConfigs()).isEmpty();
+        assertThat(decoded.tools()).containsExactly("lookupOrder", "writeNote");
+        assertThat(codec.decode(codec.encode(decoded), ConfigSnapshot.class)).isEqualTo(decoded);
+        assertThat(codec.encode(decoded)).contains("\"formatVersion\":1,\"channelConfigs\":{}");
+    }
+
+    @Test
     void legacyConfigSnapshotsWithoutPlansShouldDecodeAsEmpty() {
         ConfigSnapshot snapshot = new ConfigSnapshot(new ConfigSnapshotHash(HASH), AGENT_KEY, TEXT, "default",
                 List.of("echo"), "REACT", 12, 40, 40000L, Duration.ofMinutes(5), "FOLLOW_UP", 3,
@@ -119,6 +175,37 @@ class SimpleJsonCodecTest {
 
         assertThat(decoded.chainedPlan()).isEmpty();
         assertThat(decoded.dagPlan()).isEmpty();
+    }
+
+    @Test
+    void replayReportsWithConfigSourcesShouldRoundTrip() {
+        ReplayReport report = new ReplayReport(new RunId("101"), new RunId("201"), new SessionId("301"),
+                ReplayMode.HALF, RunStatus.COMPLETED, FinishCause.GOAL_REACHED, new Usage(3, 4), true, true, false,
+                List.of(new ReplayReport.EntryDifference(0, "left", "right")),
+                List.of(new ReplayReport.ToolReplay("c1", "lookup", "{\"id\":1}",
+                        ReplayReport.ToolResultSource.RECORDED, ToolStatus.SUCCEEDED, ToolStatus.SUCCEEDED, true)),
+                12L, null,
+                List.of(new ReplayChannelConfig("default", ReplayConfigSource.HISTORICAL,
+                        new ModelChannelConfig("default", "model-a", "high", 0.3, 1000, 40000, 80000, "1")),
+                        new ReplayChannelConfig("backup", ReplayConfigSource.UNKNOWN,
+                                ModelChannelConfig.unknown("backup"))),
+                List.of("渠道有效配置未知"));
+
+        roundTrip(report, ReplayReport.class);
+    }
+
+    @Test
+    void oldReplayReportsWithoutConfigSourcesShouldDecodeWithEmptyProvenance() {
+        ReplayReport report = new ReplayReport(new RunId("101"), new RunId("201"), new SessionId("301"),
+                ReplayMode.FULL, RunStatus.COMPLETED, FinishCause.GOAL_REACHED, new Usage(3, 4), true, true, true,
+                List.of(), List.of(), 12L, null);
+        String legacy = codec.encode(report).replace(",\"channelConfigs\":[],\"limitations\":[]", "");
+
+        ReplayReport decoded = codec.decode(legacy, ReplayReport.class);
+
+        assertThat(decoded).isEqualTo(report);
+        assertThat(decoded.channelConfigs()).isEmpty();
+        assertThat(decoded.limitations()).isEmpty();
     }
 
     @Test

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!--
+        V9 历史样例生成与校验工具：独立 Maven 工程，不在 holdfast 反应堆里，也不进入发布制品。
+        只经 holdfast-bom 解析基线或候选制品；脚本通过隔离的本地仓库与参数传入数据库连接。
+    -->
+    <groupId>io.github.ggbnffj.compatibility</groupId>
+    <artifactId>holdfast-v9-fixture-tool</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>holdfast-v9-fixture-tool</name>
+    <description>用 holdfast 制品在隔离的 MySQL 与 PostgreSQL 上生成并校验 V9 历史数据样例</description>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>17</maven.compiler.release>
+        <holdfast.version>0.1.0-SNAPSHOT</holdfast.version>
+        <mysql-connector.version>9.1.0</mysql-connector.version>
+        <postgresql.version>42.7.4</postgresql.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.github.ggbnffj</groupId>
+                <artifactId>holdfast-bom</artifactId>
+                <version>${holdfast.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-store-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.github.ggbnffj</groupId>
+            <artifactId>holdfast-core</artifactId>
+            <version>${holdfast.version}</version>
+            <classifier>tests</classifier>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>${mysql-connector.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <version>${postgresql.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <parameters>true</parameters>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.1</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>io.github.ggbnffj.compatibility.v9.V9FixtureMain</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>

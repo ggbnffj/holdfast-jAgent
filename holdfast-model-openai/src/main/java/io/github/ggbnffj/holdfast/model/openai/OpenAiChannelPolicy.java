@@ -8,12 +8,13 @@ import java.util.Objects;
  *
  * 职责说明：
  * 一个渠道一份，由宿主配置后交给适配器。并发上限默认不限制，等待队列默认 64 个位置，
- * 等待超时默认 10 秒；端点切换最多两次；连续失败三次熔断 30 秒；限流最多重试两次。
- * 这些是设计里的初始值，需要按实际压测校准。
+ * 等待超时默认 10 秒；端点切换最多两次；连续失败三次熔断 30 秒；限流最多重试两次；
+ * 同渠道多凭据故障切换默认关闭。这些是设计里的初始值，需要按实际压测校准。
  *
  * 约束说明：
  * 并发上限至少为一；等待队列可以为 0，表示没有位置就立即失败；等待超时、熔断时长必须是正数；
- * 端点切换次数与限流重试次数不能为负数。
+ * 端点切换次数与限流重试次数不能为负数。开启凭据故障切换后，同一逻辑调用内的端点切换、限流重试与
+ * 凭据切换共享重试上限，上限为端点切换次数与限流重试次数之和。
  *
  * @param maxConcurrentCalls    每渠道并发上限，取整数上限表示不限制
  * @param maxQueuedCalls        有界等待队列的位置数
@@ -22,12 +23,13 @@ import java.util.Objects;
  * @param circuitFailureThreshold 端点连续失败多少次后熔断
  * @param circuitOpenDuration   熔断持续时间
  * @param maxRateLimitRetries   限流最多重试几次
+ * @param credentialFailover    是否开启同渠道多凭据故障切换，默认关闭
  * @author liushuo
  * @date 2026/12/06
  */
 public record OpenAiChannelPolicy(int maxConcurrentCalls, int maxQueuedCalls, Duration queueWaitTimeout,
         int maxEndpointSwitches, int circuitFailureThreshold, Duration circuitOpenDuration,
-        int maxRateLimitRetries) {
+        int maxRateLimitRetries, boolean credentialFailover) {
 
     /** 不限制并发。 */
     public static final int UNLIMITED = Integer.MAX_VALUE;
@@ -68,6 +70,24 @@ public record OpenAiChannelPolicy(int maxConcurrentCalls, int maxQueuedCalls, Du
     }
 
     /**
+     * 兼容旧构造：凭据故障切换默认关闭。
+     *
+     * @param maxConcurrentCalls      每渠道并发上限
+     * @param maxQueuedCalls          有界等待队列的位置数
+     * @param queueWaitTimeout        等待许可的最长时间
+     * @param maxEndpointSwitches     一条调用最多切换几次端点
+     * @param circuitFailureThreshold 端点连续失败多少次后熔断
+     * @param circuitOpenDuration     熔断持续时间
+     * @param maxRateLimitRetries     限流最多重试几次
+     */
+    public OpenAiChannelPolicy(int maxConcurrentCalls, int maxQueuedCalls, Duration queueWaitTimeout,
+            int maxEndpointSwitches, int circuitFailureThreshold, Duration circuitOpenDuration,
+            int maxRateLimitRetries) {
+        this(maxConcurrentCalls, maxQueuedCalls, queueWaitTimeout, maxEndpointSwitches, circuitFailureThreshold,
+                circuitOpenDuration, maxRateLimitRetries, false);
+    }
+
+    /**
      * 设计里的初始值。
      *
      * @return 默认策略
@@ -75,7 +95,7 @@ public record OpenAiChannelPolicy(int maxConcurrentCalls, int maxQueuedCalls, Du
     public static OpenAiChannelPolicy defaults() {
         return new OpenAiChannelPolicy(UNLIMITED, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_WAIT,
                 DEFAULT_ENDPOINT_SWITCHES, DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_OPEN,
-                DEFAULT_RATE_LIMIT_RETRIES);
+                DEFAULT_RATE_LIMIT_RETRIES, false);
     }
 
     /**
@@ -85,6 +105,6 @@ public record OpenAiChannelPolicy(int maxConcurrentCalls, int maxQueuedCalls, Du
      */
     public static OpenAiChannelPolicy permissive() {
         return new OpenAiChannelPolicy(UNLIMITED, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_WAIT, 0,
-                DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_OPEN, 0);
+                DEFAULT_CIRCUIT_THRESHOLD, DEFAULT_CIRCUIT_OPEN, 0, false);
     }
 }

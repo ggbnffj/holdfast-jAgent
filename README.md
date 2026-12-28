@@ -15,6 +15,8 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 在业务方法上加工具注解、注入 `AgentClient`，三步即可使用；不需要自己拼装内核部件。
 
 - 当前版本：`0.1.0-SNAPSHOT`，一期「可恢复的最小闭环」与二期「编排层与生产闭环」已完成，二期 30 张票全部交付。
+- 1.0 发布判定、候选指纹、复跑矩阵、G1–G5 证据索引与未决风险见 [`agent-runtime/release-gate-1.0.md`](agent-runtime/release-gate-1.0.md)；
+  当前结论为 **No-Go**（仅因真实业务宿主预发 T8b 未跑），真正发版另行审批。
 - 整体设计见 [`agent-runtime/design.md`](agent-runtime/design.md)，术语见 [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md)。
 - 接入步骤、一期三条与二期四条出口标准的复跑命令见 [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md)；
   二期四条出口标准、证据与已知限制见 [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md)。
@@ -26,6 +28,7 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - [快速开始](#快速开始)
 - [配置](#配置)
 - [内置端点](#内置端点)
+- [配额终态补结与人工处置](#配额终态补结与人工处置)
 - [构建与测试](#构建与测试)
 - [示例](#示例)
 - [兼容性](#兼容性)
@@ -41,8 +44,10 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - **可恢复**：条目只追加，执行权随执行存储过闸，租约过期后自动接管；被打断次数有上限，不可重放的写调用不重复执行。
 - **可取消**：协作取消在安全点停止派发与输出，在途工具有宽限时间，迟到的结果丢弃；取消后立即重问不会与旧运行交错。
 - **有治理**：轮次、工具次数、token 与墙钟预算；无进展判定；阻塞与溢出两档压缩；工具风险分级、台账先行与放行；
-  受理幂等与四种繁忙策略；配额在受理写库前原子预占、写库后绑定 runId，失败即释放；渠道并发上限、限流等待、
-  端点切换与熔断。
+  受理幂等与四种繁忙策略；配额在受理写库前原子预占、写库后绑定 runId，失败即释放，过期临时预占按持久关联核对后回收，
+  已受理但绑定未确认的运行由恢复巡检补绑后才调度，无法绑定且确未执行时安全收口；终态提交后结算未确认时由恢复巡检
+  按运行事实补结一次，缺失用量保留待核对；渠道并发上限、限流等待、
+  端点切换与熔断；同渠道多凭据故障切换（可选，默认关闭）。
 - **可观测**：运行事件流与 SSE；遥测只记元数据；Micrometer 指标；断线续传；回放报告与一键回放幂等键
   由 `ReplayReportStore` 持久化，跨实例可读。
 - **可测试**：脚本化假模型、可编排假工具与虚拟时钟；端口契约在内存、MySQL 与 PostgreSQL 上跑同一套；
@@ -50,12 +55,14 @@ holdfast 负责执行过程：ReAct 循环、上下文装配、条目落库、�
 - **写路径安全**：运行可进入 `WAITING`，写与敏感工具经人工确认后只执行一次；拒绝、超时、重复审批、取消与接管都不会重复副作用；
   结果未知的写调用可人工对账，并由后继运行收口。
 - **失败可回放**：运行尝试与工具结果可录制；支持全量、半量、只读实跑三种回放，一键回放入口、报告与候选配置对比（SDK）；
-  回放使用隔离临时会话，写工具永不真实执行。
+  报告按渠道区分历史还原、显式候选与未知字段，并列出旧快照缺字段等限制；半量回放与只读实跑需要实时调用模型时按钉住值还原
+  或使用宿主显式指定的候选渠道配置，无法判定时预检拒绝；回放使用隔离临时会话，写工具永不真实执行。
 - **可编排**：Chained 阶段状态机与结构化门槛；DAG 薄调度层、只读分支并行、写节点串行与审批、节点检查点；
-  已完成阶段或节点在恢复后不重复执行。
+  已完成阶段或节点在恢复后不重复执行；DAG 节点预算默认关闭，显式开启后只收紧 Run 剩余预算并在共享账本上并发预占。
 - **可路由与扩展**：`RequestRouter` 场景路由、`ConfigVersion` 与 A/B 稳定哈希；技能按宿主置备渐进披露、按需加载与 LRU 卸载；
   ReAct 回合内只读工具同批并行。
-- **可运营**：配额按作用域预占、结算与释放（存储故障默认拒绝）；Redis 只做跨实例 SSE 唤醒；
+- **可运营**：配额按作用域预占、结算与释放（存储故障默认拒绝）；等待绑定的运行不参与调度、巡检与接管，恢复巡检按持久关联补绑；
+  终态补结只调整原作用域与原周期，不误退活跃运行；Redis 只做跨实例 SSE 唤醒；
   链路追踪、可选遥测 sink 与大对象转存。
 - **可嵌入**：Spring Boot 3.2+ starter、BOM 与公开面清单；内置端点默认关闭，基础路径可配，调用者解析可替换。
 
@@ -229,6 +236,40 @@ holdfast:
 
 密钥建议经环境变量、配置中心或 `CredentialProvider` 扩展点提供。全部配置键（一期与二期）见公开面清单，默认值与绑定行为由 starter 的配置测试守住。
 
+模型渠道还可选配三项生成参数：`reasoning-effort` 去首尾空白、转小写后只接受 `none`、`low`、`high`、`max`，
+`temperature` 取 0 到 2 之间的有限值，`max-output-tokens` 取正整数。未配置时请求体不出现 `reasoning_effort`、
+`temperature`、`max_tokens`，与旧行为等价；显式配置 0 温度仍会发送。非法值在构造渠道配置或启动时失败，不会发出请求。
+
+模型输入按字符计、生成上限按 token 计，二者不互换。单条工具结果进入模型输入时，输入预算不超过 32,000 字符取 4,000 字符上限；
+更大时取输入预算的八分之一向下取整且至多 32,000 字符，保留头尾与截断标识，只裁剪模型输入投影，不改写条目或拆散工具调用与结果；
+整体输入预算仍优先。
+
+同渠道多凭据故障切换默认关闭。需要时在渠道下配置主密钥 `api-key`、备用密钥列表 `api-keys` 并显式打开 `credential-failover`：
+
+```yaml
+holdfast:
+  models:
+    default:
+      base-url: https://api.example.com/v1
+      api-key: ${MODEL_API_KEY}
+      api-keys:
+        - ${MODEL_API_KEY_BACKUP}
+      credential-failover: true
+      model: example-model
+```
+
+开启后，首个增量之前遇到鉴权失败或限流会切换到下一个未尝试的健康凭据，密钥失败后冷却、到期恢复；服务不可用、
+连接失败与超时仍换端点，不切换凭据；首个增量之后不切换、不拼接，取消后不再发起新尝试。同一逻辑调用的端点切换、
+限流重试与凭据切换共享重试上限（`max-endpoint-switches + max-rate-limit-retries`），并共享渠道并发许可与总时限。
+单凭据或未开启时行为与既有路径一致；日志、遥测与异常只出现密钥指纹后几位，不出现密钥本身。
+
+运行在受理时钉住当时的有效配置。新格式的配置快照带格式版本，除定义、技能与工具结构哈希、编排信息外，还按定义实际引用的渠道
+（默认渠道、路由所选版本、请求级计划、链式阶段与 DAG 模型节点）记录实际模型标识、三项生成参数及各自的省略状态、输入预算与投影
+策略版本。等价配置得到同一内容哈希，任一项行为字段变化都会得到不同哈希，省略与具体值（如 0 温度）可区分；凭据、授权头与端点
+地址不进入快照、哈希材料、日志或报告，轮换凭据不改哈希。跨实例接管、继续执行与需要实时调用的回放按快照里的值还原模型与输入
+投影；原渠道已不可用、工具结构或投影策略不兼容时，在发起外部调用前以恢复失败明确停止，不改用接管实例的当前默认值。旧格式快照
+保持原哈希可读，缺失的渠道字段标为未知，不用当前默认值冒充。
+
 ### 定义工具
 
 在业务方法上加 `@AgentTool`，参数用 `@ToolParam` 描述。只读工具默认免确认、可重放；写工具默认需要人工确认，
@@ -280,6 +321,7 @@ RunHandle handle = client.start(RunSpec.builder()
 | 前缀 | 作用 |
 | --- | --- |
 | `holdfast.models` | 模型渠道：协议、地址、密钥、模型名、上下文窗口、并发与端点 |
+| `holdfast.models.*.reasoning-effort`、`temperature`、`max-output-tokens` | 渠道可选生成参数：思考强度、采样温度与最大输出；未配置时请求体不出现对应字段 |
 | `holdfast.agents` | 智能体：提示词、模型、工具白名单、编排（ReAct/Chained/DAG）、预算、繁忙策略 |
 | `holdfast.executor.*` | 线程模式与每实例并发运行上限 |
 | `holdfast.session.*` | 每会话排队上限与默认繁忙策略 |
@@ -291,8 +333,8 @@ RunHandle handle = client.start(RunSpec.builder()
 | `holdfast.tools.*` | 工具超时、结果落库上限与并行只读工具上限（默认 4） |
 | `holdfast.approval.*` | 审批超时（默认 5 分钟）与超时后的默认策略（默认拒绝并继续） |
 | `holdfast.replay.*` | 回放材料保留期（默认 30 天） |
-| `holdfast.dag.*` | DAG 只读节点并行度（默认 4） |
-| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期与 fail-open；默认关闭，存储故障默认拒绝；受理写库后、调度前预占 |
+| `holdfast.dag.*` | DAG 只读节点并行度（默认 4）与节点预算开关（默认关闭；开启后节点预算只收紧 Run 剩余） |
+| `holdfast.quota.*` | 配额周期、默认限额、估算 token、保留期、fail-open 与临时预占有效期 T（默认 120 秒）、过期扫描间隔 S（默认 30 秒）；默认关闭，存储故障默认拒绝；受理写库前预占，写库后绑定，等待绑定不调度，已受理未绑定按持久关联补绑，终态提交后按运行事实补结 |
 | `holdfast.redis.*` | Redis 唤醒地址、密钥、超时、重连与频道；默认关闭，频道默认 `holdfast:entries` |
 | `holdfast.tracing.*` | 链路追踪开关，默认开启 |
 | `holdfast.sink.*` | 遥测 sink 开关与保留期；默认关闭，保留 7 天 |
@@ -333,6 +375,23 @@ RunHandle handle = client.start(RunSpec.builder()
 管理类列表（审批、对账）必须带 `scopeRef`，审批人权限由审批策略或宿主安全框架裁定；宿主也可以像 MUSE 样板那样
 在自己的审批入口校验登录态与角色，再委托 `OperationsClient`。候选配置对比不占 HTTP 路径，走 `OperationsClient.compareRuns`（SDK）。
 网关前置时让 SSE 路由关闭缓冲，网关超时大于内核模型超时，并按 `StripPrefix=1` 剥离一级路径。
+
+## 配额终态补结与人工处置
+
+运行进入终态时先写运行事实，再按实际用量结算配额。若进程在终态提交后或结算应答前退出，恢复巡检会按已经绑定到运行标识、
+仍未结算的配额凭据核对运行事实：终态已绑定运行按实际用量结算一次，终态未绑定且从未执行的运行按释放语义退还一次；
+排队、运行中、审批等待的运行不按临时 TTL 或历史保留期回收。补结与退还都按凭据保存的原作用域与原周期调整，不重跑模型和工具；
+多实例并发扫描或重复扫描由存储侧的条件变更保证至多生效一次。
+
+需要人工处置的情形与做法：
+
+- 扫描日志只记低基数信号（例如找不到对应运行、已执行回合但用量缺失、结算或读取持续失败），不打印正文、凭据或运行标识。
+  出现这些信号时，先恢复执行存储与配额存储，再核对 `${prefix}_run` 的终态、回合数与 token 用量，以及
+  `${prefix}_quota_lease`、`${prefix}_quota_usage` 里同一作用域与周期的记录。
+- 缺失用量（已执行回合但物化用量为零）不会擅自记零，凭据与用量行会保留待核对；确认实际用量后，用配额存储的
+  `settle` 或 `release` 对原凭据人工补记一次，不要按时间批量删除凭据或改写用量行。
+- 证据矛盾或长期失败的条目不会阻塞其他租户；修复后下一轮巡检会重试并清掉待核对状态。历史保留期清理只删除没有未结算凭据的
+  旧用量行，不会删除仍待处理的凭据与用量事实。
 
 ## 构建与测试
 
@@ -375,7 +434,7 @@ mvn -B -f samples/muse-host/pom.xml verify \
 
 当前最终验证：JDK 21 双库与 JDK 17 全量均 `BUILD SUCCESS`；core 683、store-jdbc 280、model-openai 47、
 metrics 6、starter 39、store-redis 10、web 70，全部 0 失败；core 慢测试 13、store-jdbc 接管慢测试 4；
-MUSE 样板 14 个用例。日志在 `.scratch/final-review2-verify-jdk21.log`、`final-review2-verify-jdk17.log`、
+MUSE 样板 14 个用例（二期；1.0 ticket 12 扩为 16 个，见验收表）。日志在 `.scratch/final-review2-verify-jdk21.log`、`final-review2-verify-jdk17.log`、
 `final-review2-slow-jdk21.log`、`final-review2-muse.log`。
 慢测试与二期回归套件用 `-Pslow` 单独运行。基准结果写入 `holdfast-core/target/benchmark-*.json`。
 
@@ -384,10 +443,14 @@ MUSE 样板 14 个用例。日志在 `.scratch/final-review2-verify-jdk21.log`�
 [`samples/muse-host`](samples/muse-host) 是一个独立的 Maven 工程，复刻试行宿主 MUSE 的技术栈：
 Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Token 与 Spring Cloud Gateway。
 它经本地仓库依赖 holdfast，验证外部配置、表前缀、受理提交时机、调用者解析与经网关的流式输出。
-样板当前有 14 个集成用例，覆盖 Nacos 配置、Druid/MyBatis-Plus 表前缀、宿主事务隔离、网关 SSE 不缓冲、
+样板当前有 16 个集成用例，覆盖 Nacos 配置、Druid/MyBatis-Plus 表前缀、宿主事务隔离、网关 SSE 不缓冲、
 内核先于网关超时、读 → 审批 → 写一次 → 审计 → 回放、DAG 写节点审批与恢复不重跑、宿主审批入口
-`/approval/decide`（匿名 401、无审批角色 403）、拒绝与超时、等待审批时取消、失败回放，以及 `tenant-b` 负向用例。
+`/approval/decide`（匿名 401、无审批角色 403）、拒绝与超时、等待审批时取消、失败回放、跨作用域零读写，
+以及经网关带 `Last-Event-ID` 重连后的持久序号续传。
 接入阻力汇总在 [`接入记录.md`](samples/muse-host/接入记录.md)。样板只用于测试，不进入发布制品。
+1.0 的 T8a 证据与 T8b 真实业务宿主预发交接表见
+[`agent-runtime/muse-and-staging-acceptance.md`](agent-runtime/muse-and-staging-acceptance.md)；
+T8b 未跑时结论为 No-Go，样板通过不代替真实宿主预发。
 
 ## 兼容性
 
@@ -399,6 +462,28 @@ Spring Boot 3.2.5、Spring Cloud Alibaba + Nacos、Druid + MyBatis-Plus、Sa-Tok
 | 事件广播 | Redis 可选，只做跨实例 SSE 唤醒；不引适配器时退回轮询兜底 |
 | Web | 内置端点只做 Servlet 栈；网关按独立服务部署 |
 | API 稳定性 | 0.x 不承诺兼容；1.0 起语义化版本，废弃的公开接口至少保留两个次版本 |
+| 模型凭据 | 默认单凭据；同渠道多凭据故障切换显式开启，单凭据与关闭时行为不变；不提供凭据托管服务或独立网关 |
+
+### 旧快照与升级前的在途运行
+
+旧格式配置快照保持原哈希只读，缺失的渠道有效配置标为未知，不用当前默认值冒充历史事实。全量回放只用录制的模型与工具
+结果，材料完整时旧快照缺新字段也能回放，并在报告的限制说明里标出未知渠道；半量回放与只读实跑需要实时调用模型，旧快照
+缺少可证明的渠道配置而当前实例配置已知时，会在预检阶段拒绝且不创建回放运行，需要宿主显式传入候选渠道配置或使用可还原的
+钉住值。
+
+升级前先处理存量在途运行：对排队、运行中、等待审批或挂起的旧格式快照运行，先等待其自然结束排空，或停写并暂停这些运行
+（取消或待其进入终态），确认可恢复后再升级。无法证明能恢复的旧在途运行不要直接交给配置已知的新实例接管，因为新实例会按
+旧快照缺少渠道有效配置在发起外部调用前以 `RECOVERY_FAILED` 停止，不会改用当前默认模型。旧快照本身、原会话条目与历史
+回放报告都不会被升级或回放改写。
+
+### 从 V9 升级、排空与隔离回退
+
+已发布的 V1 到 V9 迁移不改写，1.0 以 V10 到 V12 追加并保持两个方言幂等；`holdfast.store.auto-upgrade` 默认关闭，
+版本不一致时启动直接失败并指出当前版本、目标版本与需要执行的脚本，过新库提示升级内核或回退数据库，禁止未经验证的新旧实例混写。
+升级前先停写、排空或确认在途运行可恢复；旧配额凭据无法按标识关联到运行时不按时间猜测归属，按停机核查策略人工处置。
+完整路径（停写、核查、备份校验、迁移、试读、有限验证、放量）与回退决策（无新增写入才可恢复旧库与旧应用，放量后已有新增写入
+只能前向修复或人工对账）见 [`agent-runtime/upgrade-and-rollback.md`](agent-runtime/upgrade-and-rollback.md)，
+可复跑脚本与 V9 样例见 [`compatibility/README.md`](compatibility/README.md)。
 
 ## 项目结构
 
@@ -425,10 +510,12 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
 | [`agent-runtime/CONTEXT.md`](agent-runtime/CONTEXT.md) | 领域术语 |
 | [`agent-runtime/adr/`](agent-runtime/adr) | 15 篇决策记录 |
 | [`agent-runtime/access-guide.md`](agent-runtime/access-guide.md) | 三步接入、公开面、路由与技能配置及出口标准的复跑步骤 |
+| [`agent-runtime/upgrade-and-rollback.md`](agent-runtime/upgrade-and-rollback.md) | 从 V9 升级、停机核查、排空、备份与隔离回退 Runbook |
 | [`agent-runtime/scenario-coverage.md`](agent-runtime/scenario-coverage.md) | 一期 25 个回归场景、二期审批与回归场景到测试的映射 |
 | [`agent-runtime/invariant-coverage.md`](agent-runtime/invariant-coverage.md) | 一期十条不变量、二期新增不变量与错误影响范围三条规则 |
 | [`agent-runtime/phase-1-delivery-summary.md`](agent-runtime/phase-1-delivery-summary.md) | 一期交付总结 |
 | [`agent-runtime/phase-2-exit-acceptance.md`](agent-runtime/phase-2-exit-acceptance.md) | 二期四条出口标准、可重复命令与已知限制 |
+| [`agent-runtime/release-gate-1.0.md`](agent-runtime/release-gate-1.0.md) | 1.0 候选指纹、独立 BOM 消费、复跑矩阵、G1–G5 与 T1–T10 证据索引及 Go/No-Go 结论 |
 | [`agent-runtime/phase-2-delivery-summary.md`](agent-runtime/phase-2-delivery-summary.md) | 二期交付总结 |
 | [`samples/muse-host/接入记录.md`](samples/muse-host/接入记录.md) | MUSE 技术栈的接入阻力与处理 |
 
@@ -493,7 +580,7 @@ samples/muse-host/            MUSE 技术栈样板宿主（测试用途，不发
   全量/半量/只读实跑回放、一键回放入口与候选配置对比、回归套件、MUSE 真实写场景。
 - M2：Chained（阶段状态机、结构化门槛、检查点与恢复）、DAG（薄调度层、只读分支并行、写节点串行与审批、
   节点检查点）、请求策略与 A/B、技能（宿主置备、按需加载、独立分区、哈希进快照）、并行只读工具。
-- 运维：配额与限速、Redis 事件广播（只唤醒 SSE）、链路追踪与可选遥测 sink、大对象端口、密钥池 P2 骨架。
+- 运维：配额与限速、Redis 事件广播（只唤醒 SSE）、链路追踪与可选遥测 sink、大对象端口、密钥池（同渠道多凭据故障切换为 1.0 可选能力，默认关闭）。
 - 写工具经人工确认后只执行一次；回放使用隔离临时会话，写工具永不真实执行；已完成阶段/节点在恢复后不重复执行。
 - 出口验收与可重复命令见 `agent-runtime/phase-2-exit-acceptance.md`；交付总结见
   `agent-runtime/phase-2-delivery-summary.md`；术语见 `agent-runtime/CONTEXT.md`。

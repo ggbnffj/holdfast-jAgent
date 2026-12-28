@@ -11,6 +11,7 @@ import io.github.ggbnffj.holdfast.port.ExecutionStore;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.HolderToken;
 import io.github.ggbnffj.holdfast.port.IdempotencyKey;
+import io.github.ggbnffj.holdfast.port.QuotaBindingState;
 import io.github.ggbnffj.holdfast.port.QuotaUsage;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ReconciliationRecord;
@@ -23,6 +24,7 @@ import io.github.ggbnffj.holdfast.port.RunWaitRecord;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.SessionRecord;
 import io.github.ggbnffj.holdfast.port.SignalDelivery;
+import io.github.ggbnffj.holdfast.port.StorageException;
 import io.github.ggbnffj.holdfast.port.TaskRecord;
 import io.github.ggbnffj.holdfast.port.ToolIdempotencyKey;
 import io.github.ggbnffj.holdfast.port.ToolLedgerRecord;
@@ -394,10 +396,15 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             if (willQueue && queued >= queueLimit) {
                 return AdmissionResult.queueFull();
             }
+            String quotaReservationId = draft.quotaReservationId();
+            if (quotaReservationId != null && hasQuotaReservation(quotaReservationId)) {
+                throw new StorageException("临时配额预占凭据已经关联到其他运行：" + quotaReservationId);
+            }
             RunId runId = new RunId(Long.toString(nextRunId++));
             RunRecord record = new RunRecord(runId, sessionId, RunStatus.QUEUED, draft.callerRef(), draft.requestId(),
                     draft.configHash(), draft.input(), null, NO_TURNS, NO_TURNS, Usage.NONE, draft.createdAt(), null,
-                    draft.scopeRef(), draft.resumeFromRunId(), draft.resumeSeq());
+                    draft.scopeRef(), draft.resumeFromRunId(), draft.resumeSeq(), quotaReservationId,
+                    quotaReservationId == null ? QuotaBindingState.NONE : QuotaBindingState.PENDING);
             state.runs.put(runId, record);
             if (key != null) {
                 state.idempotency.put(key, runId);
@@ -420,6 +427,21 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             }
         }
         return count;
+    }
+
+    /**
+     * 这个临时配额预占凭据是否已经关联到某条运行。
+     *
+     * @param reservationId 临时预占凭据
+     * @return 已经关联时为 true
+     */
+    private boolean hasQuotaReservation(String reservationId) {
+        for (RunRecord run : state.runs.values()) {
+            if (reservationId.equals(run.quotaReservationId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -564,11 +586,143 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         synchronized (lock) {
             List<RunRecord> queued = new ArrayList<>(limit);
             for (RunRecord run : state.runs.values()) {
-                if (run.status() == RunStatus.QUEUED && queued.size() < limit) {
+                if (run.status() == RunStatus.QUEUED && run.quotaBinding() != QuotaBindingState.PENDING
+                        && queued.size() < limit) {
                     queued.add(run);
                 }
             }
             return queued;
+        }
+    }
+
+    /**
+     * 内存适配器具备配额绑定确认能力。接口说明见执行存储端口。
+     *
+     * @return 总是为 true
+     */
+    @Override
+    public boolean supportsQuotaBinding() {
+        return true;
+    }
+
+    /**
+     * 按临时配额预占凭据查运行。接口说明见执行存储端口。
+     */
+    @Override
+    public Optional<RunRecord> runByQuotaReservation(String reservationId) {
+        Objects.requireNonNull(reservationId, "预占凭据不能为空");
+        synchronized (lock) {
+            for (RunRecord run : state.runs.values()) {
+                if (reservationId.equals(run.quotaReservationId())) {
+                    return Optional.of(run);
+                }
+            }
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 把等待绑定的运行确认为已绑定。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean markQuotaBound(RunId runId) {
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null) {
+                return false;
+            }
+            if (current.quotaBinding() == QuotaBindingState.BOUND) {
+                return true;
+            }
+            if (current.quotaBinding() != QuotaBindingState.PENDING) {
+                return false;
+            }
+            state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), current.status(),
+                    current.callerRef(), current.requestId(), current.configHash(), current.input(),
+                    current.finishCause(), current.turnCount(), current.interruptions(), current.usage(),
+                    current.createdAt(), current.finishedAt(), current.scopeRef(), current.resumeFromRunId(),
+                    current.resumeSeq(), current.quotaReservationId(), QuotaBindingState.BOUND));
+            return true;
+        }
+    }
+
+    /**
+     * 显式放行没有配额预占的运行：清掉等待绑定态与临时凭据。接口说明见执行存储端口。
+     */
+    @Override
+    public boolean clearQuotaBinding(RunId runId) {
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null) {
+                return false;
+            }
+            if (current.quotaBinding() == QuotaBindingState.NONE) {
+                return true;
+            }
+            if (current.quotaBinding() != QuotaBindingState.PENDING) {
+                return false;
+            }
+            state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), current.status(),
+                    current.callerRef(), current.requestId(), current.configHash(), current.input(),
+                    current.finishCause(), current.turnCount(), current.interruptions(), current.usage(),
+                    current.createdAt(), current.finishedAt(), current.scopeRef(), current.resumeFromRunId(),
+                    current.resumeSeq(), null, QuotaBindingState.NONE));
+            return true;
+        }
+    }
+
+    /**
+     * 列出等待配额绑定的运行，按受理时间与运行标识升序，最多 limit 条。接口说明见执行存储端口。
+     */
+    @Override
+    public List<RunRecord> runsPendingQuotaBinding(int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("最多取几条必须是正数，实际是 " + limit);
+        }
+        synchronized (lock) {
+            List<RunRecord> pending = new ArrayList<>();
+            for (RunRecord run : state.runs.values()) {
+                if (run.quotaBinding() == QuotaBindingState.PENDING) {
+                    pending.add(run);
+                }
+            }
+            pending.sort(RUN_ORDER);
+            return pending.size() <= limit ? List.copyOf(pending) : List.copyOf(pending.subList(0, limit));
+        }
+    }
+
+    /**
+     * 收口一个无法建立配额绑定的等待绑定运行：只对仍在排队、仍为等待绑定、没有条目、也没有持有者的运行生效。
+     * 接口说明见执行存储端口。
+     */
+    @Override
+    public boolean closeUnboundQuotaRun(RunId runId, Instant finishedAt) {
+        Objects.requireNonNull(runId, "运行标识不能为空");
+        Objects.requireNonNull(finishedAt, "结束时间不能为空");
+        synchronized (lock) {
+            RunRecord current = state.runs.get(runId);
+            if (current == null || current.status() != RunStatus.QUEUED
+                    || current.quotaBinding() != QuotaBindingState.PENDING) {
+                return false;
+            }
+            SessionRow row = state.sessions.get(current.sessionId());
+            if (row != null && runId.equals(row.activeRun()) && row.leaseActiveAt(clock.now())) {
+                return false;
+            }
+            List<Entry> stream = state.entries.get(current.sessionId());
+            if (stream != null && stream.stream().anyMatch(entry -> entry.runId().equals(runId))) {
+                return false;
+            }
+            boolean cancelled = state.cancelRequests.containsKey(runId);
+            RunStatus terminal = cancelled ? RunStatus.CANCELLED : RunStatus.FAILED;
+            FinishCause cause = cancelled ? FinishCause.CANCELLED : FinishCause.QUOTA_BINDING_FAILED;
+            RunRecord closed = new RunRecord(current.runId(), current.sessionId(), terminal, current.callerRef(),
+                    current.requestId(), current.configHash(), current.input(), cause, current.turnCount(),
+                    current.interruptions(), current.usage(), current.createdAt(), finishedAt, current.scopeRef(),
+                    current.resumeFromRunId(), current.resumeSeq(), null, QuotaBindingState.NONE);
+            state.runs.put(runId, closed);
+            state.progress.remove(runId);
+            return true;
         }
     }
 
@@ -611,7 +765,9 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     public boolean acquire(SessionId sessionId, RunId runId, HolderToken token, Duration lease) {
         synchronized (lock) {
             SessionRow row = state.sessions.get(sessionId);
-            if (row == null || !row.freeAt(clock.now()) || !oldestQueued(sessionId, runId)) {
+            RunRecord target = state.runs.get(runId);
+            if (row == null || target == null || target.quotaBinding() == QuotaBindingState.PENDING
+                    || !row.freeAt(clock.now()) || !oldestQueued(sessionId, runId)) {
                 return false;
             }
             state.sessions.put(sessionId, row.grant(runId, token, clock.now().plus(lease)));
@@ -768,7 +924,15 @@ public final class InMemoryExecutionStore implements ExecutionStore {
         if (current.status().terminal()) {
             return false;
         }
-        next.runs.put(runId, run);
+        RunRecord merged = run;
+        if (!Objects.equals(run.quotaReservationId(), current.quotaReservationId())
+                || run.quotaBinding() != current.quotaBinding()) {
+            merged = new RunRecord(run.runId(), run.sessionId(), run.status(), run.callerRef(), run.requestId(),
+                    run.configHash(), run.input(), run.finishCause(), run.turnCount(), run.interruptions(),
+                    run.usage(), run.createdAt(), run.finishedAt(), run.scopeRef(), run.resumeFromRunId(),
+                    run.resumeSeq(), current.quotaReservationId(), current.quotaBinding());
+        }
+        next.runs.put(runId, merged);
         return true;
     }
 
@@ -1132,7 +1296,7 @@ public final class InMemoryExecutionStore implements ExecutionStore {
                     current.callerRef(), current.requestId(), current.configHash(), current.input(),
                     FinishCause.CANCELLED, current.turnCount(), current.interruptions(), current.usage(),
                     current.createdAt(), finishedAt, current.scopeRef(), current.resumeFromRunId(),
-                    current.resumeSeq());
+                    current.resumeSeq(), current.quotaReservationId(), current.quotaBinding());
             next.runs.put(runId, cancelled);
             if (next.waits.get(runId) != null) {
                 closeRunWait(next, runId, "CANCELLED", finishedAt);
@@ -1557,7 +1721,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
     public Optional<RunRecord> nextQueuedRun(SessionId sessionId) {
         synchronized (lock) {
             return state.runs.values().stream()
-                    .filter(run -> run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED)
+                    .filter(run -> run.sessionId().equals(sessionId) && run.status() == RunStatus.QUEUED
+                            && run.quotaBinding() != QuotaBindingState.PENDING)
                     .findFirst();
         }
     }
@@ -1607,7 +1772,8 @@ public final class InMemoryExecutionStore implements ExecutionStore {
             state.runs.put(runId, new RunRecord(current.runId(), current.sessionId(), RunStatus.CANCELLED,
                     current.callerRef(), current.requestId(), current.configHash(), current.input(),
                     FinishCause.CANCELLED, current.turnCount(), current.interruptions(), current.usage(),
-                    current.createdAt(), finishedAt, current.scopeRef()));
+                    current.createdAt(), finishedAt, current.scopeRef(), current.resumeFromRunId(),
+                    current.resumeSeq(), current.quotaReservationId(), current.quotaBinding()));
             return true;
         }
     }

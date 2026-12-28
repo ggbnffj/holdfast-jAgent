@@ -228,7 +228,8 @@ final class LeaseHeartbeat {
     }
 
     /**
-     * 续租一次。存储返回 false 或抛出异常都发遥测；返回 false 时注销并通知自停。
+     * 续租一次。存储返回 false 或抛出异常都发遥测；返回 false 时若持有关系仍在册则注销并通知自停。
+     * 持有关系已经被注销或换成新的令牌时，这次续租结果已经过期，忽略而不触发失权回调。
      *
      * @param hold 持有关系
      * @return 已经失去执行权时为 true
@@ -246,7 +247,9 @@ final class LeaseHeartbeat {
             LOGGER.warn(RENEW_CRASHED, exception);
             return false;
         }
-        holds.remove(hold.runId(), hold);
+        if (!holds.remove(hold.runId(), hold)) {
+            return false;
+        }
         telemetry.leaseRenewalFailed(hold.runId(), clock.now());
         hold.onLost().run();
         return true;

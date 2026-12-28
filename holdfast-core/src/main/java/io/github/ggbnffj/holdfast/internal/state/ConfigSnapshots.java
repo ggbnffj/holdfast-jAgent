@@ -8,6 +8,7 @@ import io.github.ggbnffj.holdfast.DagDefinition;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 
 import java.io.ByteArrayInputStream;
@@ -15,6 +16,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -28,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -93,7 +96,7 @@ public final class ConfigSnapshots {
     }
 
     /**
-     * 算一份智能体定义的内容哈希。
+     * 算一份智能体定义的内容哈希，使用当前新格式与未知的渠道配置。
      *
      * @param definition 智能体定义
      * @return 内容哈希
@@ -103,7 +106,7 @@ public final class ConfigSnapshots {
     }
 
     /**
-     * 算一份智能体定义与一组技能哈希的内容哈希。
+     * 算一份智能体定义与一组技能哈希的内容哈希，使用当前新格式与未知的渠道配置。
      *
      * 技能描述与正文的哈希按名称排序后进入规范化文本，所以技能内容变化会让运行钉住的配置快照不同，
      * 接管与回放据此发现技能已经变化。
@@ -113,10 +116,83 @@ public final class ConfigSnapshots {
      * @return 内容哈希
      */
     public static ConfigSnapshotHash hash(AgentDefinition definition, Map<String, String> skillHashes) {
+        return hash(definition, skillHashes, Map.of());
+    }
+
+    /**
+     * 算一份智能体定义、技能哈希与渠道有效配置的内容哈希。
+     *
+     * 规范化覆盖定义的全部既有字段、技能哈希，以及定义实际引用的每个渠道的模型标识、三项生成参数及省略状态、
+     * 输入预算与投影策略版本。等效大小写、数值表示与映射顺序归一后得到同一哈希；任一行为字段变化都会改变哈希。
+     * 未提供配置的引用渠道按未知处理，不用当前默认值冒充。
+     *
+     * @param definition     智能体定义
+     * @param skillHashes    技能名到描述加正文哈希的映射
+     * @param channelConfigs 渠道名到有效配置描述符的映射，可以为空
+     * @return 内容哈希
+     */
+    public static ConfigSnapshotHash hash(AgentDefinition definition, Map<String, String> skillHashes,
+            Map<String, ModelChannelConfig> channelConfigs) {
         Objects.requireNonNull(definition, "智能体定义不能为空");
         Objects.requireNonNull(skillHashes, "技能哈希不能为空");
-        String tools = definition.tools().stream().sorted().collect(Collectors.joining(TOOL_SEPARATOR));
+        Objects.requireNonNull(channelConfigs, "渠道配置不能为空");
         StringBuilder canonical = new StringBuilder();
+        append(canonical, String.valueOf(ConfigSnapshot.CURRENT_FORMAT_VERSION));
+        appendDefinition(canonical, definition);
+        appendStrings(canonical, skillHashes);
+        appendChannels(canonical, definition, effectiveChannels(definition, channelConfigs));
+        return new ConfigSnapshotHash(digest(canonical.toString()));
+    }
+
+    /**
+     * 算旧格式快照的内容哈希：不覆盖格式版本与渠道有效配置，供旧快照的只读校验使用，保持历史哈希不变。
+     *
+     * @param definition  智能体定义
+     * @param skillHashes 技能名到描述加正文哈希的映射
+     * @return 旧格式内容哈希
+     */
+    public static ConfigSnapshotHash legacyHash(AgentDefinition definition, Map<String, String> skillHashes) {
+        Objects.requireNonNull(definition, "智能体定义不能为空");
+        Objects.requireNonNull(skillHashes, "技能哈希不能为空");
+        StringBuilder canonical = new StringBuilder();
+        appendDefinition(canonical, definition);
+        appendStrings(canonical, skillHashes);
+        return new ConfigSnapshotHash(digest(canonical.toString()));
+    }
+
+    /**
+     * 一份定义实际引用的渠道，按名称升序：默认渠道、链式各阶段引用的渠道与 DAG 模型节点引用的渠道。
+     *
+     * @param definition 智能体定义
+     * @return 渠道名列表
+     */
+    public static List<String> referencedChannels(AgentDefinition definition) {
+        Objects.requireNonNull(definition, "智能体定义不能为空");
+        Set<String> channels = new TreeSet<>();
+        channels.add(definition.modelChannel());
+        if (definition.chained() != null) {
+            for (ChainedDefinition.Stage stage : definition.chained().stages()) {
+                channels.add(stage.modelChannel());
+            }
+        }
+        if (definition.dag() != null) {
+            for (DagDefinition.Node node : definition.dag().nodes()) {
+                if (node.type() == DagDefinition.NodeType.MODEL) {
+                    channels.add(node.reference());
+                }
+            }
+        }
+        return List.copyOf(channels);
+    }
+
+    /**
+     * 把智能体定义的全部既有字段按旧哈希的顺序接到规范化文本后面。
+     *
+     * @param canonical  规范化文本
+     * @param definition 智能体定义
+     */
+    private static void appendDefinition(StringBuilder canonical, AgentDefinition definition) {
+        String tools = definition.tools().stream().sorted().collect(Collectors.joining(TOOL_SEPARATOR));
         append(canonical, definition.key());
         append(canonical, definition.systemPrompt());
         append(canonical, definition.modelChannel());
@@ -131,8 +207,108 @@ public final class ConfigSnapshots {
         append(canonical, String.valueOf(definition.parallelism()));
         appendChained(canonical, definition.chained());
         appendDag(canonical, definition.dag());
-        appendStrings(canonical, skillHashes);
-        return new ConfigSnapshotHash(digest(canonical.toString()));
+    }
+
+    /**
+     * 为定义引用的每个渠道取有效配置，缺失的渠道补一份未知配置。
+     *
+     * @param definition     智能体定义
+     * @param channelConfigs 宿主提供的渠道配置
+     * @return 只含引用渠道的配置映射，按渠道名升序
+     */
+    private static Map<String, ModelChannelConfig> effectiveChannels(AgentDefinition definition,
+            Map<String, ModelChannelConfig> channelConfigs) {
+        Map<String, ModelChannelConfig> effective = new TreeMap<>();
+        for (String channel : referencedChannels(definition)) {
+            ModelChannelConfig config = channelConfigs.get(channel);
+            effective.put(channel, config == null ? ModelChannelConfig.unknown(channel) : config);
+        }
+        return effective;
+    }
+
+    /**
+     * 把引用的渠道及其有效配置按渠道名升序接到规范化文本后面。
+     *
+     * @param canonical  规范化文本
+     * @param definition 智能体定义
+     * @param channels   引用渠道到配置的映射
+     */
+    private static void appendChannels(StringBuilder canonical, AgentDefinition definition,
+            Map<String, ModelChannelConfig> channels) {
+        List<String> referenced = referencedChannels(definition);
+        append(canonical, String.valueOf(referenced.size()));
+        for (String channel : referenced) {
+            append(canonical, channel);
+            appendChannelConfig(canonical, channels.get(channel));
+        }
+    }
+
+    /**
+     * 把一个渠道有效配置接到规范化文本后面：未知与显式省略用不同标记区分，零温度仍是具体值。
+     *
+     * @param canonical 规范化文本
+     * @param config    渠道配置
+     */
+    private static void appendChannelConfig(StringBuilder canonical, ModelChannelConfig config) {
+        if (config == null) {
+            config = ModelChannelConfig.unknown("unknown");
+        }
+        boolean known = config.known();
+        append(canonical, known ? "known" : "unknown");
+        if (known) {
+            append(canonical, config.model());
+            appendOptionalValue(canonical, config.reasoningEffort());
+            appendOptionalValue(canonical, config.temperature() == null ? null
+                    : canonicalTemperature(config.temperature()));
+            appendOptionalValue(canonical, config.maxOutputTokens() == null ? null
+                    : String.valueOf(config.maxOutputTokens()));
+        }
+        appendOptionalNumber(canonical, config.contextWindowTokens());
+        appendOptionalNumber(canonical, config.inputCharBudget());
+        appendOptionalValue(canonical, config.projectionStrategyVersion());
+    }
+
+    /**
+     * 接一个可空字符串值：空表示显式省略，非空带上取值。
+     *
+     * @param canonical 规范化文本
+     * @param value     值，可以为空
+     */
+    private static void appendOptionalValue(StringBuilder canonical, String value) {
+        if (value == null) {
+            append(canonical, "omitted");
+            return;
+        }
+        append(canonical, "value");
+        append(canonical, value);
+    }
+
+    /**
+     * 接一个可空整数值：空表示未知，非空带上取值。
+     *
+     * @param canonical 规范化文本
+     * @param value     值，可以为空
+     */
+    private static void appendOptionalNumber(StringBuilder canonical, Integer value) {
+        if (value == null) {
+            append(canonical, "unknown");
+            return;
+        }
+        append(canonical, "value");
+        append(canonical, String.valueOf(value));
+    }
+
+    /**
+     * 把温度规范成等效数值表示：0.30 与 0.3 得到同一文本，零统一写成 0。
+     *
+     * @param temperature 温度
+     * @return 规范化文本
+     */
+    private static String canonicalTemperature(double temperature) {
+        if (temperature == 0.0) {
+            return "0";
+        }
+        return BigDecimal.valueOf(temperature).stripTrailingZeros().toPlainString();
     }
 
     /**
@@ -278,6 +454,52 @@ public final class ConfigSnapshots {
      */
     public static ConfigSnapshot snapshot(AgentDefinition definition, List<ToolSpec> tools,
             Map<String, String> skillHashes) {
+        return snapshot(definition, tools, skillHashes, Map.of());
+    }
+
+    /**
+     * 把智能体定义、模型可见的工具描述、技能哈希与渠道有效配置做成一份当前格式的配置快照。
+     *
+     * 快照只保留定义实际引用的渠道；未提供配置的引用渠道按未知保存，不拿当前默认值冒充。
+     *
+     * @param definition     智能体定义
+     * @param tools          模型可见的工具描述，按名称排序
+     * @param skillHashes    技能名到描述加正文哈希的映射
+     * @param channelConfigs 渠道名到有效配置描述符的映射，可以为空
+     * @return 配置快照
+     */
+    public static ConfigSnapshot snapshot(AgentDefinition definition, List<ToolSpec> tools,
+            Map<String, String> skillHashes, Map<String, ModelChannelConfig> channelConfigs) {
+        Objects.requireNonNull(definition, "智能体定义不能为空");
+        Objects.requireNonNull(tools, "工具描述不能为空");
+        Objects.requireNonNull(skillHashes, "技能哈希不能为空");
+        Objects.requireNonNull(channelConfigs, "渠道配置不能为空");
+        Map<String, ModelChannelConfig> effective = effectiveChannels(definition, channelConfigs);
+        Map<String, String> schemaHashes = new TreeMap<>();
+        for (ToolSpec tool : tools) {
+            schemaHashes.put(tool.name(), digest(tool.parametersJson()));
+        }
+        return new ConfigSnapshot(hash(definition, skillHashes, effective), definition.key(),
+                definition.systemPrompt(), definition.modelChannel(), tools.stream().map(ToolSpec::name).toList(),
+                definition.mode().name(), definition.budget().maxTurns(), definition.budget().maxToolCalls(),
+                definition.budget().maxTokens(), definition.budget().maxWallClock(),
+                definition.defaultBusyPolicy().name(), definition.noProgressTurns(), definition.parallelism(),
+                schemaHashes, skillHashes,
+                definition.chained() == null ? "" : encodeChained(definition.chained()),
+                definition.dag() == null ? "" : encodeDag(definition.dag()),
+                ConfigSnapshot.CURRENT_FORMAT_VERSION, effective);
+    }
+
+    /**
+     * 做一份旧格式的配置快照，供兼容测试模拟升级前的历史数据；哈希按旧算法计算并保持不变。
+     *
+     * @param definition  智能体定义
+     * @param tools       模型可见的工具描述
+     * @param skillHashes 技能名到描述加正文哈希的映射
+     * @return 旧格式配置快照
+     */
+    public static ConfigSnapshot legacySnapshot(AgentDefinition definition, List<ToolSpec> tools,
+            Map<String, String> skillHashes) {
         Objects.requireNonNull(definition, "智能体定义不能为空");
         Objects.requireNonNull(tools, "工具描述不能为空");
         Objects.requireNonNull(skillHashes, "技能哈希不能为空");
@@ -285,14 +507,15 @@ public final class ConfigSnapshots {
         for (ToolSpec tool : tools) {
             schemaHashes.put(tool.name(), digest(tool.parametersJson()));
         }
-        return new ConfigSnapshot(hash(definition, skillHashes), definition.key(), definition.systemPrompt(),
+        return new ConfigSnapshot(legacyHash(definition, skillHashes), definition.key(), definition.systemPrompt(),
                 definition.modelChannel(), tools.stream().map(ToolSpec::name).toList(),
                 definition.mode().name(), definition.budget().maxTurns(), definition.budget().maxToolCalls(),
                 definition.budget().maxTokens(), definition.budget().maxWallClock(),
                 definition.defaultBusyPolicy().name(), definition.noProgressTurns(), definition.parallelism(),
                 schemaHashes, skillHashes,
                 definition.chained() == null ? "" : encodeChained(definition.chained()),
-                definition.dag() == null ? "" : encodeDag(definition.dag()));
+                definition.dag() == null ? "" : encodeDag(definition.dag()),
+                ConfigSnapshot.LEGACY_FORMAT_VERSION, Map.of());
     }
 
     /**
@@ -327,7 +550,10 @@ public final class ConfigSnapshots {
         } catch (IllegalArgumentException exception) {
             throw new IllegalStateException("配置快照的内容不合法：" + snapshot.hash().value(), exception);
         }
-        if (!hash(definition, snapshot.skillHashes()).equals(snapshot.hash())) {
+        ConfigSnapshotHash expected = snapshot.formatVersion() == ConfigSnapshot.LEGACY_FORMAT_VERSION
+                ? legacyHash(definition, snapshot.skillHashes())
+                : hash(definition, snapshot.skillHashes(), snapshot.channelConfigs());
+        if (!expected.equals(snapshot.hash())) {
             throw new IllegalStateException("配置快照的内容与哈希不一致：" + snapshot.hash().value());
         }
         return definition;

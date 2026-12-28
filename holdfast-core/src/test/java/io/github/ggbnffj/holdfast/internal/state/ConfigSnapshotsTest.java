@@ -8,10 +8,14 @@ import io.github.ggbnffj.holdfast.DagDefinition;
 import io.github.ggbnffj.holdfast.OrchestrationMode;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshot;
 import io.github.ggbnffj.holdfast.port.ConfigSnapshotHash;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ToolSpec;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -274,5 +278,239 @@ class ConfigSnapshotsTest {
                 snapshot.defaultBusyPolicy(), snapshot.noProgressTurns(), snapshot.toolSchemaHashes());
 
         assertThatThrownBy(() -> ConfigSnapshots.definition(corrupted)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void shouldCoverEffectiveChannelConfigInTheNewFormatHash() {
+        AgentDefinition definition = definition().build();
+        ModelChannelConfig baseline = channelConfig(CHANNEL, "model-a", "high", 0.3, 1000);
+        ConfigSnapshotHash hash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, baseline));
+
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-b", "high", 0.3, 1000)))).isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "low", 0.3, 1000)))).isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.4, 1000)))).isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1001)))).isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 8000, 16000, "1"))))
+                .isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40000, 70000, "1"))))
+                .isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40000, 80000, "2"))))
+                .isNotEqualTo(hash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", null, 1000)))).isNotEqualTo(hash);
+    }
+
+    @Test
+    void shouldDistinguishOmittedGenerationParamsFromConcreteZeroAndNormalizeEquivalents() {
+        AgentDefinition definition = definition().build();
+        ModelChannelConfig omitted = channelConfig(CHANNEL, "model-a", null, null, null);
+        ModelChannelConfig zero = channelConfig(CHANNEL, "model-a", null, 0.0, null);
+        ConfigSnapshotHash omittedHash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, omitted));
+        ConfigSnapshotHash zeroHash = ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL, zero));
+
+        assertThat(omittedHash).isNotEqualTo(zeroHash);
+        assertThat(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", " HIGH ", 0.30, 1000))))
+                .isEqualTo(ConfigSnapshots.hash(definition, Map.of(), Map.of(CHANNEL,
+                        channelConfig(CHANNEL, "model-a", "high", 0.3, 1000))));
+    }
+
+    @Test
+    void shouldCoverChainedStagesAndDagModelNodesChannels() {
+        AgentDefinition chained = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(new ChainedDefinition(List.of(
+                        new ChainedDefinition.Stage("first", CHANNEL, "第一步", Set.of(), null, false),
+                        new ChainedDefinition.Stage("second", OTHER_CHANNEL, "第二步", Set.of(), null, false))))
+                .build();
+        assertThat(ConfigSnapshots.referencedChannels(chained)).containsExactly(OTHER_CHANNEL, CHANNEL);
+        ConfigSnapshotHash chainedHash = ConfigSnapshots.hash(chained, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000), OTHER_CHANNEL,
+                channelConfig(OTHER_CHANNEL, "model-b", null, null, null)));
+        assertThat(ConfigSnapshots.hash(chained, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000), OTHER_CHANNEL,
+                channelConfig(OTHER_CHANNEL, "model-c", null, null, null)))).isNotEqualTo(chainedHash);
+
+        DagDefinition.Node modelNode = new DagDefinition.Node("draft", DagDefinition.NodeType.MODEL, OTHER_CHANNEL,
+                Map.of("$goal", "goal"), "draft", false, null, 0, null);
+        AgentDefinition dag = definition().mode(OrchestrationMode.DAG)
+                .dag(new DagDefinition(List.of(modelNode), List.of())).build();
+        assertThat(ConfigSnapshots.referencedChannels(dag)).containsExactly(OTHER_CHANNEL, CHANNEL);
+        ConfigSnapshotHash dagHash = ConfigSnapshots.hash(dag, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000), OTHER_CHANNEL,
+                channelConfig(OTHER_CHANNEL, "model-b", null, null, null)));
+        assertThat(ConfigSnapshots.hash(dag, Map.of(), Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, 1000), OTHER_CHANNEL,
+                channelConfig(OTHER_CHANNEL, "model-c", null, null, null)))).isNotEqualTo(dagHash);
+    }
+
+    @Test
+    void shouldKeepTheLegacyHashAndReadLegacySnapshots() {
+        AgentDefinition definition = definition().build();
+        ConfigSnapshot legacy = ConfigSnapshots.legacySnapshot(definition, List.of(), Map.of());
+
+        assertThat(legacy.formatVersion()).isEqualTo(ConfigSnapshot.LEGACY_FORMAT_VERSION);
+        assertThat(legacy.channelConfigs()).isEmpty();
+        assertThat(legacy.hash()).isEqualTo(ConfigSnapshots.legacyHash(definition, Map.of()));
+        assertThat(ConfigSnapshots.definition(legacy)).isEqualTo(definition);
+        assertThat(legacy.hash()).isNotEqualTo(ConfigSnapshots.hash(definition));
+    }
+
+    @Test
+    void shouldGiveOneHashForEquivalentChannelConfigsWhateverTheOrderCaseOrNumberFormat() {
+        AgentDefinition chained = definition().tools(TOOL_SEARCH).mode(OrchestrationMode.CHAINED)
+                .chained(new ChainedDefinition(List.of(
+                        new ChainedDefinition.Stage("first", CHANNEL, "第一步", Set.of(), null, false),
+                        new ChainedDefinition.Stage("second", OTHER_CHANNEL, "第二步", Set.of(), null, false))))
+                .build();
+        Map<String, ModelChannelConfig> first = new LinkedHashMap<>();
+        first.put(CHANNEL,
+                new ModelChannelConfig(CHANNEL, "model-a", " HIGH ", 0.30, 1000, 40_000, 80_000, " 1 "));
+        first.put(OTHER_CHANNEL,
+                new ModelChannelConfig(OTHER_CHANNEL, "model-b", null, 0.0, 4096, 8_000, 16_000, "1"));
+        Map<String, ModelChannelConfig> second = new LinkedHashMap<>();
+        second.put(OTHER_CHANNEL,
+                new ModelChannelConfig(OTHER_CHANNEL, "model-b", "   ", -0.0, 4096, 8000, 16000, "1"));
+        second.put(CHANNEL, new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40000, 80000, "1"));
+
+        assertThat(channelHash(chained, second)).isEqualTo(channelHash(chained, first));
+        assertThat(ConfigSnapshots.snapshot(chained, List.of(), Map.of(), second).hash())
+                .isEqualTo(channelHash(chained, first));
+    }
+
+    @Test
+    void shouldOnlyCoverChannelsTheDefinitionActuallyReferences() {
+        AgentDefinition react = definition().build();
+        ModelChannelConfig config = channelConfig(CHANNEL, "model-a", "high", 0.3, 1000);
+        Map<String, ModelChannelConfig> withUnreferenced = new HashMap<>(Map.of(CHANNEL, config));
+        withUnreferenced.put(OTHER_CHANNEL, channelConfig(OTHER_CHANNEL, "model-z", "max", 2.0, 9));
+
+        assertThat(channelHash(react, withUnreferenced)).isEqualTo(channelHash(react, Map.of(CHANNEL, config)));
+        assertThat(ConfigSnapshots.snapshot(react, List.of(), Map.of(), withUnreferenced).channelConfigs())
+                .containsOnlyKeys(CHANNEL);
+    }
+
+    @Test
+    void shouldTreatAnOmittedChannelConfigAsUnknownNotAsTheCurrentDefault() {
+        AgentDefinition react = definition().build();
+        ModelChannelConfig currentDefault = channelConfig(CHANNEL, "model-a", "high", 0.3, 1000);
+
+        ConfigSnapshotHash unknown = ConfigSnapshots.hash(react, Map.of());
+        assertThat(unknown).isEqualTo(channelHash(react, Map.of()));
+        assertThat(unknown).isEqualTo(channelHash(react, Map.of(CHANNEL, ModelChannelConfig.unknown(CHANNEL))));
+        assertThat(unknown).isNotEqualTo(channelHash(react, Map.of(CHANNEL, currentDefault)));
+        assertThat(channelHash(react, Map.of(CHANNEL, currentDefault)))
+                .isNotEqualTo(channelHash(react, Map.of(CHANNEL,
+                        new ModelChannelConfig(CHANNEL, "model-a", null, null, null, 40_000, 80_000, "1"))));
+    }
+
+    @Test
+    void shouldTellOmittedGenerationParamsApartFromEveryConcreteValue() {
+        AgentDefinition react = definition().build();
+        ModelChannelConfig baseline = channelConfig(CHANNEL, "model-a", "high", 0.3, 1000);
+        ConfigSnapshotHash baselineHash = channelHash(react, Map.of(CHANNEL, baseline));
+
+        ConfigSnapshotHash effortOmitted = channelHash(react, Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", null, 0.3, 1000)));
+        assertThat(channelHash(react, Map.of(CHANNEL, channelConfig(CHANNEL, "model-a", "", 0.3, 1000))))
+                .as("空串等于省略：空白不是合法的思考强度，适配器也不会发送").isEqualTo(effortOmitted);
+        assertThat(channelHash(react, Map.of(CHANNEL, channelConfig(CHANNEL, "model-a", "   ", 0.3, 1000))))
+                .isEqualTo(effortOmitted);
+        Set<ConfigSnapshotHash> efforts = new HashSet<>();
+        for (String effort : List.of("none", "low", "high", "max")) {
+            ConfigSnapshotHash hash = channelHash(react, Map.of(CHANNEL,
+                    channelConfig(CHANNEL, "model-a", effort, 0.3, 1000)));
+            assertThat(hash).isNotEqualTo(effortOmitted);
+            assertThat(efforts.add(hash)).as("思考强度 %s 与其他取值同哈希", effort).isTrue();
+        }
+        assertThat(efforts).contains(baselineHash).hasSize(4);
+
+        ConfigSnapshotHash temperatureOmitted = channelHash(react, Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", null, 1000)));
+        ConfigSnapshotHash zero = channelHash(react, Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.0, 1000)));
+        assertThat(zero).isNotEqualTo(temperatureOmitted);
+        assertThat(channelHash(react, Map.of(CHANNEL, channelConfig(CHANNEL, "model-a", "high", 2.0, 1000))))
+                .isNotEqualTo(zero).isNotEqualTo(temperatureOmitted);
+
+        ConfigSnapshotHash outputOmitted = channelHash(react, Map.of(CHANNEL,
+                channelConfig(CHANNEL, "model-a", "high", 0.3, null)));
+        assertThat(channelHash(react, Map.of(CHANNEL, channelConfig(CHANNEL, "model-a", "high", 0.3, 1))))
+                .isNotEqualTo(outputOmitted);
+
+        assertThat(channelHash(react, Map.of(CHANNEL,
+                new ModelChannelConfig(CHANNEL, "model-a", null, null, null, 40_000, 80_000, "1"))))
+                .as("模型已知但三项全省略，仍与渠道配置未知不同")
+                .isNotEqualTo(channelHash(react, Map.of(CHANNEL, ModelChannelConfig.unknown(CHANNEL))));
+    }
+
+    @Test
+    void shouldChangeTheHashWhenOnlyTheChannelConfigChangesUnderTheSameDefinition() {
+        AgentDefinition react = definition().build();
+        ModelChannelConfig before = channelConfig(CHANNEL, "model-a", "high", 0.3, 1000);
+        ConfigSnapshotHash beforeHash = channelHash(react, Map.of(CHANNEL, before));
+
+        assertThat(channelHash(react, Map.of(CHANNEL,
+                channelConfig(CHANNEL, "Model-A", "high", 0.3, 1000))))
+                .as("模型名区分大小写，是不同的模型").isNotEqualTo(beforeHash);
+        assertThat(channelHash(react, Map.of(CHANNEL,
+                new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 8_000, 80_000, "1"))))
+                .as("字符预算不变但上下文窗口变了").isNotEqualTo(beforeHash);
+        assertThat(channelHash(react, Map.of(CHANNEL,
+                new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40_000, 80_001, "1"))))
+                .as("上下文窗口不变但字符预算变了").isNotEqualTo(beforeHash);
+        assertThat(channelHash(react, Map.of(CHANNEL,
+                new ModelChannelConfig(CHANNEL, "model-a", "high", 0.3, 1000, 40_000, 80_000, " 1 "))))
+                .as("投影策略版本去首尾空白后等价").isEqualTo(beforeHash);
+    }
+
+    /**
+     * 带渠道有效配置算一份定义的内容哈希。
+     *
+     * @param definition 智能体定义
+     * @param configs    渠道名到有效配置的映射
+     * @return 内容哈希
+     */
+    private static ConfigSnapshotHash channelHash(AgentDefinition definition, Map<String, ModelChannelConfig> configs) {
+        return ConfigSnapshots.hash(definition, Map.of(), configs);
+    }
+
+    /**
+     * 造一份完整已知的渠道有效配置。
+     *
+     * @param channel     渠道名
+     * @param model       模型名
+     * @param effort      思考强度，可以为空
+     * @param temperature 温度，可以为空
+     * @param maxOutput   最大输出，可以为空
+     * @return 渠道配置
+     */
+    private static ModelChannelConfig channelConfig(String channel, String model, String effort, Double temperature,
+            Integer maxOutput) {
+        return channelConfig(channel, model, effort, temperature, maxOutput, 40_000, 80_000, "1");
+    }
+
+    /**
+     * 造一份指定输入预算与投影版本的渠道有效配置。
+     *
+     * @param channel     渠道名
+     * @param model       模型名
+     * @param effort      思考强度，可以为空
+     * @param temperature 温度，可以为空
+     * @param maxOutput   最大输出，可以为空
+     * @param window      上下文窗口
+     * @param budget      输入字符预算
+     * @param projection  投影策略版本
+     * @return 渠道配置
+     */
+    private static ModelChannelConfig channelConfig(String channel, String model, String effort, Double temperature,
+            Integer maxOutput, int window, int budget, String projection) {
+        return new ModelChannelConfig(channel, model, effort, temperature, maxOutput, window, budget, projection);
     }
 }

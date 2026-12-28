@@ -1,0 +1,18 @@
+property holdfast.models.*.max-output-tokens
+property holdfast.models.*.reasoning-effort
+property holdfast.models.*.temperature
+property holdfast.models.*.api-keys
+property holdfast.models.*.credential-failover
+# ticket 02：运行行上的配额绑定态（NONE、PENDING、BOUND），不是新的运行状态机状态。
+class io.github.ggbnffj.holdfast.port.QuotaBindingState
+# ticket 02：临时预占有效期 T 与过期扫描间隔 S，独立于历史保留期，必须为正数。
+property holdfast.quota.temporary-ttl
+property holdfast.quota.scan-interval
+class io.github.ggbnffj.holdfast.port.ModelChannelConfig
+class io.github.ggbnffj.holdfast.port.ModelChannelFactory
+# ticket 10：DAG 节点预算开关，默认关闭；开启后节点预算只能收紧 Run 剩余预算。
+property holdfast.dag.node-budget-enabled
+# ticket 07：回放报告的配置来源类别与按渠道列出的来源条目，均为加法。
+class io.github.ggbnffj.holdfast.replay.ReplayChannelConfig
+class io.github.ggbnffj.holdfast.replay.ReplayConfigSource
+# ticket 04：终态补结没有新增公开类型、配置键、端点、条目类型或错误原因；公开面增量只在签名文件里。

@@ -8,6 +8,7 @@ import io.github.ggbnffj.holdfast.port.EntryPayload;
 import io.github.ggbnffj.holdfast.port.FinishCause;
 import io.github.ggbnffj.holdfast.port.FinishReason;
 import io.github.ggbnffj.holdfast.port.JsonCodec;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ReconciliationDecision;
 import io.github.ggbnffj.holdfast.port.ResumeCause;
 import io.github.ggbnffj.holdfast.port.RiskLevel;
@@ -16,6 +17,8 @@ import io.github.ggbnffj.holdfast.port.RunStatus;
 import io.github.ggbnffj.holdfast.port.SessionId;
 import io.github.ggbnffj.holdfast.port.ToolStatus;
 import io.github.ggbnffj.holdfast.port.Usage;
+import io.github.ggbnffj.holdfast.replay.ReplayChannelConfig;
+import io.github.ggbnffj.holdfast.replay.ReplayConfigSource;
 import io.github.ggbnffj.holdfast.replay.ReplayMode;
 import io.github.ggbnffj.holdfast.replay.ReplayReport;
 
@@ -351,6 +354,41 @@ public final class SimpleJsonCodec implements JsonCodec {
         fields.add("\"skillHashes\":" + encodeStringMap(snapshot.skillHashes()));
         fields.add(field("chainedPlan", snapshot.chainedPlan()));
         fields.add(field("dagPlan", snapshot.dagPlan()));
+        fields.add("\"formatVersion\":" + snapshot.formatVersion());
+        fields.add("\"channelConfigs\":" + encodeChannelConfigs(snapshot.channelConfigs()));
+        return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码渠道名到有效配置描述符的映射。
+     *
+     * @param configs 渠道配置映射
+     * @return JSON 对象文本
+     */
+    private static String encodeChannelConfigs(Map<String, ModelChannelConfig> configs) {
+        List<String> items = new ArrayList<>(configs.size());
+        for (Map.Entry<String, ModelChannelConfig> entry : configs.entrySet()) {
+            items.add(quote(entry.getKey()) + ":" + encodeModelChannelConfig(entry.getValue()));
+        }
+        return "{" + String.join(",", items) + "}";
+    }
+
+    /**
+     * 编码一份渠道有效配置描述符。
+     *
+     * @param config 渠道有效配置
+     * @return JSON 对象文本
+     */
+    private static String encodeModelChannelConfig(ModelChannelConfig config) {
+        List<String> fields = new ArrayList<>(OBJECT_CAPACITY);
+        fields.add(field("channel", config.channel()));
+        fields.add(optionalField("model", config.model()));
+        fields.add(optionalField("reasoningEffort", config.reasoningEffort()));
+        fields.add(optionalField("temperature", config.temperature()));
+        fields.add(optionalField("maxOutputTokens", config.maxOutputTokens()));
+        fields.add(optionalField("contextWindowTokens", config.contextWindowTokens()));
+        fields.add(optionalField("inputCharBudget", config.inputCharBudget()));
+        fields.add(optionalField("projectionStrategyVersion", config.projectionStrategyVersion()));
         return "{" + String.join(",", fields) + "}";
     }
 
@@ -416,7 +454,24 @@ public final class SimpleJsonCodec implements JsonCodec {
         fields.add("\"toolCalls\":" + encodeToolReplays(report.toolCalls()));
         fields.add("\"elapsedMillis\":" + report.elapsedMillis());
         fields.add(optionalField("failureReason", report.failureReason()));
+        fields.add("\"channelConfigs\":" + encodeReplayChannelConfigs(report.channelConfigs()));
+        fields.add("\"limitations\":" + encodeStringArray(report.limitations()));
         return "{" + String.join(",", fields) + "}";
+    }
+
+    /**
+     * 编码回放报告里的渠道配置来源数组。
+     *
+     * @param configs 渠道配置来源
+     * @return JSON 数组文本
+     */
+    private static String encodeReplayChannelConfigs(List<ReplayChannelConfig> configs) {
+        List<String> items = new ArrayList<>(configs.size());
+        for (ReplayChannelConfig config : configs) {
+            items.add("{" + field("channel", config.channel()) + "," + field("source", config.source().name()) + ","
+                    + "\"config\":" + encodeModelChannelConfig(config.config()) + "}");
+        }
+        return "[" + String.join(",", items) + "]";
     }
 
     /**
@@ -524,7 +579,7 @@ public final class SimpleJsonCodec implements JsonCodec {
      * @param key    字段名
      * @return 字段值
      */
-    private static String text(Map<String, Object> object, String key) {
+    private static String text(Map<?, ?> object, String key) {
         Object value = object.get(key);
         if (value instanceof String string) {
             return string;
@@ -550,7 +605,7 @@ public final class SimpleJsonCodec implements JsonCodec {
      * @param key    字段名
      * @return 字段值，缺失或为 null 时为空
      */
-    private static String optionalText(Map<String, Object> object, String key) {
+    private static String optionalText(Map<?, ?> object, String key) {
         Object value = object.get(key);
         return value instanceof String string ? string : null;
     }
@@ -627,7 +682,45 @@ public final class SimpleJsonCodec implements JsonCodec {
                 FinishCause.valueOf(text(object, "finishCause")), usage(object), bool(object, "configHashMatched"),
                 bool(object, "skillHashMatched"), bool(object, "entriesMatch"),
                 entryDifferences(object.get("entryDifferences")), toolReplays(object.get("toolCalls")),
-                longNumber(object, "elapsedMillis"), optionalText(object, "failureReason"));
+                longNumber(object, "elapsedMillis"), optionalText(object, "failureReason"),
+                replayChannelConfigs(object.get("channelConfigs")), optionalStringList(object.get("limitations")));
+    }
+
+    /**
+     * 解析回放报告里的渠道配置来源数组；旧报告没有这个字段时为空列表。
+     *
+     * @param value 字段值
+     * @return 渠道配置来源
+     */
+    private static List<ReplayChannelConfig> replayChannelConfigs(Object value) {
+        List<ReplayChannelConfig> configs = new ArrayList<>();
+        for (Object element : listOf(value, "channelConfigs")) {
+            Map<String, Object> item = objectOf(element);
+            Object nested = item.get("config");
+            if (!(nested instanceof Map<?, ?> fields)) {
+                throw new IllegalArgumentException(INVALID + "channelConfigs 的 config 必须是对象");
+            }
+            configs.add(new ReplayChannelConfig(text(item, "channel"),
+                    ReplayConfigSource.valueOf(text(item, "source")), modelChannelConfig(fields)));
+        }
+        return configs;
+    }
+
+    /**
+     * 解析字符串数组；缺失或为 null 时为空列表。
+     *
+     * @param value 字段值
+     * @return 字符串列表
+     */
+    private static List<String> optionalStringList(Object value) {
+        List<String> values = new ArrayList<>();
+        for (Object element : listOf(value, "limitations")) {
+            if (!(element instanceof String text)) {
+                throw new IllegalArgumentException(INVALID + "limitations 里的元素必须是字符串");
+            }
+            values.add(text);
+        }
+        return values;
     }
 
     /**
@@ -725,13 +818,82 @@ public final class SimpleJsonCodec implements JsonCodec {
             }
             hashes.put(name, hash);
         }
+        int formatVersion = object.containsKey("formatVersion")
+                ? number(object, "formatVersion")
+                : ConfigSnapshot.LEGACY_FORMAT_VERSION;
         return new ConfigSnapshot(new ConfigSnapshotHash(text(object, "hash")), text(object, "agentKey"),
                 text(object, "systemPrompt"), text(object, "modelChannel"), tools, text(object, "mode"),
                 number(object, "maxTurns"), number(object, "maxToolCalls"), longNumber(object, "maxTokens"),
                 Duration.parse(text(object, "maxWallClock")), text(object, "defaultBusyPolicy"),
                 number(object, "noProgressTurns"), parallelism(object), hashes,
                 optionalStringMap(object.get("skillHashes")), optionalText(object, "chainedPlan"),
-                optionalText(object, "dagPlan"));
+                optionalText(object, "dagPlan"), formatVersion, channelConfigs(object.get("channelConfigs")));
+    }
+
+    /**
+     * 解析渠道配置映射；旧快照没有这个字段时为空映射。
+     *
+     * @param value 字段值
+     * @return 渠道名到有效配置的映射
+     */
+    private static Map<String, ModelChannelConfig> channelConfigs(Object value) {
+        if (value == null) {
+            return Map.of();
+        }
+        if (!(value instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(INVALID + "channelConfigs 必须是对象");
+        }
+        Map<String, ModelChannelConfig> configs = new LinkedHashMap<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (!(entry.getKey() instanceof String channel) || !(entry.getValue() instanceof Map<?, ?> fields)) {
+                throw new IllegalArgumentException(INVALID + "channelConfigs 的键与值必须是对象");
+            }
+            configs.put(channel, modelChannelConfig(fields));
+        }
+        return configs;
+    }
+
+    /**
+     * 从一个对象里解析一份渠道有效配置描述符。
+     *
+     * @param fields 对象字段
+     * @return 渠道有效配置
+     */
+    private static ModelChannelConfig modelChannelConfig(Map<?, ?> fields) {
+        return new ModelChannelConfig(text(fields, "channel"), optionalText(fields, "model"),
+                optionalText(fields, "reasoningEffort"), optionalDouble(fields, "temperature"),
+                optionalInt(fields, "maxOutputTokens"), optionalInt(fields, "contextWindowTokens"),
+                optionalInt(fields, "inputCharBudget"), optionalText(fields, "projectionStrategyVersion"));
+    }
+
+    /**
+     * 从对象里取可能为空的浮点字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 浮点值，缺失或为 null 时为空
+     */
+    private static Double optionalDouble(Map<?, ?> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        return null;
+    }
+
+    /**
+     * 从对象里取可能为空的整数字段。
+     *
+     * @param object 对象
+     * @param key    字段名
+     * @return 整数值，缺失或为 null 时为空
+     */
+    private static Integer optionalInt(Map<?, ?> object, String key) {
+        Object value = object.get(key);
+        if (value instanceof Number number) {
+            return Math.toIntExact(number.longValue());
+        }
+        return null;
     }
 
     /**

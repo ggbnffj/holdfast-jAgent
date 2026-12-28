@@ -5,6 +5,7 @@ import io.github.ggbnffj.holdfast.internal.skill.SkillCatalog;
 import io.github.ggbnffj.holdfast.port.ContextSource;
 import io.github.ggbnffj.holdfast.port.Entry;
 import io.github.ggbnffj.holdfast.port.EntryPayload;
+import io.github.ggbnffj.holdfast.port.ModelChannelConfig;
 import io.github.ggbnffj.holdfast.port.ModelMessage;
 import io.github.ggbnffj.holdfast.port.ModelRequest;
 import io.github.ggbnffj.holdfast.port.RunId;
@@ -102,14 +103,20 @@ public final class ModelInputAssembler {
     /** 截断标记的后半段。 */
     private static final String TRUNCATED_TAIL = " 字符，保留头尾】\n";
 
+    /** 输入投影策略的版本：投影规则变化时递增，配置快照哈希据此区分行为变化。 */
+    public static final String PROJECTION_STRATEGY_VERSION = ModelChannelConfig.CURRENT_PROJECTION_STRATEGY_VERSION;
+
     /** 一期默认的模型输入字符预算，后续由模型渠道的上下文窗口校准。 */
     public static final int DEFAULT_INPUT_CHAR_BUDGET = 32_000;
 
     /** 已加载技能分区的字符预算，与分区定义保持一致。 */
     public static final int LOADED_SKILLS_CHAR_BUDGET = 4_000;
 
-    /** 单个工具结果进入模型输入时的字符预算。 */
-    private static final int TOOL_RESULT_CHAR_BUDGET = 4_000;
+    /** 单个工具结果进入模型输入的默认字符预算。 */
+    private static final int DEFAULT_TOOL_RESULT_CHAR_BUDGET = 4_000;
+
+    /** 大上下文渠道下单条工具结果的字符预算上限。 */
+    private static final int MAX_TOOL_RESULT_CHAR_BUDGET = 32_000;
 
     /** 截断之后至少保留这么多字符才有意义，否则整个可选分区都不注入。 */
     private static final int MIN_TRUNCATED_CHARS = 200;
@@ -125,6 +132,9 @@ public final class ModelInputAssembler {
 
     /** 模型输入的字符预算。 */
     private final int inputCharBudget;
+
+    /** 单个工具结果进入模型输入的字符预算。 */
+    private final int toolResultCharBudget;
 
     /** 向模型暴露名称与描述的技能，按名称排序。 */
     private final List<SkillCatalog.Skill> advertisedSkills;
@@ -159,7 +169,21 @@ public final class ModelInputAssembler {
             throw new IllegalArgumentException("模型输入的字符预算必须是正数，实际是 " + inputCharBudget);
         }
         this.inputCharBudget = inputCharBudget;
+        this.toolResultCharBudget = toolResultCharBudget(inputCharBudget);
         this.advertisedSkills = List.copyOf(advertisedSkills);
+    }
+
+    /**
+     * 按输入预算决定单条工具结果的字符预算：默认预算保持旧行为，大上下文渠道按比例放大并设上限。
+     *
+     * @param inputCharBudget 模型输入的字符预算
+     * @return 工具结果字符预算
+     */
+    private static int toolResultCharBudget(int inputCharBudget) {
+        if (inputCharBudget <= DEFAULT_INPUT_CHAR_BUDGET) {
+            return DEFAULT_TOOL_RESULT_CHAR_BUDGET;
+        }
+        return Math.min(MAX_TOOL_RESULT_CHAR_BUDGET, inputCharBudget / 8);
     }
 
     /**
@@ -170,10 +194,7 @@ public final class ModelInputAssembler {
      * @throws IllegalArgumentException token 数不是正数
      */
     public static int charBudget(int contextWindowTokens) {
-        if (contextWindowTokens <= 0) {
-            throw new IllegalArgumentException("上下文窗口必须是正数，实际是 " + contextWindowTokens);
-        }
-        return (int) (contextWindowTokens * DEFAULT_CHARS_PER_TOKEN);
+        return ModelChannelConfig.charBudget(contextWindowTokens);
     }
 
     /**
@@ -538,7 +559,7 @@ public final class ModelInputAssembler {
      * @param truncated   是否出现过工具结果截断的标记
      * @return 对话消息
      */
-    private static List<ModelMessage> messages(List<Entry> entries, Map<TurnKey, List<ToolCall>> callsByTurn,
+    private List<ModelMessage> messages(List<Entry> entries, Map<TurnKey, List<ToolCall>> callsByTurn,
             Map<CallKey, String> toolNames, boolean[] truncated) {
         Map<TurnKey, List<Entry>> resultsByTurn = new LinkedHashMap<>();
         for (Entry entry : entries) {
@@ -609,13 +630,13 @@ public final class ModelInputAssembler {
      * @param toolNames 调用标识到工具名的映射
      * @param truncated 是否出现过工具结果截断的标记
      */
-    private static void appendToolResult(List<ModelMessage> messages, Entry entry,
+    private void appendToolResult(List<ModelMessage> messages, Entry entry,
             Map<CallKey, String> toolNames, boolean[] truncated) {
         EntryPayload.ToolResult result = (EntryPayload.ToolResult) entry.payload();
         String toolName = toolNames.getOrDefault(new CallKey(entry.runId(), result.callId()), UNKNOWN_TOOL);
-        boolean cut = result.truncated() || result.content().length() > TOOL_RESULT_CHAR_BUDGET;
-        String content = result.content().length() > TOOL_RESULT_CHAR_BUDGET
-                ? truncateHeadTail(result.content(), TOOL_RESULT_CHAR_BUDGET, result.content().length())
+        boolean cut = result.truncated() || result.content().length() > toolResultCharBudget;
+        String content = result.content().length() > toolResultCharBudget
+                ? truncateHeadTail(result.content(), toolResultCharBudget, result.content().length())
                 : result.content();
         truncated[0] = truncated[0] || cut;
         messages.add(ModelMessage.toolResult(result.callId(),
@@ -703,7 +724,7 @@ public final class ModelInputAssembler {
      * @param toolNames   调用标识到工具名的映射
      * @return 字符数
      */
-    private static int charsBetween(List<Entry> entries, int from, int to,
+    private int charsBetween(List<Entry> entries, int from, int to,
             Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
         boolean[] truncated = new boolean[1];
         return messageChars(messages(entries.subList(from, to), callsByTurn, toolNames, truncated));
@@ -738,7 +759,7 @@ public final class ModelInputAssembler {
      * @param toolNames      调用标识到工具名的映射
      * @return 下标，没有合适的助手消息时为 -1
      */
-    private static int firstAssistantThatFits(List<Entry> entries, int from, int end, int retentionChars,
+    private int firstAssistantThatFits(List<Entry> entries, int from, int end, int retentionChars,
             Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
         for (int index = from + 1; index < end; index++) {
             if (entries.get(index).payload() instanceof EntryPayload.AssistantMessage
@@ -760,7 +781,7 @@ public final class ModelInputAssembler {
      * @param toolNames      调用标识到工具名的映射
      * @return 下标，没有合适的切点时为 -1
      */
-    private static int firstBoundaryThatFits(List<Entry> entries, int start, int end, int retentionChars,
+    private int firstBoundaryThatFits(List<Entry> entries, int start, int end, int retentionChars,
             Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
         for (int index = start + 1; index < end; index++) {
             if (isMessageBoundary(entries.get(index).payload())
@@ -792,7 +813,7 @@ public final class ModelInputAssembler {
      * @param toolNames   调用标识到工具名的映射
      * @return 摘要段
      */
-    private static CompactionPlan.Segment segment(List<Entry> entries, int from, int to,
+    private CompactionPlan.Segment segment(List<Entry> entries, int from, int to,
             Map<TurnKey, List<ToolCall>> callsByTurn, Map<CallKey, String> toolNames) {
         boolean[] truncated = new boolean[1];
         List<ModelMessage> messages = messages(entries.subList(from, to), callsByTurn, toolNames, truncated);

@@ -34,6 +34,11 @@ public final class PublicSurfaceList {
      */
     public static final Set<String> DESIGN_PROPERTY_KEYS = Set.of(
             "holdfast.models",
+            "holdfast.models.*.reasoning-effort",
+            "holdfast.models.*.temperature",
+            "holdfast.models.*.max-output-tokens",
+            "holdfast.models.*.api-keys",
+            "holdfast.models.*.credential-failover",
             "holdfast.agents",
             "holdfast.executor.mode",
             "holdfast.executor.max-concurrent-runs",
@@ -56,6 +61,7 @@ public final class PublicSurfaceList {
             "holdfast.approval.default-policy",
             "holdfast.replay.retention",
             "holdfast.dag.parallelism",
+            "holdfast.dag.node-budget-enabled",
             "holdfast.store.connection-pool-size",
             "holdfast.store.auto-upgrade",
             "holdfast.events.poll-interval",
@@ -71,6 +77,8 @@ public final class PublicSurfaceList {
             "holdfast.quota.estimate-tokens",
             "holdfast.quota.retention",
             "holdfast.quota.fail-open",
+            "holdfast.quota.temporary-ttl",
+            "holdfast.quota.scan-interval",
             "holdfast.redis.enabled",
             "holdfast.redis.address",
             "holdfast.redis.password",

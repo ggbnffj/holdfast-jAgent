@@ -56,8 +56,10 @@ class io.github.ggbnffj.holdfast.approval.ApprovalNotifier
 class io.github.ggbnffj.holdfast.approval.ApprovalPolicy
 class io.github.ggbnffj.holdfast.approval.ApprovalRequest
 
-# 回放公开包：回放模式、回放报告、报告存储与候选配置对比。回放编排留在 internal/runtime。
+# 回放公开包：回放模式、回放报告、报告存储、配置来源与候选配置对比。回放编排留在 internal/runtime。
 class io.github.ggbnffj.holdfast.replay.CandidateComparison
+class io.github.ggbnffj.holdfast.replay.ReplayChannelConfig
+class io.github.ggbnffj.holdfast.replay.ReplayConfigSource
 class io.github.ggbnffj.holdfast.replay.ReplayMode
 class io.github.ggbnffj.holdfast.replay.ReplayReport
 class io.github.ggbnffj.holdfast.replay.ReplayReportStore
@@ -98,6 +100,8 @@ class io.github.ggbnffj.holdfast.port.HolderToken
 class io.github.ggbnffj.holdfast.port.IdempotencyKey
 class io.github.ggbnffj.holdfast.port.JsonCodec
 class io.github.ggbnffj.holdfast.port.KeyPoolCredentialProvider
+class io.github.ggbnffj.holdfast.port.ModelChannelConfig
+class io.github.ggbnffj.holdfast.port.ModelChannelFactory
 class io.github.ggbnffj.holdfast.port.ModelChunk
 class io.github.ggbnffj.holdfast.port.ModelErrorCategory
 class io.github.ggbnffj.holdfast.port.ModelException
@@ -105,6 +109,7 @@ class io.github.ggbnffj.holdfast.port.ModelMessage
 class io.github.ggbnffj.holdfast.port.ModelPort
 class io.github.ggbnffj.holdfast.port.ModelPriceTable
 class io.github.ggbnffj.holdfast.port.ModelRequest
+class io.github.ggbnffj.holdfast.port.QuotaBindingState
 class io.github.ggbnffj.holdfast.port.QuotaPolicy
 class io.github.ggbnffj.holdfast.port.QuotaStore
 class io.github.ggbnffj.holdfast.port.QuotaUsage
@@ -133,9 +138,17 @@ class io.github.ggbnffj.holdfast.port.TraceContext
 class io.github.ggbnffj.holdfast.port.TraceContextSource
 class io.github.ggbnffj.holdfast.port.Usage
 
-# 模型接入：渠道与智能体按名称配置，至少各配一个。渠道含协议、地址、密钥、模型名、上下文窗口、
-# 并发上限与端点列表；智能体含提示词、模型、工具、编排与预算。
+# 模型接入：渠道与智能体按名称配置，至少各配一个。渠道含协议、地址、主密钥与备用密钥列表、
+# 模型名、上下文窗口、并发上限、端点列表与凭据故障切换开关（credential-failover，默认关闭）；
+# 智能体含提示词、模型、工具、编排与预算。
+# 渠道可选生成参数三项：思考强度、采样温度与最大输出；未配置时请求体不出现对应字段。
+# 备用密钥列表 api-keys 默认为空；只有显式打开 credential-failover 且密钥多于一个时才参与同渠道多凭据故障切换。
 property holdfast.models
+property holdfast.models.*.reasoning-effort
+property holdfast.models.*.temperature
+property holdfast.models.*.max-output-tokens
+property holdfast.models.*.api-keys
+property holdfast.models.*.credential-failover
 property holdfast.agents
 
 # 模型调用治理：首字、空闲与总三种超时由内核用单调时钟计量，HTTP 客户端自带的超时只作兜底。
@@ -186,8 +199,9 @@ property holdfast.approval.timeout
 property holdfast.approval.default-policy
 property holdfast.replay.retention
 
-# DAG 只读节点并行度默认 4。
+# DAG 只读节点并行度默认 4；节点预算默认关闭，开启后节点预算只能收紧 Run 剩余预算。
 property holdfast.dag.parallelism
+property holdfast.dag.node-budget-enabled
 
 # 技能：来源是宿主置备的目录或 classpath，启动时扫描；必载、白名单与只允许显式加载三组技能名。
 property holdfast.skills.sources
@@ -206,7 +220,8 @@ class io.github.ggbnffj.holdfast.store.jdbc.JdbcTelemetrySink
 # Redis 事件广播适配：只广播会话标识与顺序号，数据库仍是唯一事实源。
 class io.github.ggbnffj.holdfast.store.redis.RedisEventBroadcast
 
-# OpenAI 兼容模型适配：渠道配置、适配器本体与宽容诊断接口。宽容计数以事件形式发出，指标适配在遥测票落地。
+# OpenAI 兼容模型适配：渠道配置、适配器本体与宽容诊断接口。渠道配置的规范构造新增思考强度、温度与最大输出
+# 三个可选组件并校验归一，原来的四参构造保留；宽容计数以事件形式发出，指标适配在遥测票落地。
 class io.github.ggbnffj.holdfast.model.openai.ModelDiagnostics
 class io.github.ggbnffj.holdfast.model.openai.ModelLeniency
 class io.github.ggbnffj.holdfast.model.openai.OpenAiChannelPolicy
@@ -225,8 +240,10 @@ class io.github.ggbnffj.holdfast.metrics.MicrometerTelemetry
 # 遥测开关：默认开启。
 property holdfast.telemetry.enabled
 
-# 配额：默认关闭；受理写库后、调度前原子预占，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
-# 存储故障默认拒绝。两存储同一事务列为 1.0 建议。
+# 配额：默认关闭；受理写库前原子预占，写库后绑定到运行标识，运行结束按实际用量结算；拒绝或调度失败时丢弃或取消并释放；
+# 存储故障默认拒绝。临时预占有效期 T 默认 120 秒、过期扫描间隔 S 默认 30 秒，都独立于历史保留期，必须为正数。
+# 等待绑定的运行不参与调度、巡检与接管；已受理但绑定未确认的运行由恢复巡检补绑后才调度，无法绑定且确未执行时安全收口。
+# 终态提交后结算未确认的运行由恢复巡检按运行事实补结或退还一次，只调整原作用域原周期，缺失用量保留待核对。
 property holdfast.quota.enabled
 property holdfast.quota.period
 property holdfast.quota.default-tokens
@@ -235,6 +252,8 @@ property holdfast.quota.default-concurrency
 property holdfast.quota.estimate-tokens
 property holdfast.quota.retention
 property holdfast.quota.fail-open
+property holdfast.quota.temporary-ttl
+property holdfast.quota.scan-interval
 
 # Redis 唤醒：默认关闭；只广播会话标识与顺序号，数据库仍是唯一事实源。
 property holdfast.redis.enabled
