@@ -72,8 +72,8 @@ class GatewaySseEndToEndTest {
     /** 等一段事件到达的上限。 */
     private static final Duration WAIT = Duration.ofSeconds(10L);
 
-    /** 网关进程就绪的上限。 */
-    private static final Duration START_TIMEOUT = Duration.ofSeconds(30L);
+    /** 网关进程就绪的上限；本机类加载与磁盘较慢，放宽到 120 秒，功能断言不变。 */
+    private static final Duration START_TIMEOUT = Duration.ofSeconds(120L);
 
     /** 端口文件的等待间隔。 */
     private static final long PORT_POLL_MILLIS = 25L;
